@@ -64,14 +64,73 @@ def test_new_tools_are_registered(server):
                 return {t.name for t in (await sess.list_tools()).tools}
 
     got = asyncio.run(names())
-    assert {"triplex_graph", "activity_recent", "pulsenet_guide", "web_search", "web_fetch"} <= got
+    assert {"triplex_graph", "activity_recent", "pulsenet_guide", "web_search", "web_fetch",
+            "triplex_thoughts", "triplex_reflect"} <= got
 
 
 def test_guide_describes_server_and_state(server):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
     g = _call(server["url"], server["alice"], "pulsenet_guide")
     assert g["user"] == "alice"
-    assert "triplex_search" in g["tools"] and "web_search / web_fetch" in g["tools"]
+    assert "triplex_search" in g["tools"] and "web_search" in g["tools"]
     assert "state" in g and g["state"]["docs"] == 0
+
+    async def registered():
+        async with streamablehttp_client(server["url"],
+                                         headers={"Authorization": f"Bearer {server['alice']}"}) as (r, w, _):
+            async with ClientSession(r, w) as sess:
+                await sess.initialize()
+                return {t.name for t in (await sess.list_tools()).tools}
+
+    names = asyncio.run(registered())
+    described = json.dumps(g["tools"], ensure_ascii=False)
+    for name in sorted(names):
+        assert name in described, f"pulsenet_guide не описывает инструмент {name}"
+    assert g["tools_count"] == len(names) == 34
+
+    workflow = "\n".join(g["workflow"])
+    assert "triplex_feedback(fact_ids" in workflow
+    assert "triplex_feedback(path" not in workflow
+    assert "thought_id" in workflow
+
+
+def test_thoughts_and_reflect_tools(server):
+    """Phase4+: мысль переживает вызов и видна в истории/разборе, verdict'ы принимаются."""
+    doc = _call(server["url"], server["alice"], "triplex_ingest",
+                {"text": "Алиса работает в Lab. Алиса любит кота."})
+    src = {"doc_id": doc["doc_id"], "span": [0, 10]}
+    for s, r, o in [("Алиса", "работает в", "Lab"), ("Алиса", "любит", "кот")]:
+        _call(server["url"], server["alice"], "triplex_assert", {**src, "s": s, "r": r, "o": o})
+
+    th = _call(server["url"], server["alice"], "triplex_think",
+               {"query": "Алиса", "goal": "где работает Алиса", "steps": 2})
+    assert th["status"] == "ok" and th["thought_id"]
+    assert th["paths"] and [p["fact_id"] for p in th["path"]] == th["paths"][0]["ids"]
+    tid = th["thought_id"]
+
+    # Карта нейронов видит ту же мысль со всеми путями Phase4+.
+    gt = _call(server["url"], server["alice"], "triplex_graph", {"max_edges": 50})["thought"]
+    assert gt and gt["thought_id"] == tid
+    assert gt["paths"] and gt["paths"][0]["ids"] == gt["path"]
+    assert isinstance(gt["open_fact_ids"], list) and isinstance(gt["conflicts"], list)
+
+    history = _call(server["url"], server["alice"], "triplex_thoughts", {"limit": 5})
+    assert any(t["thought_id"] == tid for t in history["thoughts"])
+    assert _call(server["url"], server["bob"], "triplex_thoughts", {"limit": 5})["count"] == 0
+
+    reflected = _call(server["url"], server["alice"], "triplex_reflect", {"thought_id": tid})
+    assert reflected["thought_id"] == tid
+    assert _call(server["url"], server["bob"], "triplex_reflect", {"thought_id": tid})["status"] == "error"
+
+    fid = th["path"][-1]["fact_id"]
+    fb = _call(server["url"], server["alice"], "triplex_feedback", {
+        "thought_id": tid, "verdicts": [{"fact_id": fid, "valence": 1, "reason": "good"}],
+        "outcome": "accepted"})
+    assert fb["status"] == "ok" and fb["outcome"] == "accepted"
+    assert _call(server["url"], server["alice"], "triplex_reflect",
+                 {"thought_id": tid})["outcome"]["status"] == "accepted"
 
 
 def test_activity_records_operations_per_user(server):
@@ -93,11 +152,15 @@ def test_graph_is_shared_between_agents_and_shows_author(server):
     assert doc.get("doc_id")
     _call(server["url"], server["alice"], "triplex_assert",
           {"s": "Алиса", "r": "работает в", "o": "Lab", "doc_id": doc["doc_id"], "span": [0, 20]})
+    def has_alice(graph):
+        # id сущности может быть e:..., человекочитаемое имя лежит в label.
+        return any(n.get("id") == "Алиса" or n.get("label") == "Алиса" for n in graph["nodes"])
+
     g = _call(server["url"], server["alice"], "triplex_graph", {"max_edges": 50})
-    assert any(n["id"] == "Алиса" for n in g["nodes"])
+    assert has_alice(g)
     assert g["edges"] and g["growth"]
     other = _call(server["url"], server["bob"], "triplex_graph", {"max_edges": 50})
-    assert any(n["id"] == "Алиса" for n in other["nodes"])
+    assert has_alice(other)
     facts = _call(server["url"], server["bob"], "triplex_facts", {"limit": 50})["facts"]
     mine = [f for f in facts if f["text"].startswith("Алиса")]
     assert mine and mine[0]["agent"] == "alice"

@@ -5,7 +5,7 @@
   память ТРИПЛЕКСИИ : triplex_ingest, triplex_search, triplex_query, triplex_assert,
                       triplex_supersede, triplex_retract, triplex_confirm,
                       triplex_define_relation, triplex_stats, triplex_check
-  фаза 4            : triplex_think (импульс/мысль), triplex_feedback (валентность)
+  фаза 4            : triplex_think (импульс/мысль), triplex_feedback (валентность), triplex_thoughts, triplex_reflect
   память (сервис)   : triplex_graph (карта нейронов), activity_recent (журнал действий)
   личность          : identity_propose, identity_commit, identity_chain
   общее ядро        : core_get; core_propose / core_commit — только администратор
@@ -59,7 +59,7 @@ class Settings:
     allowed_origins: List[str] = field(default_factory=lambda: ["http://127.0.0.1:*", "http://localhost:*"])
     identity_min_days: int = 2
     core_min_interval_hours: float = 24.0
-    memory_scope: str = "shared"            # shared — одна память для ваших агентов; per_user — изоляция
+    memory_scope: str = "shared"            # shared — память всех токенов сервера; per_user — изоляция
     env: Dict[str, str] = field(default_factory=dict)   # переменные для эмбеддера и экстрактора
 
     @classmethod
@@ -157,16 +157,16 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
     def triplex_ingest(text: str = Field(..., description="Текст для сохранения (сообщение, решение, заметка)"),
                        session_id: str = Field("", description="Необязательный id сессии"),
                        role: str = Field("user", description="user | assistant | system"),
-                       model: str = Field("", description="Модель экстракции; пусто — загруженная в LM Studio "
-                                                          "(иначе TRIPLEX_LLM_MODEL). Чат передаёт свою модель"),
+                       model: str = Field("", description="Модель экстракции; пусто — уже загруженная в LM Studio "
+                                                          "(иначе TRIPLEX_LLM_MODEL). Без переключения модели"),
                        recorded_at: str = Field("", description="Стабильная ISO-метка для идемпотентной "
                                                                 "загрузки чата; пусто — время сервера"),
                        ctx: Context = None) -> Dict[str, Any]:
         """Сохранить документ в память и извлечь из него факты. Документ сохраняется даже при сбое
         извлечения. Возвращает doc_id: его нужно указать как source при triplex_assert.
 
-        model — модель, которой извлекаются факты: чат передаёт свою текущую модель; пусто —
-        модель, реально загруженная в LM Studio, и только при её отсутствии .env."""
+        model — модель извлечения: чат передаёт свою текущую модель; пусто — уже загруженная
+        в LM Studio. Экстракция не загружает и не переключает модель."""
         uid, mem, e = mem_of(ctx)
         if e:
             return e
@@ -211,31 +211,46 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                       k: int = Field(8, ge=1, le=50),
                       steps: int = Field(3, ge=1, le=8),
                       as_of: Optional[str] = Field(None, description="ISO 8601, по умолчанию сейчас"),
+                      parent_thought_id: Optional[str] = Field(
+                          None, description="id предыдущей мысли, если это её продолжение"),
+                      adaptive: bool = Field(True, description="адаптировать бюджет под цель и граф"),
                       ctx: Context = None) -> Dict[str, Any]:
-        """Фаза 4: пустить импульс по графу и вернуть мысль — путь, активацию и источники."""
+        """Фаза 4+: пустить импульс и вернуть мысль — путь, альтернативы, активацию, источники."""
         uid, mem, e = mem_of(ctx)
         if e:
             return e
-        return mem.think(query, goal=goal, as_of=as_of, k=k, steps=steps, scope="mcp:" + uid)
+        return mem.think(query, goal=goal, as_of=as_of, k=k, steps=steps, scope="mcp:" + uid,
+                         parent_thought_id=parent_thought_id, adaptive=adaptive)
 
     @mcp.tool()
-    @audit("triplex_feedback", lambda k: f"{len(k.get('fact_ids') or [])} × {k.get('valence')}")
-    def triplex_feedback(fact_ids: List[str] = Field(..., min_length=1,
-                                                     description="Путь из triplex_think, по порядку"),
-                         valence: float = Field(..., ge=-1, le=1,
-                                                description=">0 — мысль подтвердилась, <0 — ошибка"),
-                         thought_id: Optional[str] = Field(
-                             None, description="id из triplex_think; без него берётся последняя мысль"),
-                         ctx: Context = None) -> Dict[str, Any]:
-        """Фаза 4: обратное кредитование пути (limbic-like), без изменения I10.
+    @audit("triplex_feedback", lambda k: (f"{len(k.get('fact_ids') or [])} × {k.get('valence')}"
+                                          if not k.get("verdicts") else
+                                          f"{len(k['verdicts'])} verdict(s)"))
+    def triplex_feedback(
+            fact_ids: List[str] = Field(default_factory=list,
+                                        description="Путь из triplex_think, по порядку (старый вызов)"),
+            valence: Optional[float] = Field(None, ge=-1, le=1,
+                                             description=">0 — мысль подтвердилась, <0 — ошибка"),
+            thought_id: Optional[str] = Field(
+                None, description="id из triplex_think; без него берётся последняя мысль"),
+            verdicts: Optional[List[dict]] = Field(
+                None, description="Phase4+: [{fact_id, valence, reason}] — оценка каждого звена"),
+            overall_valence: Optional[float] = Field(
+                None, ge=-1, le=1, description="Общая оценка мысли при verdicts"),
+            outcome: str = Field("", description="accepted | rejected | partial | needs_source"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Фаза 4+: обратное кредитование мысли, без изменения I10.
 
-        Факты должны принадлежать этой мысли: произвольный id не подкрепляется.
+        Старый вызов `fact_ids + valence` работает как раньше. Новый — `verdicts`
+        с причиной good/irrelevant/outdated/wrong_relation/missing_link/contradiction.
+        Факты должны принадлежать одному из путей мысли; чужой id отвергается.
         """
         uid, mem, e = mem_of(ctx)
         if e:
             return e
         try:
-            out = mem.feedback(fact_ids, valence, thought_id=thought_id, scope="mcp:" + uid)
+            out = mem.feedback(fact_ids, valence, thought_id=thought_id, scope="mcp:" + uid,
+                               verdicts=verdicts, overall_valence=overall_valence, outcome=outcome)
         except (ValueError, KeyError) as exc:
             return _err(str(exc))
         if out.get("status") == "rejected":
@@ -556,6 +571,50 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return mem.graph(max_edges=max_edges, scope="mcp:" + uid)
 
     @mcp.tool()
+    @audit("triplex_thoughts", lambda k: f"limit={k.get('limit')} goal={k.get('goal', '')}")
+    def triplex_thoughts(limit: int = Field(20, ge=1, le=200),
+                         goal: str = Field("", description="Фильтр по цели или подцели"),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """История мыслей текущего пользователя: цели, пути, исходы. Мысли живут после перезапуска."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        rows = mem.thoughts.recent(limit, goal=goal, scope="mcp:" + uid)
+        return {"user": uid, "count": len(rows), "thoughts": rows}
+
+    @mcp.tool()
+    @audit("triplex_impulses", lambda k: f"limit={k.get('limit')} min_count={k.get('min_count')}")
+    def triplex_impulses(limit: int = Field(5, ge=1, le=20),
+                         min_count: int = Field(1, ge=1, le=10),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Автономные мысли: дистиллят импульсов из журнала — кандидаты в заметку или скилл.
+
+        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник,
+        затем реши note_write(kind=self) или skill_write. Отклонённые мысли не попадают.
+        """
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count)
+        return {"user": uid, "count": len(rows), "candidates": rows,
+                "note": "кандидаты не являются фактами; для факта нужны triplex_ingest + triplex_assert"}
+
+    @mcp.tool()
+    @audit("triplex_reflect", lambda k: f"thought_id={k.get('thought_id')}")
+    def triplex_reflect(thought_id: str = Field(..., description="id из triplex_think"),
+                        ctx: Context = None) -> Dict[str, Any]:
+        """Разобрать конкретную мысль: все пути, альтернативы, открытые вопросы, обратную связь."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        row = mem.thoughts.get(thought_id)
+        if row is None:
+            return _err("мысль с таким thought_id не найдена в журнале")
+        if row.get("scope") and row["scope"] != "mcp:" + uid:
+            return _err("мысль принадлежит другому scope")
+        return row
+
+    @mcp.tool()
     def activity_recent(limit: int = Field(30, ge=1, le=200), ctx: Context = None) -> Dict[str, Any]:
         """Последние действия сервера для вас: поиски, сохранения, ошибки (новые сверху).
         Агенту — чтобы не повторять уже сделанную работу и видеть, что не удалось."""
@@ -570,6 +629,16 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         uid, mem, e = mem_of(ctx)
         if e:
             return e
+        # Каталог строится из реального реестра инструментов: ручной список
+        # однажды уже разошёлся с сигнатурой code_search.
+        def brief(tool) -> str:
+            doc = (tool.description or "").strip().splitlines()
+            text = doc[0] if doc else tool.name
+            args = [a for a in (tool.parameters or {}).get("properties", {}) if a != "ctx"]
+            suffix = "; args: " + ", ".join(args[:9]) if args else ""
+            return text[:180] + suffix
+
+        tools = {t.name: brief(t) for t in mcp._tool_manager.list_tools()}
         return {
             "server": SERVER_NAME,
             "version": SERVER_VERSION,
@@ -578,36 +647,28 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                         "документов; ответы без источника не записываются."),
             "workflow": [
                 "Перед нетривиальной задачей: triplex_search с формулировкой задачи.",
-                "Фаза 4: triplex_think(query, goal) — пустить импульс и получить мысль с путём;",
-                "если мысль подтвердилась/опровергнулась — triplex_feedback(path, valence, "
-                "thought_id из результата think); чужие id не принимаются.",
-                "После решения: triplex_ingest (получить doc_id), затем triplex_assert с источником.",
+                "Фаза 4+: triplex_think(query, goal) — пустить импульс и получить мысль: path, paths, "
+                "alternatives, open_questions и thought_id;",
+                "если мысль подтвердилась/опровергнулась — triplex_feedback(fact_ids из thought.path, "
+                "valence, thought_id из triplex_think) или verdicts=[{fact_id, valence, reason}] "
+                "с outcome; чужие id не принимаются.",
+                "История мыслей живёт после перезапуска: triplex_thoughts(limit, goal), "
+                "triplex_reflect(thought_id) — разбор путей и обратной связи.",
+                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты "
+                "на note_write(kind=self) или skill_write; публикует агент, а не сервер.",
+                "После решения: triplex_ingest (получить doc_id), затем triplex_assert с doc_id и span=[start,end].",
+                "Устаревший факт: triplex_supersede(old_fact_id, ..., valid_from, doc_id, span) или triplex_retract.",
                 "Свежие факты, документация, сравнения: web_search, затем web_fetch для полного текста.",
                 "Картинка по описанию: image_generate (локальный EasyDiffusion, fallback на Pollinations).",
                 "Что уже делалось и что сорвалось: activity_recent.",
                 "Что накоплено: triplex_graph (узлы и связи) или triplex_stats.",
             ],
-            "tools": {
-                "triplex_ingest": "сохранить документ, извлечь факты (doc_id нужен для triplex_assert)",
-                "triplex_search": "гибридный поиск + активация графа (goal задаёт направление)",
-                "triplex_think": "импульс по графу: активация, путь мысли, источники",
-                "triplex_feedback": "валентность мысли: подкрепить или ослабить пройденный путь",
-                "triplex_query": "действующие факты по субъекту, отношению или объекту",
-                "triplex_assert / triplex_supersede / triplex_retract / triplex_confirm": "записать, "
-                    "вытеснить, отозвать, подтвердить или опровергнуть факт",
-                "triplex_graph": "карта нейронов памяти",
-                "triplex_check": "проверка инвариантов журнала",
-                "web_search / web_fetch": "поиск в интернете и чтение публичной страницы",
-                "image_generate": "картинка по описанию: prompt, steps, width, height, seed, backends; "
-                    "возвращает file_path, url /images/... и саму картинку",
-                "activity_recent": "журнал действий пользователя",
-                "triplex_facts": "действующие факты с автором (agent)",
-                "triplex_link": "привязать написание к сущности",
-                "identity_*, core_*": "личная идентичность и общее ядро (с карантином)",
-            },
+            "tools": tools,
+            "tools_count": len(tools),
             "memory_scope": cfg.memory_scope,
-            "memory_note": ("общая память: все ваши агенты пишут в одно хранилище; автор каждого факта — "
-                            "поле agent" if cfg.memory_scope == "shared" else "память у каждого пользователя своя"),
+            "memory_note": ("общая память: все пользователи/токены сервера пишут в одно хранилище; "
+                            "автор каждого факта — поле agent"
+                            if cfg.memory_scope == "shared" else "память у каждого пользователя своя"),
             "state": mem.stats(),
             "recent_activity": activity.recent(uid, 5),
         }
@@ -622,7 +683,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"server": SERVER_NAME, "version": SERVER_VERSION, "user": uid,
                 "admin": is_admin(uid), "code_access": uid in cfg.code_users,
                 "web_backends": web.backends_order(), "searxng_configured": bool(os.getenv("SEARXNG_URL")),
-                "image_backends": images.cfg.backends}
+                "image_backends": images.cfg.backends,
+                "code_roots": sorted(cfg.code_roots)}
 
     return mcp
 

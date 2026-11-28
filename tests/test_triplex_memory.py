@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Ядро ТРИПЛЕКСИИ (M1–M4): документы, индексы, экстракция, A1–A5, retrieval, decay, перезапуск."""
 import json
+import urllib.error
 
 import pytest
 
@@ -54,6 +55,111 @@ def test_garbage_raises_extraction_error_and_extractor_retries_once():
     with pytest.raises(ExtractionError):
         make_extractor(llm)("текст")
     assert len(calls) == 2
+
+
+def test_empty_llm_answer_gives_actionable_extraction_error(monkeypatch):
+    import pulsenet.triplex.extract as extract_mod
+
+    class Resp:
+        def read(self):
+            return b'{"choices":[{"message":{"content":null}}]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(extract_mod.urllib.request, "urlopen", lambda *a, **k: Resp())
+    with pytest.raises(ExtractionError, match="TRIPLEX_LLM_MODEL"):
+        extract_mod.openai_chat_caller("http://llm/v1", "vlm-model")("промпт")
+
+
+def test_json_from_reasoning_content_is_recovered(monkeypatch):
+    """Даже при выключенном thinking модель может положить JSON в reasoning_content."""
+    import pulsenet.triplex.extract as extract_mod
+
+    payload = json.dumps({"facts": [{"s": "кот", "r": "лежит_на", "o": "коврик",
+                                     "evidence": "кот лежит на коврике", "conf": 0.9}]},
+                         ensure_ascii=False)
+
+    class Resp:
+        def read(self):
+            return json.dumps({"choices": [{"message": {
+                "content": None, "reasoning_content": "размышляю... " + payload + " всё"}}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(extract_mod.urllib.request, "urlopen", lambda *a, **k: Resp())
+    got = extract_mod.openai_chat_caller("http://llm/v1", "vlm-model")("промпт")
+    assert json.loads(got)["facts"][0]["s"] == "кот"
+
+
+def test_empty_reasoning_is_mentioned_in_error(monkeypatch):
+    import pulsenet.triplex.extract as extract_mod
+
+    class Resp:
+        def read(self):
+            return b'{"choices":[{"message":{"content":null,"reasoning_content":"' + b"x" * 30 + b'"}}]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(extract_mod.urllib.request, "urlopen", lambda *a, **k: Resp())
+    with pytest.raises(ExtractionError, match=r"reasoning_content: 30 симв\."):
+        extract_mod.openai_chat_caller("http://llm/v1", "vlm-model")("промпт")
+
+
+def test_extra_body_400_fallback_is_logged(caplog, monkeypatch):
+    """Откат без extra_body включает reasoning — это должно быть видно в логах."""
+    import pulsenet.triplex.extract as extract_mod
+
+    class Resp:
+        def read(self):
+            return b'{"choices":[{"message":{"content":"{}"}}]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    seen = []
+
+    def urlopen(req, **kwargs):
+        body = json.loads(req.data.decode("utf-8"))
+        seen.append(body)
+        if "think" not in body:
+            return Resp()
+        raise urllib.error.HTTPError(req.full_url, 400, "bad field", {}, None)
+
+    monkeypatch.setattr(extract_mod.urllib.request, "urlopen", urlopen)
+    with caplog.at_level("WARNING", logger="pulsenet.extract"):
+        assert extract_mod.openai_chat_caller("http://llm/v1", "m",
+                                              extra_body={"think": False})("промпт") == "{}"
+    assert len(seen) == 2 and "think" not in seen[1]
+    assert any("повторяем без подавления reasoning" in r.message for r in caplog.records)
+
+
+def test_retry_prompt_explicitly_bans_reasoning():
+    prompts = []
+
+    def llm(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return "не json"
+        return json.dumps({"facts": []})
+
+    make_extractor(llm)("текст")
+    assert len(prompts) == 2
+    assert "thinking/reasoning" in prompts[1] and "в content" in prompts[1]
 
 
 # ---------- write path ----------
@@ -143,6 +249,35 @@ def test_two_strong_candidates_ask_user(mem):
     assert action == "ask" and len(cands) == 2
 
 
+def test_unrelated_short_name_not_linked_by_strong_cosine(mem, monkeypatch):
+    """Боевой прогон: bge-m3 даёт cos 0.86 между «Ёлка» и «2026» — не должен линковать."""
+    eid = mem._create_entity("2026", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.93)])
+    action, got, _, _ = mem.link_entity("Ёлка", "other")
+    assert action == "create" and got is None
+
+
+def test_unrelated_phrase_not_linked_by_mid_cosine(mem, monkeypatch):
+    eid = mem._create_entity("pulsenet-unified", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.72)])
+    action, got, _, _ = mem.link_entity("факт только с источником doc_id и span")
+    assert action == "create" and got is None
+
+
+def test_mid_cosine_needs_more_than_one_shared_token(mem, monkeypatch):
+    eid = mem._create_entity("экстракция фактов Phase3", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.72)])
+    action, got, _, _ = mem.link_entity("Проект Phase3")
+    assert action == "create" and got is None
+
+
+def test_different_model_version_not_linked_even_at_strong_cosine(mem, monkeypatch):
+    eid = mem._create_entity("google/gemma-4-26b-a4b-qat возвращает пустой content", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.93)])
+    action, got, _, _ = mem.link_entity("google/gemma-4-e4b")
+    assert action == "create" and got is None
+
+
 # ---------- A3: relations ----------
 
 def test_relation_alias_and_proposal(mem):
@@ -151,6 +286,27 @@ def test_relation_alias_and_proposal(mem):
     canon, how = mem.normalize_relation("ужасно любит")
     assert how == "proposed" and canon == "ужасно любит"
     assert mem.relations[canon]["proposed"] is True
+
+
+def test_negated_relation_is_not_mapped_by_cosine(mem, monkeypatch):
+    mem.define_relation("загружает", aliases=["загружает"])
+    monkeypatch.setattr(mem.rel_index, "topk", lambda v, k: [("загружает", 0.95)])
+    canon, how = mem.normalize_relation("не умеет")
+    assert (canon, how) == ("не умеет", "proposed")
+
+
+def test_positive_relation_not_mapped_to_negation(mem, monkeypatch):
+    """Боевой прогон: работает_в превращалось в не_является по косинусу."""
+    mem.define_relation("не_является")
+    monkeypatch.setattr(mem.rel_index, "topk", lambda v, k: [("не_является", 0.95)])
+    assert mem.normalize_relation("работает_в") == ("работает_в", "proposed")
+
+
+def test_relation_mapping_needs_token_overlap(mem, monkeypatch):
+    """сидит_на не должно становиться проведена_на из-за общего «на»."""
+    mem.define_relation("проведена_на")
+    monkeypatch.setattr(mem.rel_index, "topk", lambda v, k: [("проведена_на", 0.95)])
+    assert mem.normalize_relation("сидит_на") == ("сидит_на", "proposed")
 
 
 # ---------- A5: decay / archive ----------

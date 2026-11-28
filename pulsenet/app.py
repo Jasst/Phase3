@@ -45,6 +45,27 @@ FAIL_STREAK_LIMIT = 3
 IDLE_ROUNDS_LIMIT = 2
 # Раунды подряд, где все вызовы не разобраны (нет name/arguments): отдельная причина останова.
 BAD_ROUNDS_LIMIT = 2
+# Сколько подряд раундов с одним и тем же набором вызовов считаются зацикливанием
+# (даже в безлимитном режиме AGENT_MAX_ROUNDS=0).
+CYCLE_ROUNDS = 3
+# Главный аргумент инструмента — по нему определяем повтор, игнорируя служебные поля
+# (session_id, model, limit): один и тот же текст не становится новым делом из-за них.
+TOOL_LOOP_ARGS = ("text", "query", "url", "prompt", "message", "task", "goal", "question")
+# Сколько символов рабочего пространства можно отдать системе: длинный скил не должен
+# вытеснять персону и инструкции инструментов при общей обрезке system_max.
+AGENT_CONTEXT_MAX = 8000
+
+
+def tool_loop_signature(name: str, args: dict) -> str:
+    """Ключ повтора: инструмент + главный аргумент (первые 300 символов)."""
+    head = ""
+    for key in TOOL_LOOP_ARGS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            head = value.strip()[:300]
+            break
+    return name + ":" + head
+
 
 # Персона явно сообщает модели про инструменты. Без неё локальная модель отвечает
 # «я текстовая нейросеть и не могу отправить картинку», хотя image_generate подключён.
@@ -217,7 +238,8 @@ class App:
         self._mcp = MCPClient(
             (self.env.get("PULSENET_MCP_URL") or "http://127.0.0.1:8010/mcp").strip(),
             (self.env.get("PULSENET_CHAT_MCP_TOKEN") or "").strip(),
-            cooldown=float(self.limits["mcp_cooldown"]))
+            cooldown=float(self.limits["mcp_cooldown"]),
+            ingest_timeout=_env_num(self.env, "PULSENET_MCP_INGEST_TIMEOUT", 180.0, 30.0, 1800.0))
         self.mcp_tools_enabled = (bool(self._mcp.token) and
                                   self.env.get("PULSENET_CHAT_TOOLS", "1") != "0")
         self._mcp_specs_cache: Optional[Dict[str, dict]] = None
@@ -364,11 +386,14 @@ class App:
         encoder = self._make_encoder(data_dir)
         extractor = None
         if self.env.get("TRIPLEX_EXTRACT", "1") != "0":
+            from .memory_service import _extraction_extra_body
+
             speaker = self.env.get("TRIPLEX_USER_NAME", "").strip() or None
+            extra_body = _extraction_extra_body(self.env)
 
             def llm_call(prompt: str) -> str:
                 base = self.backend.base_url
-                return openai_chat_caller(base, self.extraction_model())(prompt)
+                return openai_chat_caller(base, self.extraction_model(), extra_body=extra_body)(prompt)
             extractor = make_extractor(llm_call, speaker=speaker)
         min_cos = float(self.env.get("TRIPLEX_MIN_COS", "0.35"))
         return TriplexMemory(os.path.join(data_dir, "triplex"), encoder=encoder, extractor=extractor,
@@ -402,17 +427,13 @@ class App:
                 self._busy_cv.wait(timeout=1.0)
 
     def _flush_batch(self, batch: list) -> None:
-        per_chat: Dict[str, List[str]] = {}
-        roles: Dict[str, str] = {}
+        # Индексируем по сообщениям, а не одним склеенным документом: так сохраняются
+        # границы реплик и экстракция меньше теряет факты на длинном тексте.
         for text, chat_id, role in batch:
             key = chat_id or "default"
-            per_chat.setdefault(key, []).append(text)
-            roles.setdefault(key, role)
-        for chat_id, texts in per_chat.items():
-            joined = "\n".join(texts)
             for attempt in range(MEMORY_RETRIES):
                 try:
-                    self.ingest(joined, session_id=chat_id, role=roles[chat_id])
+                    self.ingest(text, session_id=key, role=role)
                     break
                 except MemoryUnavailable as exc:
                     if attempt == MEMORY_RETRIES - 1:
@@ -654,8 +675,8 @@ class App:
         return Outcome(True, final or "Субагент не дал ответа.", label=f"Субагент: «{_preview(task, 60)}»",
                        detail=f"вызовов: {calls}")
 
-    def _agent_context(self, message: str, names: List[str]) -> str:
-        """Правила (AGENTS.md), каталог навыков, самонаблюдения и навыки, подходящие к запросу.
+    def _agent_context(self, message: str, names: List[str], budget: Optional[int] = None) -> str:
+        """Правила (AGENTS.md), каталог навыков, самонаблюдения и план активных скилов.
         Всё необязательно: при ошибке чтения агент работает без этого блока."""
         parts: List[str] = []
         ws_on = any(n in names for n in WORKSPACE_TOOLS_NAMES)
@@ -674,13 +695,31 @@ class App:
             notes = self.workspace.self_notes()
             if notes:
                 parts.append(notes)
-            for skill in self.workspace.skill_match(message, k=1):
-                body = skill["body"].strip()[:4000]
-                parts.append(f"Подходящий навык «{skill['name']}» (применяй его шаги):\n{body}")
+            matched = self.workspace.skill_match(message, k=3)
+            if matched:
+                plan = [f"- {s['name']}: {_preview(s.get('description',''), 120)}" for s in matched]
+                parts.append("Активированные скилы (применяй по релевантности, не перечисляй пользователю без запроса):\n" + "\n".join(plan))
+                for i, skill in enumerate(matched[:2], 1):
+                    body = skill.get("body", "").strip()[:2500]
+                    parts.append(f"Скил {i} «{skill['name']}»:\n{body}")
         except Exception as exc:                  # noqa: BLE001
             self.log_error("рабочее пространство агента", exc)
             return ""
-        return "\n\n".join(parts)
+        # Бюджет именно этого блока: общая обрезка system_max режет хвост вместе с
+        # протоколом инструментов, а здесь можно пожертвовать только скилами/заметками.
+        kept: List[str] = []
+        used = 0
+        cap = AGENT_CONTEXT_MAX if budget is None else max(1200, min(AGENT_CONTEXT_MAX, int(budget)))
+        for part in parts:
+            room = cap - used
+            if room <= 0:
+                break
+            if len(part) > room:
+                part = _fit_text(part, room) if room >= 140 else ""
+            if part:
+                kept.append(part)
+                used += len(part) + 2
+        return "\n\n".join(kept)
 
     def memory_context(self, message: str) -> str:
         if not self.memory_enabled:
@@ -699,15 +738,40 @@ class App:
         return ("Факты и фрагменты из памяти пользователя (используй, только если относятся к вопросу; "
                 "источники указаны):\n" + ctx)
 
-    def _tool_recall(self, query: str, k: int) -> dict:
-        # Инструмент чата не должен перезаписывать мысль, пущенную пользователем в графе.
-        return self.memory.recall(query, k_facts=k, activate=True, remember_thought=False)
+    def _tool_recall(self, query: str, k: int, scope: str = "", remember_thought: bool = True) -> dict:
+        # Чат хранит след мысли в своём scope, чтобы авто-feedback мог ссылаться на thought_id,
+        # не затирая мысль пользователя в графе/веб-интерфейсе.
+        return self.memory.recall(query, k_facts=k, activate=True,
+                                  remember_thought=remember_thought, scope=scope)
 
     def _tool_remember(self, text: str, chat_id: str) -> dict:
         if not self.memory_enabled:
             return {"status": "disabled"}
         self.index_async(text, chat_id, "user", force=True)
         return {"status": "queued"}
+
+    def _auto_memory_feedback(self, tools, stop_reason: str, has_answer: bool,
+                              failures: int, trace: List[str]) -> None:
+        """Консервативный авто-feedback: только явные сигналы, без переписывания фактов."""
+        if not self.memory_enabled or getattr(tools, "feedback_sent", False):
+            return
+        thought_id = getattr(tools, "thought_id", "")
+        path = list(getattr(tools, "thought_path", []) or [])
+        if not thought_id or not path:
+            return
+        # Явный отрицательный сигнал: инструменты сорвались/ответа нет.
+        if failures > 0 or stop_reason in {"failures", "bad_calls", "llm_error"} or not has_answer:
+            valence, outcome = -0.25, "rejected"
+        # Явный положительный сигнал: ответ получен, ошибок не было, явных дыр не видно.
+        elif stop_reason == "model_done" and has_answer and failures == 0 and not getattr(tools, "gaps", []):
+            valence, outcome = 0.15, "accepted"
+        else:
+            return
+        try:
+            self.memory.feedback(fact_ids=path[:8], valence=valence, thought_id=thought_id, outcome=outcome)
+            tools.feedback_sent = True
+        except Exception as exc:                  # noqa: BLE001 — авто-обучение не должно ломать ответ
+            self.log_error("авто-обратная связь памяти", exc)
 
     def graph(self, max_edges: int = 200, scope: str = "") -> dict:
         """Карта «нейронов» памяти для интерфейса и других клиентов."""
@@ -817,6 +881,8 @@ class App:
         rounds = calls_used = failures = fail_streak = idle_rounds = bad_streak = 0
         continuations = truncations = 0
         seen_calls: Dict[str, Outcome] = {}
+        recent_sigs: List[frozenset] = []   # последние раунды: защита от цикла без лимита раундов
+        impulse_pending = False       # мысль пущена, но явной оценки ещё не было
         shown_notes: set = set()          # пояснения о сокращении контекста — один раз за ход
         trace: List[str] = []
         stop_reason = "model_done"
@@ -852,14 +918,17 @@ class App:
 
         # Инструменты: локальные + динамический каталог MCP (image_generate, triplex_*, ...).
         mcp_specs = self._mcp_tool_specs()
-        tools = ChatTools(recall=self._tool_recall,
+        memory_scope = f"chat:{uid or 'anon'}:{chat_id or 'default'}"
+        tools = ChatTools(recall=lambda q, k: self._tool_recall(q, k, scope=memory_scope, remember_thought=True),
                           remember=lambda text: self._tool_remember(text, chat_id),
                           mcp_call=self._mcp_tool_call if self.mcp_tools_enabled else None,
                           mcp_specs=mcp_specs,
                           workspace=self.workspace,
-                          on_event=lambda kind, payload: on_delta(kind, payload))
+                          on_event=lambda kind, payload: on_delta(kind, payload),
+                          memory=self.memory if self.memory_enabled else None)
         # Субагент получает инструменты текущего хода (без записи и без рекурсии).
         # Подключаем до available(): иначе инструмент subagent не попадёт в каталог.
+        names = tools.available(web=web, memory=self.memory_enabled)
         tools.set_subagent(lambda task, requested: self._run_subagent(
             task, tools, names, requested, on_delta, is_cancelled, origin=message))
         names = tools.available(web=web, memory=self.memory_enabled)
@@ -917,7 +986,9 @@ class App:
         ident = self._identity_context(uid)
         if ident:
             system.append(ident)
-        rules = self._agent_context(user_text, names)
+        # Оставляем место персоне, инструкциям инструментов и протоколу оркестрации.
+        rules = self._agent_context(user_text, names,
+                                    budget=lim["system_max"] - 2600)
         if rules:
             system.append(rules)
         mem = self.memory_context(user_text)
@@ -925,10 +996,19 @@ class App:
             system.append(mem)
         if names:
             system.append(instructions(names, specs, native=native_enabled))
+        system.append(
+            "Оркестрация: для нетривиальной задачи сначала проверяй память (memory_search/memory_think), "
+            "при необходимости запускай независимые инструменты параллельно в одном шаге. "
+            "Если задача распадается на независимые подзадачи, используй subagent и затем синтезируй один ответ. "
+            "Не имитируй параллельную работу текстом; финальный ответ должен быть согласованным.")
         system_text = "\n\n".join(system)
-        if len(system_text) > lim["system_max"]:
+        # Системное сообщение _fit_messages не трогает, поэтому его бюджет должен
+        # считаться и от context_max: иначе длинный каталог инструментов вытесняет
+        # результаты инструментов и общий запрос уходит выше лимита.
+        system_cap = min(lim["system_max"], max(2200, lim["context_max"] - 800))
+        if len(system_text) > system_cap:
             before = len(system_text)
-            system_text = _fit_text(system_text, lim["system_max"])
+            system_text = _fit_text(system_text, system_cap)
             fit_notes.append(f"системный контекст сокращён: {before} → {len(system_text)} симв.")
         messages: List[dict] = [{"role": "system", "content": system_text}] if system_text else []
         messages += self._history(chat_id)
@@ -1045,15 +1125,21 @@ class App:
             # Причина финала определяется ДО запроса к модели: последний вызов
             # всегда делается с явной просьбой дать текст, а не с выбрасыванием tool_call.
             force_stop = ""
-            if not unlimited:
-                if fail_streak >= FAIL_STREAK_LIMIT:
-                    force_stop = "failures"
-                elif bad_streak >= BAD_ROUNDS_LIMIT:
-                    force_stop = "bad_calls"
-                elif idle_rounds >= IDLE_ROUNDS_LIMIT:
-                    # Два раунда подряд модель лишь повторяла уже сделанные вызовы — прогресса нет.
-                    force_stop = "no_progress"
-                elif max_rounds and rounds >= max_rounds:
+            # Эти проверки работают и безлимитном агенте: он всё ещё может вызывать
+            # инструменты сколько угодно раз, но не должен круглить один и тот же набор.
+            if fail_streak >= FAIL_STREAK_LIMIT:
+                force_stop = "failures"
+            elif bad_streak >= BAD_ROUNDS_LIMIT:
+                force_stop = "bad_calls"
+            elif idle_rounds >= IDLE_ROUNDS_LIMIT:
+                # Два раунда подряд модель лишь повторяла уже сделанные вызовы — прогресса нет.
+                force_stop = "no_progress"
+            elif len(recent_sigs) >= CYCLE_ROUNDS and len(set(recent_sigs[-CYCLE_ROUNDS:])) == 1:
+                # Один и тот же набор инструментов три раунда подряд — зацикливание
+                # (например, ingest/facts/graph про одно и то же сообщение).
+                force_stop = "no_progress"
+            if not force_stop and not unlimited:
+                if max_rounds and rounds >= max_rounds:
                     force_stop = "round_limit"
                 elif max_calls and calls_used >= max_calls:
                     force_stop = "call_limit"
@@ -1326,6 +1412,14 @@ class App:
                     batch_sigs[signature] = len(items)
                     items.append({"idx": idx, "name": name, "args": args, "sig": signature, "run": True})
 
+            # Импульс нужно оценить, пока активационный след жив. Напоминание даём
+            # следующим сообщением, а не в финале: там уже запрещены вызовы инструментов.
+            if any(it["name"] in ("triplex_think", "memory_think") and not it.get("skipped")
+                   for it in items):
+                impulse_pending = True
+            if any(it["name"] in ("triplex_feedback", "memory_feedback") and not it.get("skipped")
+                   for it in items):
+                impulse_pending = False
             to_run = [it for it in items if it.get("run")]
             step_kw = {"step": current} if tool_accepts_step() else {}
 
@@ -1388,6 +1482,14 @@ class App:
             idle_rounds = 0 if any(it.get("run") for it in items) else idle_rounds + 1
             bad_streak = bad_streak + 1 if items and all(it.get("bad") for it in items) else 0
             fail_streak = fail_streak + 1 if had_error else 0
+            # Подпись раунда по смыслу вызовов (главный аргумент, без служебных полей).
+            # Три одинаковых подписи подряд = зацикливание даже при AGENT_MAX_ROUNDS=0.
+            round_sig = frozenset(tool_loop_signature(it["name"], it.get("args") or {})
+                                  for it in items if not it.get("skipped"))
+            if round_sig:
+                recent_sigs.append(round_sig)
+            else:
+                recent_sigs.clear()
             hint = ""
             if had_error and reflection > 0:
                 reflection -= 1
@@ -1402,7 +1504,11 @@ class App:
             next_is_final = limit_hit
             final_hint = ("Следующий ответ должен быть итоговым: ответь текстом по собранным "
                           "результатам, без новых вызовов инструментов.")
-            tail = "\n\n".join(x for x in (hint, final_hint if next_is_final else "") if x)
+            impulse_hint = (
+                "Импульс ещё не оценён: вызови triplex_feedback(thought_id из triplex_think), "
+                "пока след жив (~15 с)." if impulse_pending and not next_is_final else "")
+            tail = "\n\n".join(x for x in (hint, impulse_hint,
+                                           final_hint if next_is_final else "") if x)
             # Подсказки — сообщением пользователя, а не system: шаблоны llama.cpp/Jinja
             # отклоняют system посреди диалога, и ход падал с HTTP 400/500.
             if native_mode:
@@ -1434,6 +1540,8 @@ class App:
                       "Модель написала <tool_result> без реального вызова инструмента")
             parts[:] = []
             answer = ""
+        self._auto_memory_feedback(tools, stop_reason, bool(answer), failures, trace)
+
         if stop_reason == "model_done":
             # Причина в трассе должна совпадать с реальным ответом: раньше при любом
             # нормальном финале писалось «без текста», хотя текст уже был показан.
@@ -1507,6 +1615,11 @@ class App:
             "index_pending": self.index_pending(),
             "memory": mstats,
             "embedder": self._embedder_status(mstats),
+            "thought_orchestrator": {
+                "enabled": True,
+                "llm_parallel": self.limits.get("llm_parallel", 1),
+                "parallel_tools": self.limits.get("parallel", 1),
+            },
             "errors": self.recent_errors(),
         }
 

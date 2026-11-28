@@ -130,15 +130,33 @@ def test_chat_ingest_forwards_selected_model_to_mcp(mcp_stack, tmp_path, monkeyp
     calls = []
     real_call = app.memory.client.call
 
-    def spy(name, args):
+    def spy(name, args, timeout=None):
         calls.append((name, dict(args)))
-        return real_call(name, args)
+        return real_call(name, args, timeout=timeout)
 
     monkeypatch.setattr(app.memory.client, "call", spy)
     app.ingest("Нел работает над BiChat.", session_id="c1", role="user")
     ingest = [a for n, a in calls if n == "triplex_ingest"][-1]
     assert ingest["model"] == "model-from-chat"
     assert app.status()["fact_model"] == "model-from-chat"
+
+
+def test_chat_memory_impulses_through_real_mcp(mcp_stack, tmp_path, monkeypatch):
+    from pulsenet.tools import ChatTools
+
+    app = _chat_app(tmp_path, mcp_stack["url"], mcp_stack["chat"])
+    calls = []
+    real_call = app.memory.client.call
+
+    def spy(name, args, timeout=None):
+        calls.append((name, dict(args)))
+        return real_call(name, args, timeout=timeout)
+
+    monkeypatch.setattr(app.memory.client, "call", spy)
+    ct = ChatTools(lambda q, k: {}, lambda text: {}, web=False, memory=app.memory)
+    out = ct.run("memory_impulses", {"limit": 3, "min_count": 1})
+    assert out.ok                                   # сервер жив, даже если кандидатов ещё нет
+    assert any(n == "triplex_impulses" for n, _ in calls)
 
 
 def test_chat_stats_and_status_through_mcp(mcp_stack, tmp_path):
@@ -180,6 +198,32 @@ def test_client_without_token_is_unavailable():
     client = MCPClient("http://127.0.0.1:9/mcp", "")
     with pytest.raises(MemoryUnavailable):
         client.call("triplex_stats")
+
+
+def test_ingest_uses_separate_long_timeout():
+    """Боевой прогон: экстракция gemma длиннее общего таймаута MCP-клиента."""
+    from pulsenet.mcp_client import RemoteMemory
+
+    seen = []
+
+    class FakeClient:
+        ingest_timeout = 180.0
+
+        def call(self, name, args, timeout=None):
+            seen.append((name, dict(args), timeout))
+            return {"doc_id": "d:1", "status": "ok"}
+
+    RemoteMemory(FakeClient()).ingest("текст", session_id="s", model="gemma")
+    assert seen == [("triplex_ingest",
+                     {"text": "текст", "session_id": "s", "role": "user", "model": "gemma"}, 180.0)]
+
+    client = MCPClient("http://127.0.0.1:9/mcp", "t", timeout=30.0)
+    assert client.timeout == 30.0 and client.ingest_timeout == 180.0
+
+    app = App({"PULSENET_MEMORY": "local", "PULSENET_MCP_INGEST_TIMEOUT": "45"},
+              data_dir=tempfile.mkdtemp())
+    assert app._mcp.ingest_timeout == 45.0
+    assert app._mcp.timeout == 30.0
 
 
 def test_http_error_is_unwrapped_from_taskgroup():

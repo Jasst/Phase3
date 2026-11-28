@@ -32,9 +32,12 @@ from .docstore import DocStore
 from .encoder import HashEncoder
 from .index import LSHIndex, VectorIndex, rrf
 from .journal import ConflictError, Fact, FactJournal
+from .noise import is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
+from .thoughts import ThoughtLog, ThoughtState, plan_budget, split_goal
 
 LINK_HI = 0.85       # A2: cos ≥ 0.85 → link
 LINK_LO = 0.70       # A2: 0.70 ≤ cos < 0.85 → link с conf×0.7
+LEX_LINK_MIN = 0.6   # A2: плюс словарное покрытие, иначе бге-подобные эмбеддинги склеивают мусор
 REL_COS = 0.80       # A3: cos ≥ 0.80 → map
 CONF_PRIOR = 0.8     # калибровка: conf = llm_report × 0.8
 THOUGHT_HALF_LIFE_SEC = 15.0   # Phase4: полураспад следа мысли в графе
@@ -68,6 +71,19 @@ def _tokens(text: str) -> List[str]:
     return out
 
 
+def _lex_overlap(a: str, b: str) -> float:
+    """Покрытие токенами меньшего из двух имён: страховка от ложного link по косинусу."""
+    ta, tb = set(_tokens(a)), set(_tokens(b))
+    return len(ta & tb) / min(len(ta), len(tb)) if ta and tb else 0.0
+
+
+def _same_version(a: str, b: str) -> bool:
+    """Имена с разными версиями/моделями (gemma-4-e4b vs gemma-4-26b) не склеиваются."""
+    va = {t for t in _tokens(a) if any(ch.isdigit() for ch in t)}
+    vb = {t for t in _tokens(b) if any(ch.isdigit() for ch in t)}
+    return not va or not vb or va == vb
+
+
 def _entity_id(canonical: str, etype: str) -> str:
     return "e:" + hashlib.sha1(f"{canonical.lower()}|{etype}".encode("utf-8")).hexdigest()[:12]
 
@@ -89,6 +105,11 @@ class TriplexMemory:
         self.docs = DocStore(os.path.join(root, "docs.jsonl"), chunk_chars=chunk_chars)
         self.journal = FactJournal(os.path.join(root, "journal.jsonl"))
         self._meta_path = os.path.join(root, "meta.jsonl")
+        # Phase4+: журнал мыслей и оценочные штрафы от структурированной обратной связи.
+        # Штрафы живут в meta.jsonl и поэтому переживают перезапуск вместе с boost.
+        self.thoughts = ThoughtLog(os.path.join(root, "thoughts.jsonl"))
+        self._source_penalty: Dict[str, float] = {}
+        self._disputed: set = set()
 
         self.entities: Dict[str, dict] = {}       # entity_id -> {canonical, type, aliases}
         self._alias_to_entity: Dict[str, str] = {}
@@ -132,14 +153,32 @@ class TriplexMemory:
             if rec["alias"] not in ent["aliases"]:
                 ent["aliases"].append(rec["alias"])
             self._alias_to_entity.setdefault(rec["alias"].lower(), rec["entity_id"])
+        elif rec["op"] == "entity_noise":          # чистка старого графа: узел больше не связывается
+            ent = self.entities.get(rec["entity_id"])
+            if ent is not None:
+                ent["noisy"] = True
+                for a in [ent["canonical"]] + list(ent.get("aliases", [])):
+                    if self._alias_to_entity.get(a.lower()) == rec["entity_id"]:
+                        self._alias_to_entity.pop(a.lower(), None)
         elif rec["op"] == "relation":
             canon = rec["canonical"]
+            old = self.relations.get(canon, {})
             self.relations[canon] = {"aliases": list(rec.get("aliases", [])),
                                      "functional": bool(rec.get("functional", False)),
                                      "tau_days": rec.get("tau_days"),
-                                     "proposed": bool(rec.get("proposed", False))}
+                                     "proposed": bool(rec.get("proposed", False)),
+                                     "penalty": float(old.get("penalty") or rec.get("penalty") or 0.0)}
             for a in [canon] + self.relations[canon]["aliases"]:
                 self._rel_alias[a.lower()] = canon
+        elif rec["op"] == "relation_penalty":
+            name = rec["relation"]
+            rel = self.relations.setdefault(name, {"aliases": [], "functional": False,
+                                                   "tau_days": None, "proposed": True})
+            rel["penalty"] = max(0.0, min(0.6, float(rec.get("value") or 0.0)))
+        elif rec["op"] == "source_penalty":
+            self._source_penalty[str(rec["doc_id"])] = max(0.0, min(0.6, float(rec.get("value") or 0.0)))
+        elif rec["op"] == "disputed":
+            self._disputed.add(str(rec["fact_id"]))
         else:
             raise ValueError(f"неизвестная meta-операция {rec['op']!r}")
 
@@ -197,11 +236,18 @@ class TriplexMemory:
             key = r.strip().lower()
             if key in self._rel_alias:
                 return self._rel_alias[key], "known"
-            if self.rel_index.keys:
+            # Отрицание меняет смысл в обе стороны: «не умеет» нельзя приравнять к
+            # «загружает», а «работает_в» — к существующему «не_является». Боевой прогон
+            # показал именно такую инверсию. Косинусный маппинг дополнительно требует
+            # словарного покрытия, иначе «сидит_на» превращается в «проведена_на».
+            negation = ("не ", "не_", "без ")
+            if self.rel_index.keys and not key.startswith(negation):
                 vec = self.encoder.embed([r.strip()])[0]
-                top = self.rel_index.topk(vec, 1)
-                if top and top[0][1] >= REL_COS:
-                    return top[0][0], "mapped"
+                for canonical, cos in self.rel_index.topk(vec, 8):
+                    if cos < REL_COS or canonical.startswith(negation):
+                        continue
+                    if _lex_overlap(r, canonical) >= LEX_LINK_MIN:
+                        return canonical, "mapped"
             canon = r.strip()
             self._write_meta({"op": "relation", "canonical": canon, "aliases": [],
                               "functional": False, "tau_days": None, "proposed": True})
@@ -223,22 +269,33 @@ class TriplexMemory:
         with self._lock:
             key = name.strip().lower()
             eid = self._alias_to_entity.get(key)
-            if eid and self._type_compat(etype, self.entities[eid]["type"]):
+            if (eid and not self.entities[eid].get("noisy")
+                    and self._type_compat(etype, self.entities[eid]["type"])):
                 return "link", eid, 1.0, []
             if not self.entity_index.keys:
                 return "create", None, 1.0, []
             vec = self.encoder.embed([name.strip()])[0]
             cands = []
             for e, cos in self.entity_index.topk(vec, 8):
+                if self.entities[e].get("noisy"):
+                    continue
                 if self._type_compat(etype, self.entities[e]["type"]):
                     cands.append((e, cos))
-            strong = [c for c in cands if c[1] >= LINK_HI]
+            # bge-m3 на коротких строках даёт завышенный базовый cos (~0.86 у «Ёлка» и
+            # «2026»), поэтому словарное покрытие требуется и для сильных кандидатов.
+            # Синонимы/написания связываются явно через triplex_link, а не по косинусу.
+            strong = [c for c in cands if c[1] >= LINK_HI
+                      and _same_version(name, self.entities[c[0]]["canonical"])
+                      and _lex_overlap(name, self.entities[c[0]]["canonical"]) >= LEX_LINK_MIN]
             if len(strong) >= 2:
                 return "ask", None, 1.0, [{"entity_id": e, "canonical": self.entities[e]["canonical"],
                                            "cos": round(c, 3)} for e, c in strong]
             if len(strong) == 1:
                 return "link", strong[0][0], 1.0, []
-            mid = [c for c in cands if LINK_LO <= c[1] < LINK_HI]
+            mid = [c for c in cands
+                   if LINK_LO <= c[1] < LINK_HI
+                   and _same_version(name, self.entities[c[0]]["canonical"])
+                   and _lex_overlap(name, self.entities[c[0]]["canonical"]) >= LEX_LINK_MIN]
             if mid:
                 return "link", mid[0][0], 0.7, []
             return "create", None, 1.0, []
@@ -313,7 +370,7 @@ class TriplexMemory:
                     self.chunk_index.add(c.chunk_id, v)
                     self.chunk_lsh.add(c.chunk_id, v)
             out = {"doc_id": doc.doc_id, "status": "ok", "facts": [],
-                   "needs_confirmation": [], "relations_proposed": []}
+                   "needs_confirmation": [], "relations_proposed": [], "dropped": []}
             use_extractor = extractor or self.extractor
             if use_extractor is None:
                 out["status"] = "no_extractor"
@@ -325,13 +382,38 @@ class TriplexMemory:
                 out["error"] = str(exc)
                 return out
 
-            types = {e["name"].lower(): e["type"] for e in extracted.get("entities", [])}
+            types = {e["name"].lower(): e["type"] for e in extracted.get("entities", [])
+                     if not is_noise_entity(e["name"])}
             valid_from = doc.recorded_at
-            for f in extracted.get("facts", []):
-                a = doc.text.find(f["evidence"])
+            for d in extracted.get("dropped") or []:
+                out["dropped"].append(d)
+            for f in extracted.get("facts") or []:
+                span = f.get("span")
+                if isinstance(span, (list, tuple)) and len(span) == 2:
+                    a, b = int(span[0]), int(span[1])
+                    if a < 0 or b > len(doc.text) or b <= a:
+                        a = doc.text.find(f.get("evidence", ""))
+                        b = a + len(f.get("evidence", "")) if a >= 0 else -1
+                else:
+                    ev = f.get("evidence", "")
+                    a = doc.text.find(ev) if isinstance(ev, str) else -1
+                    b = a + len(ev) if a >= 0 else -1
                 if a < 0:                                     # защита повторно: span из текста
+                    out["dropped"].append({"reason": "evidence_not_found",
+                                           "fact": {"s": f.get("s"), "r": f.get("r"), "o": f.get("o")}})
                     continue
-                span = [a, a + len(f["evidence"])]
+                # Шум экстракции не должен становиться узлом: иначе «ты» склеивает
+                # несвязанные факты в один хаб и портит активационные пути.
+                s_noise, o_noise = noise_reason(f["s"]), noise_reason(f["o"])
+                if s_noise or o_noise:
+                    out["dropped"].append({"reason": "noise", "noise_reason": s_noise or o_noise,
+                                           "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
+                    out["facts"].append({"status": "rejected_noise",
+                                         "message": "шумная сущность",
+                                         "reason": s_noise or o_noise,
+                                         "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
+                    continue
+                span = [a, b]
                 s_act, s_id, s_cf, s_c = self.link_entity(f["s"], types.get(f["s"].lower()))
                 o_act, o_id, o_cf, o_c = self.link_entity(f["o"], types.get(f["o"].lower()))
                 if "ask" in (s_act, o_act):
@@ -393,7 +475,8 @@ class TriplexMemory:
                coarse: int = 24, depth: int = 2, include_archived: bool = False,
                budget_facts_chars: int = 3200, budget_chunks_chars: int = 1600,
                activate: bool = False, goal: str = "", steps: int = 3,
-               scope: str = "", remember_thought: bool = True) -> dict:
+               scope: str = "", remember_thought: bool = True, adaptive: bool = True,
+               parent_thought_id: Optional[str] = None) -> dict:
         with self._lock:
             as_of = as_of or _now()
             t = _dt(as_of)
@@ -404,17 +487,46 @@ class TriplexMemory:
             by_id = {f.fact_id: f for f in live}
             allowed = set(by_id)
 
+            # Phase4+: цель разлагается на подцели и участвует уже в отборе seeds.
+            subs = split_goal(goal) if adaptive and activate else []
+            budget = plan_budget(len(live), goal, k_facts, steps) if adaptive and activate else {
+                "steps": steps, "top_k": max(coarse, k_facts * 2), "fanout": 4,
+                "beam": 1, "subgoals": []}
+            if subs:
+                # Чистые кью подцелей: если смешать их с query, цель перестаёт
+                # различать факты, одинаково близкие к самому вопросу.
+                cue_vecs = [self.encoder.embed_query([s])[0] for s in subs]
+            else:
+                cue_vecs = [qv]
+
             # Stage 1: coarse
             seeds: List[str] = []
             if allowed:
                 fl = self.fact_lsh.topk(qv, 64, allowed)
                 ff = [k for k, _ in self.fact_index.topk(qv, 64, allowed)]
-                seeds = [k for k, _ in rrf([fl, ff])][:coarse]
-                # порог релевантности для стартовых фактов; граф расширяем только от релевантных
+                seed_rank = [k for k, _ in rrf([fl, ff])]
+                if subs:
+                    # каждая подцель добавляет своих кандидатов, а не только переранжирует
+                    for cv in cue_vecs:
+                        gl = self.fact_lsh.topk(cv, 32, allowed)
+                        gf = [k for k, _ in self.fact_index.topk(cv, 32, allowed)]
+                        seed_rank.extend(k for k, _ in rrf([gl, gf])[:24])
+                seeds = list(dict.fromkeys(seed_rank))[:coarse]
+                # порог релевантности: запрос ИЛИ любая подцель. Goal расширяет,
+                # но не вытесняет запрос — старые вызовы без goal ведут себя как раньше.
                 qtok = set(_tokens(query))
-                seeds = [fid for fid in seeds
-                         if self._relevant(self._fact_cos(fid, qv),
-                                           set(_tokens(self._fact_text(by_id[fid]))), qtok)]
+                gtok = set(_tokens(" ".join(subs))) if subs else set()
+                kept = []
+                for fid in seeds:
+                    ftok = set(_tokens(self._fact_text(by_id[fid])))
+                    cos = self._fact_cos(fid, qv)
+                    if self._relevant(cos, ftok, qtok):
+                        kept.append(fid)
+                    elif gtok and self._relevant(
+                            max([cos] + [self._fact_cos(fid, cv) for cv in cue_vecs]),
+                            ftok, gtok):
+                        kept.append(fid)
+                seeds = kept
             chunk_rank = [k for k, _ in self.chunk_index.topk(qv, coarse)]
 
             # Stage 2: expand. Phase4 — активационный поток вместо плоского BFS.
@@ -422,19 +534,22 @@ class TriplexMemory:
             thought: Optional[activation_layer.Thought] = None
             thought_meta: Optional[dict] = None
             if activate and seeds:
-                cue_text = " ".join(x for x in (query, goal or "") if x).strip()
-                cue_vec = self.encoder.embed_query([cue_text])[0]
                 thought = activation_layer.run(
-                    self, seeds, live, by_id, qv, cue_vec, t, query, goal=goal,
-                    steps=steps, top_k=max(coarse, k_facts * 2),
+                    self, seeds, live, by_id, qv, cue_vecs,
+                    t, query, goal=goal, steps=budget["steps"], top_k=budget["top_k"],
+                    fanout=budget["fanout"], beam=budget["beam"],
                 )
                 path_w = dict(thought.activation)
                 candidates = list(dict.fromkeys(
                     seeds + thought.path + [fid for fid in path_w if fid not in seeds]
                 ))
-                thought_meta = thought.to_dict(self)
+                tid = uuid.uuid4().hex[:12] if remember_thought else ""
+                state = ThoughtState.from_thought(
+                    thought, thought_id=tid, scope=scope,
+                    parent_thought_id=parent_thought_id, subgoals=subs)
+                thought_meta = state.to_dict(self)
                 if remember_thought:
-                    thought_meta["thought_id"] = uuid.uuid4().hex[:12]
+                    self.thoughts.append(state)
                     self._thoughts[scope] = {"thought": thought_meta, "at": time.monotonic()}
             else:
                 adj = self._adjacency(live)
@@ -536,55 +651,338 @@ class TriplexMemory:
     # ---------- Phase4: мысль и валентность ----------
 
     def think(self, query: str, goal: str = "", as_of: Optional[str] = None,
-              k: int = 8, steps: int = 3, scope: str = "") -> dict:
-        """Запустить активационный поток и вернуть Thought (а не просто top-k фактов)."""
-        r = self.recall(query, as_of=as_of, k_facts=k, activate=True, goal=goal,
-                        steps=steps, scope=scope)
-        return r["thought"] or {"status": "empty", "query": query, "goal": goal,
-                                "steps": [], "path": [], "facts": [], "activation": {}}
+              k: int = 8, steps: int = 3, scope: str = "",
+              parent_thought_id: Optional[str] = None, adaptive: bool = True) -> dict:
+        """Запустить координированные потоки мыслей и вернуть синтезированную Thought."""
+        out = self.think_orchestrated(query, goal=goal, as_of=as_of, k=k, steps=steps,
+                                      scope=scope, parent_thought_id=parent_thought_id,
+                                      adaptive=adaptive)
+        return out.get("thought") or {"status": "empty", "query": query, "goal": goal,
+                                      "steps": [], "path": [], "facts": [], "activation": {},
+                                      "paths": [], "alternatives": [], "open_questions": [],
+                                      "conflicts": []}
 
-    def feedback(self, fact_ids: List[str], valence: float, thought_id: Optional[str] = None,
-                 scope: Optional[str] = None) -> dict:
-        """Обратное кредитование по пути мысли: valence ∈ [-1, 1].
+    def _thought_stream_specs(self, query: str, goal: str) -> List[dict]:
+        subs = split_goal(goal)
+        specs = []
+        base_goal = goal or query
+        if subs:
+            # Три подцели + verify: скептика не должно пропадать на сложной цели.
+            for i, sub in enumerate(subs[:3], 1):
+                specs.append({"id": f"goal-{i}", "query": query, "goal": sub, "weight": 1.0, "kind": "subgoal"})
+        else:
+            specs.append({"id": "goal-1", "query": query, "goal": base_goal, "weight": 1.0, "kind": "goal"})
+        # Скептический поток: ищет конфликты/ограничения. Раньше он возникал
+        # только при одной подцели — именно там, где проверка нужнее всего, его не было.
+        specs.append({"id": "verify", "query": query,
+                      "goal": f"проверить ограничения и противоречия: {base_goal}",
+                      "weight": 0.8, "kind": "verify"})
+        return specs[:4]
 
-        Если передан scope (MCP/интерфейс), факты должны принадлежать сохранённой
-        мысли — иначе агент мог бы подкрепить произвольный факт. Локальные вызовы
-        без scope сохраняют старое поведение для регрессий и тестов.
+    def think_orchestrated(self, query: str, goal: str = "", as_of: Optional[str] = None,
+                           k: int = 8, steps: int = 3, scope: str = "",
+                           parent_thought_id: Optional[str] = None, adaptive: bool = True) -> dict:
+        """Координированный multi-stream think: несколько потоков активации + синтез."""
+        with self._lock:
+            as_of = as_of or _now()
+            t = _dt(as_of)
+            live = self.journal.query(as_of=as_of)
+            live = [f for f in live if not self.is_archived(f, t)]
+            by_id = {f.fact_id: f for f in live}
+            allowed = set(by_id)
+            qv = self.encoder.embed_query([query])[0]
+            specs = self._thought_stream_specs(query, goal)
+            streams = []
+            for spec in specs:
+                subgoal = spec["goal"]
+                subs = split_goal(subgoal) if adaptive else [subgoal]
+                cue_vecs = [self.encoder.embed_query([s])[0] for s in subs] if subs else [qv]
+                budget = plan_budget(len(live), subgoal, k, steps) if adaptive else {
+                    "steps": steps, "top_k": max(12, k * 2), "fanout": 4, "beam": 2, "subgoals": subs}
+                # seed selection
+                seeds = []
+                if allowed:
+                    fl = self.fact_lsh.topk(qv, 64, allowed)
+                    ff = [k_ for k_, _ in self.fact_index.topk(qv, 64, allowed)]
+                    seed_rank = [k_ for k_, _ in rrf([fl, ff])]
+                    for cv in cue_vecs:
+                        gl = self.fact_lsh.topk(cv, 32, allowed)
+                        gf = [k_ for k_, _ in self.fact_index.topk(cv, 32, allowed)]
+                        seed_rank.extend(k_ for k_, _ in rrf([gl, gf])[:24])
+                    seen = set()
+                    for fid in seed_rank:
+                        if fid in seen or fid not in by_id:
+                            continue
+                        seen.add(fid)
+                        seeds.append(fid)
+                        if len(seeds) >= budget.get("top_k", 24):
+                            break
+                if not seeds:
+                    streams.append({"spec": spec, "thought": None, "seeds": []})
+                    continue
+                th = activation_layer.run(
+                    self, seeds, live, by_id, qv, cue_vecs, t, query, goal=subgoal,
+                    steps=budget["steps"], top_k=budget["top_k"], fanout=budget["fanout"], beam=budget.get("beam", 2))
+                streams.append({"spec": spec, "thought": th, "seeds": seeds[:8]})
+
+            synthesized = self._synthesize_streams(query, goal, streams, by_id, scope,
+                                                    parent_thought_id=parent_thought_id)
+            if synthesized.get("thought_id"):
+                self._thoughts[scope or ""] = {"thought": synthesized, "at": time.monotonic()}
+            return {"status": synthesized.get("status", "empty"), "thought": synthesized,
+                    "streams": [{
+                        "id": s["spec"]["id"], "kind": s["spec"]["kind"], "goal": s["spec"]["goal"],
+                        "seed_count": len(s["seeds"]),
+                        "status": (s["thought"].status if s["thought"] else "empty"),
+                        "path": [self._fact_text(by_id[f]) for f in (s["thought"].path if s["thought"] else []) if f in by_id][:6],
+                    } for s in streams]}
+
+    def _synthesize_streams(self, query: str, goal: str, streams: List[dict], by_id: Dict[str, Fact],
+                            scope: str, parent_thought_id: Optional[str] = None) -> dict:
+        # Собираем активации и пути из всех потоков
+        merged_act: Dict[str, float] = {}
+        merged_paths: List[dict] = []
+        conflicts = []
+        open_questions = []
+        subgoals = []
+        for s in streams:
+            spec = s["spec"]
+            th = s["thought"]
+            subgoals.append(spec["goal"])
+            if th is None:
+                continue
+            w = float(spec.get("weight", 1.0))
+            for fid, a in (th.activation or {}).items():
+                merged_act[fid] = merged_act.get(fid, 0.0) + a * w
+            for p in (th.paths or []):
+                item = dict(p)
+                item["stream"] = spec["id"]
+                item["score"] = round(float(p.get("score", 0.0)) * w, 6)
+                merged_paths.append(item)
+            for c in (th.conflicts or []):
+                if c not in conflicts:
+                    conflicts.append(c)
+            for q in (th.open_questions or []):
+                if q not in open_questions:
+                    open_questions.append(q)
+        # нормализуем и выбираем лучший путь
+        merged_paths.sort(key=lambda p: (-float(p.get("score", 0.0)), len(p.get("ids") or [])))
+        seen_keys = set()
+        uniq_paths = []
+        for p in merged_paths:
+            key = tuple(p.get("ids") or [])
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            uniq_paths.append(p)
+        primary = uniq_paths[0]["ids"] if uniq_paths else []
+        thought_id = uuid.uuid4().hex[:12]
+        status = "conflict" if conflicts else ("ok" if primary else "empty")
+        # собрать ThoughtState-подобный dict
+        def line(fid: str) -> dict:
+            f = by_id.get(fid)
+            return {
+                "fact_id": fid,
+                "text": self._fact_text(f) if f is not None else fid,
+                "relation": f.r if f is not None else None,
+                "activation": round(merged_act.get(fid, 0.0), 4),
+                "source": f.source if f is not None else None,
+                "confidence": round(f.confidence, 4) if f is not None else None,
+            }
+        ranked = sorted(merged_act.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        # Диагностика потоков уходит вместе с мыслью: агент видит, какой поток
+        # дал путь и сколько seed-фактов в него вошло, а не только итог.
+        stream_meta = [{
+            "id": s["spec"]["id"],
+            "kind": s["spec"]["kind"],
+            "goal": s["spec"]["goal"],
+            "seed_count": len(s["seeds"]),
+            "status": (s["thought"].status if s["thought"] else "empty"),
+            "path": [self._fact_text(by_id[f]) for f in (s["thought"].path if s["thought"] else [])
+                     if f in by_id][:6],
+        } for s in streams]
+        thought = {
+            "status": status,
+            "query": query,
+            "goal": goal,
+            "thought_id": thought_id,
+            "scope": scope,
+            "parent_thought_id": parent_thought_id,
+            "subgoals": subgoals,
+            "mode": "orchestrated",
+            "paths": uniq_paths[:6],
+            "alternatives": uniq_paths[1:6],
+            "open_questions": open_questions[:10],
+            "conflicts": conflicts[:10],
+            "path": [line(fid) for fid in primary],
+            "facts": [line(fid) for fid, _ in ranked],
+            "activation": {fid: round(a, 4) for fid, a in ranked},
+            "path_length": len(primary),
+            "steps": [{"step": 1, "active": len(merged_act), "streams": len(streams)}],
+            "streams": stream_meta,
+            "stream_steps": [{"id": m["id"], "steps": (s["thought"].steps if s["thought"] else [])}
+                             for m, s in zip(stream_meta, streams)],
+            "outcome": {},
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        # сохранить в журнал мыслей
+        try:
+            state = ThoughtState(thought_id=thought_id, scope=scope, parent_thought_id=parent_thought_id,
+                                 query=query, goal=goal, subgoals=subgoals, mode="orchestrated",
+                                 status=status, activation=dict(merged_act), path=list(primary),
+                                 paths=uniq_paths[:6], alternatives=uniq_paths[1:6],
+                                 open_questions=open_questions[:10], conflicts=conflicts[:10],
+                                 steps=thought["steps"], streams=stream_meta)
+            self.thoughts.append(state)
+        except Exception:
+            pass
+        return thought
+
+    # Причины структурированных verdict'ов и их вклад в подкрепление.
+    _VERDICT_SCALE = {
+        "good": 1.0, "irrelevant": 1.0, "outdated": 0.5,
+        "wrong_relation": 0.5, "missing_link": 0.3, "contradiction": 1.0,
+    }
+
+    def feedback(self, fact_ids: Optional[List[str]] = None, valence: Optional[float] = None,
+                 thought_id: Optional[str] = None, scope: Optional[str] = None,
+                 verdicts: Optional[List[dict]] = None,
+                 overall_valence: Optional[float] = None, outcome: str = "") -> dict:
+        """Обратное кредитование мысли. Старый вызов (fact_ids, valence) работает как раньше.
+
+        Phase4+ добавляет структурированные verdict'ы: для каждого факта можно
+        указать свою валентность и причину. Причины влияют не только на boost,
+        но и наprior отношения/надёжность источника/флаг спорного факта.
+        Если передан scope (MCP/интерфейс), все факты должны принадлежать хотя
+        бы одному пути мысли — произвольный id по-прежнему отвергается.
         """
-        ids = [str(i) for i in (fact_ids or [])]
-        if scope is not None:
-            thought, err = self._feedback_thought(ids, thought_id, scope)
-            if err:
-                return {"status": "rejected", "message": err}
-        updates = activation_layer.apply_valence(self, ids, valence)
-        return {"status": "ok", "updates": [{"fact_id": fid, "amount": a} for fid, a in updates]}
+        with self._lock:
+            ids = [str(i) for i in (fact_ids or [])]
+            v = valence if valence is not None else overall_valence
+            items: List[dict] = []
+            for verdict in verdicts or []:
+                if not isinstance(verdict, dict):
+                    return {"status": "rejected", "message": "verdicts: ожидается список объектов"}
+                fid = str(verdict.get("fact_id") or "")
+                try:
+                    vv = float(verdict.get("valence", v if v is not None else 0.0))
+                except (TypeError, ValueError):
+                    return {"status": "rejected", "message": "verdicts: неверная valence"}
+                reason = str(verdict.get("reason") or "good")
+                if reason not in self._VERDICT_SCALE:
+                    return {"status": "rejected", "message": f"неизвестная причина: {reason}"}
+                items.append({"fact_id": fid, "valence": max(-1.0, min(1.0, vv)), "reason": reason})
+                ids.append(fid)
+            ids = list(dict.fromkeys(ids))
+            if items:
+                # Один факт — один verdict за мысль: иначе boost складывается дважды.
+                by_fid: Dict[str, dict] = {}
+                for item in items:
+                    by_fid.setdefault(item["fact_id"], item)
+                items = list(by_fid.values())
+            if not ids and not items:
+                return {"status": "rejected", "message": "нужны fact_ids или verdicts"}
+            if v is None and not items:
+                return {"status": "rejected", "message": "нужна valence или overall_valence"}
+
+            thought = None
+            if scope is not None:
+                thought, err = self._feedback_thought(ids, thought_id, scope)
+                if err:
+                    return {"status": "rejected", "message": err}
+
+            updates: List[Tuple[str, float]] = []
+            if items:
+                for item in items:
+                    fid = item["fact_id"]
+                    amount = item["valence"] * self._VERDICT_SCALE[item["reason"]]
+                    updates.extend(activation_layer.apply_valence(
+                        self, [fid], amount, at=thought.get("as_of") if thought else None))
+                    self._apply_verdict(fid, item["reason"])
+            else:
+                updates = activation_layer.apply_valence(self, ids, float(v or 0.0))
+
+            tid = (thought or {}).get("thought_id") or thought_id or ""
+            if tid and scope is not None:
+                self.thoughts.event(tid, "feedback", outcome=outcome or "ok", verdicts=items,
+                                    overall_valence=v)
+            return {
+                "status": "ok",
+                "updates": [{"fact_id": fid, "amount": a} for fid, a in updates],
+                "thought_id": tid,
+                "outcome": outcome or "ok",
+                "verdicts": items,
+            }
+
+    def _apply_verdict(self, fact_id: str, reason: str) -> None:
+        """Записать оценочный штраф в meta.jsonl (не в журнал фактов)."""
+        f = self.journal.facts.get(fact_id)
+        if f is None:
+            return
+        if reason == "wrong_relation":
+            name = self._rel_alias.get(f.r.lower(), f.r)
+            rel = self.relations.get(name, {})
+            old = float(rel.get("penalty") or 0.0)
+            self._write_meta({"op": "relation_penalty", "relation": name,
+                              "value": round(min(0.6, old + 0.05), 4)})
+            self._apply_meta({"op": "relation_penalty", "relation": name,
+                              "value": round(min(0.6, old + 0.05), 4)})
+        elif reason == "outdated":
+            doc_id = f.source.get("doc_id")
+            if doc_id:
+                old = self._source_penalty.get(doc_id, 0.0)
+                value = round(min(0.6, old + 0.05), 4)
+                self._write_meta({"op": "source_penalty", "doc_id": doc_id, "value": value})
+                self._apply_meta({"op": "source_penalty", "doc_id": doc_id, "value": value})
+        elif reason == "contradiction" and fact_id not in self._disputed:
+            self._write_meta({"op": "disputed", "fact_id": fact_id})
+            self._apply_meta({"op": "disputed", "fact_id": fact_id})
 
     def _feedback_thought(self, fact_ids: List[str], thought_id: Optional[str],
                           scope: str) -> Tuple[Optional[dict], str]:
         """Найти мысль по id (или последнюю в scope) и проверить, что факты из неё."""
-        entry, entry_key = None, scope
-        if thought_id:
-            for key, e in self._thoughts.items():
-                if e["thought"].get("thought_id") == thought_id:
-                    entry, entry_key = e, key
-                    break
-            if entry is None:
-                return None, "мысль с таким thought_id не найдена или уже угасла"
-        else:
-            entry = self._thoughts.get(scope)
-            if entry is None:
-                return None, "нет мысли: сначала вызовите think() или search(activate=True)"
-        thought, _ = self._decay_thought(entry)
-        if thought is None:
-            self._thoughts.pop(entry_key, None)
-            return None, "мысль угасла: пустите импульс заново"
-        allowed = {line["fact_id"] for line in (thought.get("path") or [])
-                   if isinstance(line, dict) and line.get("fact_id")}
-        allowed.update((thought.get("activation") or {}).keys())
-        extra = [fid for fid in fact_ids if fid not in allowed]
-        if extra:
-            return None, "факты не из этой мысли: " + ", ".join(extra[:5])
-        return thought, ""
+        with self._lock:
+            entry, entry_key = None, scope
+            if thought_id:
+                for key, e in self._thoughts.items():
+                    if e["thought"].get("thought_id") == thought_id:
+                        entry, entry_key = e, key
+                        break
+            else:
+                entry = self._thoughts.get(scope)
+                if entry is None:
+                    return None, "нет мысли: сначала вызовите think() или search(activate=True)"
+
+            thought = None
+            if entry is not None:
+                thought, _ = self._decay_thought(entry)
+                if thought is None:
+                    # Живой след угас (~15 с), но снимок остался в thoughts.jsonl.
+                    # Раньше с явным thought_id эта ветка сразу отдавала ошибку,
+                    # а повторный вызов находил журнал и проходил. Теперь журнал
+                    # проверяется в обоих случаях.
+                    self._thoughts.pop(entry_key, None)
+            if thought is None:
+                wanted = thought_id or (entry or {}).get("thought", {}).get("thought_id", "")
+                logged = self.thoughts.get(wanted) if wanted else None
+                # Явный thought_id — как и для живого следа — действует из любого
+                # scope; безымянный «последняя мысль» остаётся локальным для scope.
+                if logged is not None and (thought_id or not logged.get("scope")
+                                           or logged["scope"] == scope):
+                    return logged, ""
+                if thought_id:
+                    return None, "мысль с таким thought_id не найдена"
+                return None, "мысль угасла: пустите импульс заново"
+            allowed = {line["fact_id"] for line in (thought.get("path") or [])
+                       if isinstance(line, dict) and line.get("fact_id")}
+            allowed.update((thought.get("activation") or {}).keys())
+            for p in thought.get("paths") or []:
+                allowed.update(p.get("ids") or [])
+            extra = [fid for fid in fact_ids if fid not in allowed]
+            if extra:
+                return None, "факты не из этой мысли: " + ", ".join(extra[:5])
+            return thought, ""
 
     def _adjacency(self, live: List[Fact]) -> Dict[str, List[Fact]]:
         """Смежность сущностей для обхода.
@@ -609,6 +1007,12 @@ class TriplexMemory:
         индекс факта. Раньше инструмент писал в журнал напрямую: сущности не связывались,
         факт не попадал в поиск до перезапуска, дубли не отсекались."""
         with self._lock:
+            s_noise, o_noise = noise_reason(s_name), noise_reason(o_name)
+            if s_noise or o_noise:
+                return {"status": "rejected_noise",
+                        "message": "сущность похожа на местоимение, общее слово или обрывок фразы; "
+                                   "назовите конкретный объект",
+                        "reason": s_noise or o_noise}
             s_act, s_id, s_cf, s_c = self.link_entity(s_name)
             o_act, o_id, o_cf, o_c = self.link_entity(o_name)
             if "ask" in (s_act, o_act):
@@ -647,6 +1051,34 @@ class TriplexMemory:
         with self._lock:
             return self.journal.retract(fact_id, at=at)     # KeyError для неизвестного факта
 
+    def clean_noise(self, dry_run: bool = True) -> dict:
+        """Разовая чистка шумных сущностей, попавших в граф до включения фильтра.
+
+        По умолчанию только доклад (dry_run=True): журнал остаётся append-only,
+        поэтому даже при реальной чистке факты не удаляются, а отзываются (I3).
+        Узлы помечаются как шумные записью meta ``entity_noise`` и перестают
+        участвовать в link_entity.
+        """
+        with self._lock:
+            retracted = []
+            for f in self.journal.query():
+                s, o = self._ename(f.s), self._ename(f.o)
+                reasons = [r for r in (noise_reason(s), noise_reason(o)) if r]
+                if reasons:
+                    retracted.append({"fact_id": f.fact_id, "text": self._fact_text(f),
+                                      "reasons": reasons})
+            marked = []
+            for eid, ent in self.entities.items():
+                reason = noise_reason(ent["canonical"])
+                if reason and not ent.get("noisy"):
+                    marked.append({"entity_id": eid, "name": ent["canonical"], "reason": reason})
+            if not dry_run:
+                for item in retracted:
+                    self.journal.retract(item["fact_id"])
+                for item in marked:
+                    self._write_meta({"op": "entity_noise", "entity_id": item["entity_id"]})
+            return {"dry_run": bool(dry_run), "retracted": retracted, "entities_marked": marked}
+
     def agent_of(self, f: Fact) -> str:
         """Агент-автор факта: из source.agent, иначе из документа-источника."""
         if f.source.get("agent"):
@@ -672,10 +1104,12 @@ class TriplexMemory:
                 "docs": len(self.docs.docs),
                 "chunks": len(self.chunk_index),
                 "entities": len(self.entities),
+                "entities_noisy": sum(1 for e in self.entities.values() if e.get("noisy")),
                 "relations": len(self.relations),
                 "relations_proposed": sum(1 for r in self.relations.values() if r["proposed"]),
                 "facts_records": len(self.journal.facts),
                 "facts_active": len(self.journal.query()),
+                "thoughts_logged": len(self.thoughts),
                 "encoder": self.encoder.name,
                 "embed_model": getattr(self.encoder, "model", None),
                 "embed_dim": getattr(self.encoder, "dim", None),
@@ -764,14 +1198,39 @@ class TriplexMemory:
 
             thought_meta = None
             if thought:
+                # Legacy-проекция (path — список id) остаётся для старых клиентов;
+                # Phase4+ добавляет все пути, альтернативы и сигналы для карты.
+                path_ids = [line["fact_id"] for line in thought.get("path", [])
+                            if line.get("fact_id")]
+                paths = [p for p in (thought.get("paths") or [])
+                         if isinstance(p, dict) and p.get("ids")]
+                if not paths and path_ids:
+                    paths = [{"ids": path_ids, "score": 0.0, "reason": "primary",
+                              "activation": 0.0}]
+                # Открытые вопросы приходят текстом; для «призрачных» рёбер
+                # сопоставляем их с фактами, реально попавшими в срез графа.
+                open_ids: List[str] = []
+                for question in (thought.get("open_questions") or []):
+                    for f in shown:
+                        if self._fact_text(f) == question:
+                            if f.fact_id not in open_ids:
+                                open_ids.append(f.fact_id)
+                            break
                 thought_meta = {
                     "thought_id": thought.get("thought_id"),
                     "status": thought.get("status"),
                     "query": thought.get("query"),
                     "goal": thought.get("goal"),
                     "path_length": thought.get("path_length", 0),
-                    "path": [line["fact_id"] for line in thought.get("path", [])
-                             if line.get("fact_id")],
+                    "path": path_ids,
+                    # Phase4+
+                    "subgoals": list(thought.get("subgoals") or []),
+                    "paths": paths,
+                    "alternatives": list(thought.get("alternatives") or []),
+                    "open_questions": list(thought.get("open_questions") or []),
+                    "open_fact_ids": open_ids,
+                    "conflicts": [c for c in (thought.get("conflicts") or [])
+                                  if isinstance(c, dict) and c.get("fact_ids")],
                 }
 
             return {

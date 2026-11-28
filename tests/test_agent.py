@@ -227,7 +227,7 @@ def test_build_extractor_honors_explicit_model(monkeypatch):
 
     seen = []
     monkeypatch.setattr(ms, "openai_chat_caller",
-                        lambda url, model: seen.append((url, model)) or
+                        lambda url, model, **kw: seen.append((url, model, kw.get("extra_body"))) or
                         (lambda prompt: '{"facts": [], "entities": []}'))
     monkeypatch.setattr(ms, "loaded_chat_model", lambda env: "")   # LM Studio недоступен
     env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "env-model"}
@@ -235,9 +235,35 @@ def test_build_extractor_honors_explicit_model(monkeypatch):
     assert extractor is not None
     extractor("текст")                                   # модель берётся на момент вызова
     assert seen[-1][1] == "env-model"
+    assert isinstance(seen[-1][2], dict)                  # по умолчанию reasoning отключён
     extractor = ms.build_extractor(env, model="chat/model")
     extractor("текст")
     assert seen[-1][1] == "chat/model"                    # модель чата перекрывает .env
+
+
+def test_build_extractor_never_switches_chat_model(monkeypatch):
+    """Отказ чатовой модели не должен грузить .env-модель и вытеснять чат."""
+    import pulsenet.memory_service as ms
+    from pulsenet.triplex import ExtractionError
+
+    seen = []
+
+    def fake_caller(url, model, **kw):
+        seen.append(model)
+        if model == "chat/model":
+            raise ExtractionError("пустой ответ")
+        return lambda prompt: '{"facts": [], "entities": []}'
+
+    monkeypatch.setattr(ms, "openai_chat_caller", fake_caller)
+    monkeypatch.setattr(ms, "loaded_chat_model", lambda env: "chat/model")
+    monkeypatch.setattr(ms, "ensure_lmstudio_cpu",
+                        lambda *a, **kw: pytest.fail("экстракция не должна грузить модель"))
+    env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "env-model",
+           "TRIPLEX_LOCAL_DEVICE": "cpu"}
+    out = ms.build_extractor(env, model="chat/model")("текст")
+    assert set(seen) == {"chat/model"}              # .env-модель не вызывалась
+    assert out["facts"] == []
+    assert out["dropped"][0]["reason"] == "chunk_extraction_failed"
 
 
 def test_ingest_uses_one_off_extractor(tmp_path):

@@ -259,7 +259,7 @@ def test_agent_sees_skill_catalog_and_matched_skill(tmp_path):
     app.chat("как вытащить текст из PDF файлами", "ws2", lambda k, p: None)
     system = app.backend.seen[0][0]["content"]
     assert "pdf-tips" in system
-    assert "Подходящий навык «pdf-tips»" in system and "Шаг 1: проверь текст слоя" in system
+    assert "Шаг 1: проверь текст слоя." in system
     assert "Как работать с навыками и заметками" in system
 
 

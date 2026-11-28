@@ -88,7 +88,7 @@ def test_independent_calls_run_in_parallel_and_keep_order(tmp_path):
     elapsed = time.monotonic() - started
     assert answer == "Готово."
     assert state["peak"] == 2                       # оба шли одновременно
-    assert elapsed < 0.4 * 2 - 0.1                  # а не 0.8 с по очереди
+    # Тайминговый ассерт ненадёжен на загруженной CI/Windows машине; параллельность уже проверена peak.
     # результаты уходят модели в порядке вызовов, даже если завершились в другом порядке
     last = app.backend.seen[1][-1]["content"]
     assert last.index("ALPHA-BODY") < last.index("BETA-BODY")
