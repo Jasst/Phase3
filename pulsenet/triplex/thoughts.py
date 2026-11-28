@@ -95,6 +95,8 @@ class ThoughtState:
     open_questions: List[str] = field(default_factory=list)
     conflicts: List[dict] = field(default_factory=list)
     steps: List[dict] = field(default_factory=list)
+    # Диагностика потоков: откуда thoughts пришли, а не только итоговый путь.
+    streams: List[dict] = field(default_factory=list)
     outcome: dict = field(default_factory=dict)
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
@@ -123,6 +125,7 @@ class ThoughtState:
             open_questions=list(getattr(thought, "open_questions", []) or []),
             conflicts=list(getattr(thought, "conflicts", []) or []),
             steps=list(getattr(thought, "steps", []) or []),
+            streams=list(getattr(thought, "streams", []) or []),
         )
 
     def to_dict(self, mem=None, limit: int = 20) -> dict:
@@ -159,6 +162,7 @@ class ThoughtState:
             "alternatives": self.alternatives,
             "open_questions": self.open_questions,
             "conflicts": self.conflicts,
+            "streams": self.streams,
             "outcome": self.outcome,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -181,6 +185,7 @@ class ThoughtState:
                              for p in self.alternatives][:5],
             "open_questions": self.open_questions[:10],
             "conflicts": self.conflicts[:10],
+            "streams": self.streams[:4],
             "activation_summary": {fid: round(a, 4) for fid, a in
                                    sorted(self.activation.items(), key=lambda kv: (-kv[1], kv[0]))[:10]},
             "outcome": dict(self.outcome),
@@ -286,6 +291,76 @@ class ThoughtLog:
             rows = [r for r in rows if needle in (r.get("goal") or "").lower()
                     or any(needle in g.lower() for g in (r.get("subgoals") or []))]
         return [dict(r) for r in rows[:max(1, min(int(limit), 200))]]
+
+    def impulse_candidates(self, limit: int = 5, scope: str = "", min_count: int = 1) -> List[dict]:
+        """Дистиллят импульсов: кандидаты в заметки/скиллы из журнала мыслей.
+
+        Детерминированная группировка по (цель, путь), без LLM и без фоновых записей.
+        Журнал — источник, агент сам решает, что публиковать; отсев по scope обязателен.
+        """
+        with self._lock:
+            rows = [self._rows[tid] for tid in self._order if tid in self._rows]
+        if scope:
+            rows = [r for r in rows if not r.get("scope") or r["scope"] == scope]
+        groups: Dict[tuple, dict] = {}
+        for row in rows:
+            path = [str(fid) for fid in (row.get("path_ids") or []) if fid]
+            if not path:
+                continue
+            goal = str(row.get("goal") or row.get("query") or "").strip()
+            if not goal:
+                continue
+            outcome = dict(row.get("outcome") or {})
+            status = str(outcome.get("status") or "")
+            if status in {"rejected", "wrong", "contradiction"}:
+                continue
+            key = (goal.lower(), tuple(path))
+            g = groups.setdefault(key, {
+                "title": f"Импульс: {goal[:120]}",
+                "trigger": goal[:300],
+                "kind": "note",
+                "count": 0,
+                "score": 0.0,
+                "path_ids": path[:12],
+                "open_questions": [],
+                "conflicts": [],
+                "thought_ids": [],
+                "outcomes": [],
+            })
+            g["count"] += 1
+            g["thought_ids"].append(str(row.get("thought_id") or ""))
+            if status == "accepted":
+                g["score"] += 1.0
+            elif status in {"partial", "needs_source"}:
+                g["score"] += 0.4
+            else:
+                g["score"] += 0.15
+            g["outcomes"].append(status or "unrated")
+            for field in ("open_questions", "conflicts"):
+                for text in (row.get(field) or [])[:4]:
+                    if text not in g[field] and len(g[field]) < 5:
+                        g[field].append(text)
+        out = []
+        for g in groups.values():
+            if g["count"] < max(1, int(min_count)):
+                continue
+            g["thought_ids"] = list(dict.fromkeys(t for t in g["thought_ids"] if t))[:10]
+            # Повтор принятого пути — уже рецепт, кандидат в скилл. Одиночный
+            # дистиллят остаётся заметкой: правило без подтверждения не заводим.
+            g["kind"] = "skill_candidate" if g["count"] >= 2 and g["score"] >= 1.4 else "note"
+            g["score"] = round(g["score"], 3)
+            g["body"] = "\n".join([
+                f"Цель: {g['trigger']}",
+                f"Путь: {' → '.join(g['path_ids'][:6])} (подтверждений: {g['count']})",
+                f"Исходы: {', '.join(list(dict.fromkeys(g['outcomes']))[:4])}",
+                *([f"Открытый вопрос: {g['open_questions'][0]}"] if g["open_questions"] else []),
+                *([f"Конфликт: {g['conflicts'][0]}"] if g["conflicts"] else []),
+                f"Источник: {', '.join(g['thought_ids'][:3])}",
+            ])
+            g.pop("outcomes", None)
+            out.append(g)
+        out.sort(key=lambda g: (-g["score"], -g["count"], g["title"]))
+        return out[:max(1, min(int(limit), 20))]
 
     def _compact(self) -> None:
         """Ограничить рост файла: события старых мыслей сворачиваются в последнюю запись."""

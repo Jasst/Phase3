@@ -657,15 +657,16 @@ class TriplexMemory:
         specs = []
         base_goal = goal or query
         if subs:
-            for i, sub in enumerate(subs, 1):
+            # Три подцели + verify: скептика не должно пропадать на сложной цели.
+            for i, sub in enumerate(subs[:3], 1):
                 specs.append({"id": f"goal-{i}", "query": query, "goal": sub, "weight": 1.0, "kind": "subgoal"})
         else:
             specs.append({"id": "goal-1", "query": query, "goal": base_goal, "weight": 1.0, "kind": "goal"})
-        # дополнительный скептический поток: ищет конфликты/ограничения
-        if len(specs) == 1:
-            specs.append({"id": "verify", "query": query,
-                          "goal": f"проверить ограничения и противоречия: {base_goal}",
-                          "weight": 0.8, "kind": "verify"})
+        # Скептический поток: ищет конфликты/ограничения. Раньше он возникал
+        # только при одной подцели — именно там, где проверка нужнее всего, его не было.
+        specs.append({"id": "verify", "query": query,
+                      "goal": f"проверить ограничения и противоречия: {base_goal}",
+                      "weight": 0.8, "kind": "verify"})
         return specs[:4]
 
     def think_orchestrated(self, query: str, goal: str = "", as_of: Optional[str] = None,
@@ -779,6 +780,17 @@ class TriplexMemory:
                 "confidence": round(f.confidence, 4) if f is not None else None,
             }
         ranked = sorted(merged_act.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        # Диагностика потоков уходит вместе с мыслью: агент видит, какой поток
+        # дал путь и сколько seed-фактов в него вошло, а не только итог.
+        stream_meta = [{
+            "id": s["spec"]["id"],
+            "kind": s["spec"]["kind"],
+            "goal": s["spec"]["goal"],
+            "seed_count": len(s["seeds"]),
+            "status": (s["thought"].status if s["thought"] else "empty"),
+            "path": [self._fact_text(by_id[f]) for f in (s["thought"].path if s["thought"] else [])
+                     if f in by_id][:6],
+        } for s in streams]
         thought = {
             "status": status,
             "query": query,
@@ -797,6 +809,9 @@ class TriplexMemory:
             "activation": {fid: round(a, 4) for fid, a in ranked},
             "path_length": len(primary),
             "steps": [{"step": 1, "active": len(merged_act), "streams": len(streams)}],
+            "streams": stream_meta,
+            "stream_steps": [{"id": m["id"], "steps": (s["thought"].steps if s["thought"] else [])}
+                             for m, s in zip(stream_meta, streams)],
             "outcome": {},
             "created_at": _now(),
             "updated_at": _now(),
@@ -808,7 +823,7 @@ class TriplexMemory:
                                  status=status, activation=dict(merged_act), path=list(primary),
                                  paths=uniq_paths[:6], alternatives=uniq_paths[1:6],
                                  open_questions=open_questions[:10], conflicts=conflicts[:10],
-                                 steps=thought["steps"])
+                                 steps=thought["steps"], streams=stream_meta)
             self.thoughts.append(state)
         except Exception:
             pass
@@ -924,19 +939,30 @@ class TriplexMemory:
                     if e["thought"].get("thought_id") == thought_id:
                         entry, entry_key = e, key
                         break
-                if entry is None:
-                    # мысль угасла в графе, но осталась в журнале мыслей
-                    logged = self.thoughts.get(thought_id)
-                    if logged is not None and (not logged.get("scope") or logged["scope"] == scope):
-                        return logged, ""
-                    return None, "мысль с таким thought_id не найдена"
             else:
                 entry = self._thoughts.get(scope)
                 if entry is None:
                     return None, "нет мысли: сначала вызовите think() или search(activate=True)"
-            thought, _ = self._decay_thought(entry)
+
+            thought = None
+            if entry is not None:
+                thought, _ = self._decay_thought(entry)
+                if thought is None:
+                    # Живой след угас (~15 с), но снимок остался в thoughts.jsonl.
+                    # Раньше с явным thought_id эта ветка сразу отдавала ошибку,
+                    # а повторный вызов находил журнал и проходил. Теперь журнал
+                    # проверяется в обоих случаях.
+                    self._thoughts.pop(entry_key, None)
             if thought is None:
-                self._thoughts.pop(entry_key, None)
+                wanted = thought_id or (entry or {}).get("thought", {}).get("thought_id", "")
+                logged = self.thoughts.get(wanted) if wanted else None
+                # Явный thought_id — как и для живого следа — действует из любого
+                # scope; безымянный «последняя мысль» остаётся локальным для scope.
+                if logged is not None and (thought_id or not logged.get("scope")
+                                           or logged["scope"] == scope):
+                    return logged, ""
+                if thought_id:
+                    return None, "мысль с таким thought_id не найдена"
                 return None, "мысль угасла: пустите импульс заново"
             allowed = {line["fact_id"] for line in (thought.get("path") or [])
                        if isinstance(line, dict) and line.get("fact_id")}

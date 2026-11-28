@@ -331,6 +331,16 @@ def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
         return max([max(0.0, mem._fact_cos(fid, qv))]
                    + [max(0.0, mem._fact_cos(fid, c)) for c in cues])
 
+    pruned: Dict[str, float] = {}
+
+    def trim_tracked(values: Dict[str, float]) -> Dict[str, float]:
+        """Бюджет вырезает звенья — запоминаем их как открытые вопросы мысли."""
+        kept = _trim(values, top_k, ACT_THRESHOLD)
+        for fid, a in values.items():
+            if fid not in kept:
+                pruned[fid] = max(pruned.get(fid, 0.0), a)
+        return kept
+
     act: Dict[str, float] = {}
     for fid in seeds:
         f = by_id.get(fid)
@@ -340,7 +350,7 @@ def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
         a = edge_weight(mem, f, t, cos) * availability(mem, f, t)
         if a > 0:
             act[fid] = a
-    act = _trim(act, top_k, ACT_THRESHOLD)
+    act = trim_tracked(act)
     if not act:
         return thought
 
@@ -390,7 +400,7 @@ def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
         for fid, a in act.items():
             if fid not in nxt:
                 nxt[fid] = ACT_DECAY * a
-        nxt = _trim(nxt, top_k, ACT_THRESHOLD)
+        nxt = trim_tracked(nxt)
 
         thought.steps.append({
             "step": step + 1,
@@ -424,6 +434,15 @@ def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
         ranked_parents[nid] = uniq[:4]
     thought.paths, thought.alternatives, thought.open_questions = _alternatives(
         act, thought.parents, ranked_parents, path, rmatch, by_id, thought.beam, mem, t)
+    # Звенья, отсечённые top-k/порогом, тоже остаются вопросом, если они были
+    # близки к бюджету. Раньше в open_questions попадали только лишние родители.
+    for fid, _ in sorted(pruned.items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
+        f = by_id.get(fid)
+        if f is None:
+            continue
+        text = mem._fact_text(f)
+        if text not in thought.open_questions and len(thought.open_questions) < 8:
+            thought.open_questions.append(text)
     thought.conflicts = _conflicts(mem, act, by_id)
     thought.status = "conflict" if thought.conflicts else "ok"
     return thought

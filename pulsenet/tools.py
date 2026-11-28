@@ -24,7 +24,7 @@ from .toolcalls import COMMANDS, agent_limits
 from .workspace import Workspace, WorkspaceError
 
 MEMORY_TOOLS = ("memory_search", "memory_remember")
-MEMORY_THINK_TOOLS = ("memory_think", "memory_feedback")
+MEMORY_THINK_TOOLS = ("memory_think", "memory_feedback", "memory_impulses")
 WEB_TOOLS = ("web_search", "web_fetch")
 IMAGE_TOOL = "image_generate"
 SKILL_TOOLS = ("skill_list", "skill_read", "skill_write", "skill_patch")
@@ -74,6 +74,14 @@ SPECS: Dict[str, dict] = {
                                       "valence": {"type": "number", "minimum": -1, "maximum": 1},
                                       "outcome": {"type": "string"}},
                        "required": ["thought_id", "fact_ids", "valence"]},
+    },
+    "memory_impulses": {
+        "description": "Автономные мысли: дистиллят принятых импульсов в кандидаты на заметку или скилл. "
+                       "Возвращает цель, путь, открытые вопросы и thought_ids. Ничего не публикует сам: "
+                       "реши, что записать через note_write или skill_write.",
+        "parameters": {"type": "object",
+                       "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                                      "min_count": {"type": "integer", "minimum": 1, "maximum": 10}}},
     },
     "web_search": {
         "description": "Поиск в интернете до 3 запросов сразу. Возвращает пронумерованные источники "
@@ -399,6 +407,8 @@ class ChatTools:
                 return self._memory_think(args)
             if name == "memory_feedback":
                 return self._memory_feedback(args)
+            if name == "memory_impulses":
+                return self._memory_impulses(args)
             if name in WORKSPACE_TOOLS and self.workspace is not None:
                 return self._workspace_tool(name, args)
             if name in self._mcp_specs and self._mcp_call is not None:
@@ -666,6 +676,25 @@ class ChatTools:
         self.feedback_sent = True
         return Outcome(True, f"Обратная связь записана для мысли {thought_id}.", label="Обратная связь",
                        detail=f"фактов: {len(fact_ids)}, valence: {valence:.2f}")
+
+    def _memory_impulses(self, args: dict) -> Outcome:
+        mem = self._memory_obj()
+        if mem is None or not hasattr(mem, "thoughts"):
+            return Outcome(False, "Журнал мыслей недоступен.", label="Автономные мысли")
+        limit = _int(args.get("limit"), 5, 1, 20)
+        min_count = _int(args.get("min_count"), 1, 1, 10)
+        rows = mem.thoughts.impulse_candidates(limit, min_count=min_count)
+        if not rows:
+            return Outcome(True, "Подтверждённых импульсов пока нет: пусти мысль через memory_think "
+                           "и оцени её через memory_feedback.", label="Автономные мысли")
+        lines = []
+        for row in rows:
+            lines.append(f"- [{row['kind']}] {row['title']} (подтверждений: {row['count']})")
+            if row.get("open_questions"):
+                lines.append(f"  открытый вопрос: {_clip(row['open_questions'][0], 160)}")
+            lines.append(f"  источник: {', '.join(row.get('thought_ids') or [])[:160]}")
+        return Outcome(True, "\n".join(lines), label="Автономные мысли",
+                       detail=f"кандидатов: {len(rows)}; публикует агент")
 
     def _web_search(self, args: dict) -> Outcome:
         if self._web is None:

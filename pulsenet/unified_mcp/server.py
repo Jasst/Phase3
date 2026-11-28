@@ -583,6 +583,23 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"user": uid, "count": len(rows), "thoughts": rows}
 
     @mcp.tool()
+    @audit("triplex_impulses", lambda k: f"limit={k.get('limit')} min_count={k.get('min_count')}")
+    def triplex_impulses(limit: int = Field(5, ge=1, le=20),
+                         min_count: int = Field(1, ge=1, le=10),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Автономные мысли: дистиллят импульсов из журнала — кандидаты в заметку или скилл.
+
+        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник,
+        затем реши note_write(kind=self) или skill_write. Отклонённые мысли не попадают.
+        """
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count)
+        return {"user": uid, "count": len(rows), "candidates": rows,
+                "note": "кандидаты не являются фактами; для факта нужны triplex_ingest + triplex_assert"}
+
+    @mcp.tool()
     @audit("triplex_reflect", lambda k: f"thought_id={k.get('thought_id')}")
     def triplex_reflect(thought_id: str = Field(..., description="id из triplex_think"),
                         ctx: Context = None) -> Dict[str, Any]:
@@ -637,6 +654,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "с outcome; чужие id не принимаются.",
                 "История мыслей живёт после перезапуска: triplex_thoughts(limit, goal), "
                 "triplex_reflect(thought_id) — разбор путей и обратной связи.",
+                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты "
+                "на note_write(kind=self) или skill_write; публикует агент, а не сервер.",
                 "После решения: triplex_ingest (получить doc_id), затем triplex_assert с doc_id и span=[start,end].",
                 "Устаревший факт: triplex_supersede(old_fact_id, ..., valid_from, doc_id, span) или triplex_retract.",
                 "Свежие факты, документация, сравнения: web_search, затем web_fetch для полного текста.",

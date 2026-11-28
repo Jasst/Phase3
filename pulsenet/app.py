@@ -51,6 +51,9 @@ CYCLE_ROUNDS = 3
 # Главный аргумент инструмента — по нему определяем повтор, игнорируя служебные поля
 # (session_id, model, limit): один и тот же текст не становится новым делом из-за них.
 TOOL_LOOP_ARGS = ("text", "query", "url", "prompt", "message", "task", "goal", "question")
+# Сколько символов рабочего пространства можно отдать системе: длинный скил не должен
+# вытеснять персону и инструкции инструментов при общей обрезке system_max.
+AGENT_CONTEXT_MAX = 8000
 
 
 def tool_loop_signature(name: str, args: dict) -> str:
@@ -671,7 +674,7 @@ class App:
         return Outcome(True, final or "Субагент не дал ответа.", label=f"Субагент: «{_preview(task, 60)}»",
                        detail=f"вызовов: {calls}")
 
-    def _agent_context(self, message: str, names: List[str]) -> str:
+    def _agent_context(self, message: str, names: List[str], budget: Optional[int] = None) -> str:
         """Правила (AGENTS.md), каталог навыков, самонаблюдения и план активных скилов.
         Всё необязательно: при ошибке чтения агент работает без этого блока."""
         parts: List[str] = []
@@ -701,7 +704,21 @@ class App:
         except Exception as exc:                  # noqa: BLE001
             self.log_error("рабочее пространство агента", exc)
             return ""
-        return "\n\n".join(parts)
+        # Бюджет именно этого блока: общая обрезка system_max режет хвост вместе с
+        # протоколом инструментов, а здесь можно пожертвовать только скилами/заметками.
+        kept: List[str] = []
+        used = 0
+        cap = AGENT_CONTEXT_MAX if budget is None else max(1200, min(AGENT_CONTEXT_MAX, int(budget)))
+        for part in parts:
+            room = cap - used
+            if room <= 0:
+                break
+            if len(part) > room:
+                part = _fit_text(part, room) if room >= 140 else ""
+            if part:
+                kept.append(part)
+                used += len(part) + 2
+        return "\n\n".join(kept)
 
     def memory_context(self, message: str) -> str:
         if not self.memory_enabled:
@@ -864,6 +881,7 @@ class App:
         continuations = truncations = 0
         seen_calls: Dict[str, Outcome] = {}
         recent_sigs: List[frozenset] = []   # последние раунды: защита от цикла без лимита раундов
+        impulse_pending = False       # мысль пущена, но явной оценки ещё не было
         shown_notes: set = set()          # пояснения о сокращении контекста — один раз за ход
         trace: List[str] = []
         stop_reason = "model_done"
@@ -967,7 +985,9 @@ class App:
         ident = self._identity_context(uid)
         if ident:
             system.append(ident)
-        rules = self._agent_context(user_text, names)
+        # Оставляем место персоне, инструкциям инструментов и протоколу оркестрации.
+        rules = self._agent_context(user_text, names,
+                                    budget=lim["system_max"] - 2600)
         if rules:
             system.append(rules)
         mem = self.memory_context(user_text)
@@ -981,9 +1001,13 @@ class App:
             "Если задача распадается на независимые подзадачи, используй subagent и затем синтезируй один ответ. "
             "Не имитируй параллельную работу текстом; финальный ответ должен быть согласованным.")
         system_text = "\n\n".join(system)
-        if len(system_text) > lim["system_max"]:
+        # Системное сообщение _fit_messages не трогает, поэтому его бюджет должен
+        # считаться и от context_max: иначе длинный каталог инструментов вытесняет
+        # результаты инструментов и общий запрос уходит выше лимита.
+        system_cap = min(lim["system_max"], max(2200, lim["context_max"] - 800))
+        if len(system_text) > system_cap:
             before = len(system_text)
-            system_text = _fit_text(system_text, lim["system_max"])
+            system_text = _fit_text(system_text, system_cap)
             fit_notes.append(f"системный контекст сокращён: {before} → {len(system_text)} симв.")
         messages: List[dict] = [{"role": "system", "content": system_text}] if system_text else []
         messages += self._history(chat_id)
@@ -1387,6 +1411,14 @@ class App:
                     batch_sigs[signature] = len(items)
                     items.append({"idx": idx, "name": name, "args": args, "sig": signature, "run": True})
 
+            # Импульс нужно оценить, пока активационный след жив. Напоминание даём
+            # следующим сообщением, а не в финале: там уже запрещены вызовы инструментов.
+            if any(it["name"] in ("triplex_think", "memory_think") and not it.get("skipped")
+                   for it in items):
+                impulse_pending = True
+            if any(it["name"] in ("triplex_feedback", "memory_feedback") and not it.get("skipped")
+                   for it in items):
+                impulse_pending = False
             to_run = [it for it in items if it.get("run")]
             step_kw = {"step": current} if tool_accepts_step() else {}
 
@@ -1471,7 +1503,11 @@ class App:
             next_is_final = limit_hit
             final_hint = ("Следующий ответ должен быть итоговым: ответь текстом по собранным "
                           "результатам, без новых вызовов инструментов.")
-            tail = "\n\n".join(x for x in (hint, final_hint if next_is_final else "") if x)
+            impulse_hint = (
+                "Импульс ещё не оценён: вызови triplex_feedback(thought_id из triplex_think), "
+                "пока след жив (~15 с)." if impulse_pending and not next_is_final else "")
+            tail = "\n\n".join(x for x in (hint, impulse_hint,
+                                           final_hint if next_is_final else "") if x)
             # Подсказки — сообщением пользователя, а не system: шаблоны llama.cpp/Jinja
             # отклоняют system посреди диалога, и ход падал с HTTP 400/500.
             if native_mode:

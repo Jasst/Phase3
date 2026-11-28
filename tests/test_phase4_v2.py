@@ -2,7 +2,8 @@
 """Phase4+ (P0+P1): цель в seeds, многопутевая мысль, журнал мыслей, verdict'ы."""
 import json
 
-from pulsenet.triplex import HashEncoder, TriplexMemory
+from pulsenet.triplex import HashEncoder, TriplexMemory, activation
+from pulsenet.triplex.memory import THOUGHT_HALF_LIFE_SEC, _now
 from pulsenet.triplex.thoughts import ThoughtLog, plan_budget, split_goal
 
 
@@ -172,3 +173,82 @@ def test_thought_log_compacts_without_losing_last_thought(tmp_path, monkeypatch)
     reopened = ThoughtLog(str(tmp_path / "thoughts.jsonl"))
     assert reopened.get("t5") is not None
     assert json.loads((tmp_path / "thoughts.jsonl").read_text(encoding="utf-8").splitlines()[-1])["thought_id"] == "t5"
+
+
+def test_feedback_after_trace_decay_uses_journal_snapshot(tmp_path, monkeypatch):
+    """Явный thought_id после угасания следа раньше ошибочно отвергался."""
+    mem, ids, _ = _memory(tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr("pulsenet.triplex.memory.time.monotonic", lambda: clock[0])
+    th = mem.think("Алиса", goal="где работает Алиса", steps=2, scope="mcp:alice")
+    fid = ids["Алиса работает в Lab"]
+    tid = th["thought_id"]
+
+    clock[0] += THOUGHT_HALF_LIFE_SEC * 4          # живой след гарантированно угас
+    assert mem.graph(20, scope="mcp:alice")["thought"] is None
+    out = mem.feedback([fid], 0.5, thought_id=tid, scope="mcp:alice")
+
+    assert out["status"] == "ok", out
+    assert mem.journal.facts[fid].boost > 0
+    assert mem.thoughts.get(tid)["outcome"]["status"] == "ok"
+    # Явный id после угасания работает и из другого scope — как и живой след.
+    assert mem.feedback([fid], -0.2, thought_id=tid, scope="mcp:other")["status"] == "ok"
+    # Журнал мыслей — долгоживущий артефакт, в отличие от активационного следа.
+    restored = TriplexMemory(str(tmp_path / "t"), encoder=HashEncoder(256))
+    assert restored.thoughts.get(tid)["thought_id"] == tid
+
+
+def test_verify_stream_survives_multiple_subgoals_and_is_reported(tmp_path):
+    mem, _, _ = _memory(tmp_path)
+    th = mem.think("Алиса", goal="понять работу и проверить чай", steps=2, scope="mcp:multi")
+
+    kinds = [s["kind"] for s in th["streams"]]
+    assert "verify" in kinds                       # раньше при двух подцелях его не было
+    assert len(kinds) >= 3 and all(s["seed_count"] > 0 for s in th["streams"])
+    assert [s["id"] for s in th["stream_steps"]] == [s["id"] for s in th["streams"]]
+    assert any(s["steps"] for s in th["stream_steps"])
+    assert mem.thoughts.get(th["thought_id"])["streams"]  # след доступен в triplex_reflect
+
+
+def test_budget_pruned_facts_become_open_questions(tmp_path):
+    mem, ids, _ = _memory(tmp_path)
+    live = mem.journal.query()
+    by_id = {f.fact_id: f for f in live}
+    qv = mem.encoder.embed_query(["Алиса"])[0]
+    th = activation.run(mem, list(by_id), live, by_id, qv, [qv], _now(), "Алиса",
+                        steps=1, top_k=1, fanout=1, beam=1)
+
+    assert th.activation and len(th.activation) == 1
+    assert th.open_questions                       # отсечённое бюджетом звено не потерялось
+    assert any(mem._fact_text(by_id[fid]) in th.open_questions for fid in ids.values())
+
+
+def test_impulses_distill_only_confirmed_paths_and_respect_scope(tmp_path):
+    """Автономные мысли: повтор принятого пути становится кандидатом в скилл."""
+    mem, ids, _ = _memory(tmp_path)
+    fid = ids["Алиса работает в Lab"]
+    for _ in range(2):
+        th = mem.think("Алиса", goal="где работает Алиса", steps=2, scope="mcp:alice")
+        mem.feedback([fid], 0.6, thought_id=th["thought_id"], scope="mcp:alice", outcome="accepted")
+    bad = mem.think("Алиса", goal="где работает Алиса", steps=2, scope="mcp:alice")
+    mem.feedback([fid], -0.6, thought_id=bad["thought_id"], scope="mcp:alice", outcome="rejected")
+
+    rows = mem.thoughts.impulse_candidates(scope="mcp:alice")
+    assert rows and rows[0]["kind"] == "skill_candidate"
+    assert rows[0]["count"] == 2 and rows[0]["score"] >= 1.4
+    assert fid in rows[0]["path_ids"] and len(rows[0]["thought_ids"]) == 2
+    assert bad["thought_id"] not in rows[0]["thought_ids"]
+    assert "Цель:" in rows[0]["body"] and "Источник:" in rows[0]["body"]
+    assert mem.thoughts.impulse_candidates(scope="mcp:bob") == []
+    # Одиночный неподтверждённый импульс — заметка, не правило.
+    single = mem.think("Алиса", goal="что пьёт Алиса", steps=2, scope="mcp:alice")
+    note = next(r for r in mem.thoughts.impulse_candidates(scope="mcp:alice")
+                if r["trigger"] == "что пьёт Алиса")
+    assert note["kind"] == "note" and note["count"] == 1
+
+    # Тот же дистиллят доступен чатовому агенту локальным инструментом.
+    from pulsenet.tools import ChatTools
+    ct = ChatTools(lambda q, k: {}, lambda text: {}, web=False, memory=mem)
+    assert "memory_impulses" in ct.available(web=False, memory=True)
+    out = ct.run("memory_impulses", {"limit": 5})
+    assert out.ok and "skill_candidate" in out.text and "источник:" in out.text
