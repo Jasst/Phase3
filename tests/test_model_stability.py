@@ -230,7 +230,7 @@ def test_build_extractor_preloads_configured_model_on_cpu(monkeypatch):
                         lambda mid, env, context=8192: seen.append(mid) or True)
     monkeypatch.setattr(memory_service, "loaded_chat_model", lambda env: "")
     monkeypatch.setattr(memory_service, "openai_chat_caller",
-                        lambda url, model: (lambda prompt: '{"facts": [], "entities": []}'))
+                        lambda url, model, **kw: (lambda prompt: '{"facts": [], "entities": []}'))
     env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "extract-model",
            "TRIPLEX_LOCAL_DEVICE": "cpu"}
     memory_service.build_extractor(env)("текст")

@@ -227,7 +227,7 @@ def test_build_extractor_honors_explicit_model(monkeypatch):
 
     seen = []
     monkeypatch.setattr(ms, "openai_chat_caller",
-                        lambda url, model: seen.append((url, model)) or
+                        lambda url, model, **kw: seen.append((url, model, kw.get("extra_body"))) or
                         (lambda prompt: '{"facts": [], "entities": []}'))
     monkeypatch.setattr(ms, "loaded_chat_model", lambda env: "")   # LM Studio недоступен
     env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "env-model"}
@@ -235,6 +235,7 @@ def test_build_extractor_honors_explicit_model(monkeypatch):
     assert extractor is not None
     extractor("текст")                                   # модель берётся на момент вызова
     assert seen[-1][1] == "env-model"
+    assert isinstance(seen[-1][2], dict)                  # по умолчанию reasoning отключён
     extractor = ms.build_extractor(env, model="chat/model")
     extractor("текст")
     assert seen[-1][1] == "chat/model"                    # модель чата перекрывает .env
@@ -245,7 +246,7 @@ def test_build_extractor_falls_back_to_env_model(monkeypatch):
 
     seen = []
 
-    def fake_caller(url, model):
+    def fake_caller(url, model, **kw):
         seen.append(model)
         if model == "chat/model":
             raise ms.ExtractionError("пустой ответ")

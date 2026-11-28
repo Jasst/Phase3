@@ -382,11 +382,14 @@ class App:
         encoder = self._make_encoder(data_dir)
         extractor = None
         if self.env.get("TRIPLEX_EXTRACT", "1") != "0":
+            from .memory_service import _extraction_extra_body
+
             speaker = self.env.get("TRIPLEX_USER_NAME", "").strip() or None
+            extra_body = _extraction_extra_body(self.env)
 
             def llm_call(prompt: str) -> str:
                 base = self.backend.base_url
-                return openai_chat_caller(base, self.extraction_model())(prompt)
+                return openai_chat_caller(base, self.extraction_model(), extra_body=extra_body)(prompt)
             extractor = make_extractor(llm_call, speaker=speaker)
         min_cos = float(self.env.get("TRIPLEX_MIN_COS", "0.35"))
         return TriplexMemory(os.path.join(data_dir, "triplex"), encoder=encoder, extractor=extractor,
@@ -420,17 +423,13 @@ class App:
                 self._busy_cv.wait(timeout=1.0)
 
     def _flush_batch(self, batch: list) -> None:
-        per_chat: Dict[str, List[str]] = {}
-        roles: Dict[str, str] = {}
+        # Индексируем по сообщениям, а не одним склеенным документом: так сохраняются
+        # границы реплик и экстракция меньше теряет факты на длинном тексте.
         for text, chat_id, role in batch:
             key = chat_id or "default"
-            per_chat.setdefault(key, []).append(text)
-            roles.setdefault(key, role)
-        for chat_id, texts in per_chat.items():
-            joined = "\n".join(texts)
             for attempt in range(MEMORY_RETRIES):
                 try:
-                    self.ingest(joined, session_id=chat_id, role=roles[chat_id])
+                    self.ingest(text, session_id=key, role=role)
                     break
                 except MemoryUnavailable as exc:
                     if attempt == MEMORY_RETRIES - 1:
@@ -673,7 +672,7 @@ class App:
                        detail=f"вызовов: {calls}")
 
     def _agent_context(self, message: str, names: List[str]) -> str:
-        """Правила (AGENTS.md), каталог навыков, самонаблюдения и навыки, подходящие к запросу.
+        """Правила (AGENTS.md), каталог навыков, самонаблюдения и план активных скилов.
         Всё необязательно: при ошибке чтения агент работает без этого блока."""
         parts: List[str] = []
         ws_on = any(n in names for n in WORKSPACE_TOOLS_NAMES)
@@ -692,9 +691,13 @@ class App:
             notes = self.workspace.self_notes()
             if notes:
                 parts.append(notes)
-            for skill in self.workspace.skill_match(message, k=1):
-                body = skill["body"].strip()[:4000]
-                parts.append(f"Подходящий навык «{skill['name']}» (применяй его шаги):\n{body}")
+            matched = self.workspace.skill_match(message, k=3)
+            if matched:
+                plan = [f"- {s['name']}: {_preview(s.get('description',''), 120)}" for s in matched]
+                parts.append("Активированные скилы (применяй по релевантности, не перечисляй пользователю без запроса):\n" + "\n".join(plan))
+                for i, skill in enumerate(matched[:2], 1):
+                    body = skill.get("body", "").strip()[:2500]
+                    parts.append(f"Скил {i} «{skill['name']}»:\n{body}")
         except Exception as exc:                  # noqa: BLE001
             self.log_error("рабочее пространство агента", exc)
             return ""
@@ -906,6 +909,7 @@ class App:
                           memory=self.memory if self.memory_enabled else None)
         # Субагент получает инструменты текущего хода (без записи и без рекурсии).
         # Подключаем до available(): иначе инструмент subagent не попадёт в каталог.
+        names = tools.available(web=web, memory=self.memory_enabled)
         tools.set_subagent(lambda task, requested: self._run_subagent(
             task, tools, names, requested, on_delta, is_cancelled, origin=message))
         names = tools.available(web=web, memory=self.memory_enabled)
@@ -971,6 +975,11 @@ class App:
             system.append(mem)
         if names:
             system.append(instructions(names, specs, native=native_enabled))
+        system.append(
+            "Оркестрация: для нетривиальной задачи сначала проверяй память (memory_search/memory_think), "
+            "при необходимости запускай независимые инструменты параллельно в одном шаге. "
+            "Если задача распадается на независимые подзадачи, используй subagent и затем синтезируй один ответ. "
+            "Не имитируй параллельную работу текстом; финальный ответ должен быть согласованным.")
         system_text = "\n\n".join(system)
         if len(system_text) > lim["system_max"]:
             before = len(system_text)
@@ -1569,6 +1578,11 @@ class App:
             "index_pending": self.index_pending(),
             "memory": mstats,
             "embedder": self._embedder_status(mstats),
+            "thought_orchestrator": {
+                "enabled": True,
+                "llm_parallel": self.limits.get("llm_parallel", 1),
+                "parallel_tools": self.limits.get("parallel", 1),
+            },
             "errors": self.recent_errors(),
         }
 

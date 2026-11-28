@@ -223,7 +223,7 @@ def _int(value: Any, default: int, lo: int, hi: int) -> int:
 
 def _thought_brief(thought: Any, limit: int = 6) -> List[str]:
     """Компактный путь мысли для модели: не весь JSON, а направление и источники."""
-    if not isinstance(thought, dict) or thought.get("status") != "ok":
+    if not isinstance(thought, dict) or thought.get("status") not in ("ok", "conflict"):
         return []
     goal = _str(thought.get("goal"))
     head = "Путь мысли" + (f" к цели «{_clip(goal, 60)}»" if goal else "") + ":"
@@ -245,6 +245,8 @@ def _thought_brief(thought: Any, limit: int = 6) -> List[str]:
         lines.append(f"{i}. {text}" + (" [" + ", ".join(bits) + "]" if bits else ""))
     if len(path) > limit:
         lines.append(f"… ещё {len(path) - limit} звеньев")
+    if thought.get("status") == "conflict":
+        lines.append("Внимание: в памяти есть конфликтующие факты по этой теме.")
     return lines
 
 

@@ -5,27 +5,34 @@
   {"entities": [{"name": str, "type": str}],
    "facts": [{"s": str, "r": str, "o": str, "evidence": str, "conf": number}]}
 
-Факт принимается только если его evidence дословно встречается в тексте (иначе span
-не может быть валидным по I1). Невалидные факты отбрасываются, остальные сохраняются.
+Факт принимается только если его evidence удаётся привязать к исходному тексту.
+Сначала ищется дословное совпадение; затем допускается мягкое выравнивание по
+пробелам/кавычкам/регистру, но span всегда указывает на исходный текст (I1).
+Невалидные факты отбрасываются с причиной, остальные сохраняются.
 Если JSON не разбирается — ExtractionError, и вызывающий код сохраняет только документ (I8).
 """
 from __future__ import annotations
 
 import json
 import re
+import unicodedata
+import urllib.error
 import urllib.request
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .noise import noise_reason
 
 ENTITY_TYPES = ("person", "animal", "object", "place", "organization", "concept", "other")
 
-PROMPT = """Извлеки факты из текста. Верни ТОЛЬКО JSON без пояснений и без markdown.
+PROMPT = """Извлеки устойчивые факты из текста. Верни ТОЛЬКО JSON без пояснений и без markdown.
 Схема:
 {"entities": [{"name": "строка", "type": one of ["person","animal","object","place","organization","concept","other"]}],
- "facts": [{"s": "субъект", "r": "отношение (глагол или связка, например лежит_на)", "o": "объект", "evidence": "ДОСЛОВНАЯ цитата из текста, на которой основан факт", "conf": число от 0 до 1}]}
-Правила: evidence должна быть точной подстрокой текста. Не выдумывай факты, которых нет в тексте.
-Если фактов нет, верни {"entities": [], "facts": []}.
+ "facts": [{"s": "субъект", "r": "отношение (короткая связка/глагол, можно snake_case)", "o": "объект", "evidence": "точная цитата из текста", "conf": число от 0 до 1}]}
+Правила:
+- evidence должна быть короткой точной подстрокой исходного текста (лучше 3-20 слов).
+- Не выдумывай факты. Не записывай приветствия, намерения, вопросы, служебные слова, догадки.
+- Один факт = одно устойчивое утверждение. Не дублируй одно и то же разными словами.
+- Если фактов нет, верни {"entities": [], "facts": []}.
 
 Текст:
 """
@@ -44,9 +51,115 @@ def build_prompt(text: str, speaker: Optional[str] = None) -> str:
 
 
 def _strip_fences(raw: str) -> str:
-    raw = raw.strip()
+    raw = (raw or "").strip()
     m = re.search(r"```(?:json)?\s*(.*?)```", raw, re.S)
     return m.group(1).strip() if m else raw
+
+
+def _norm_evidence(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text or "")
+    text = (text.replace("\u00a0", " ").replace("ё", "е").replace("Ё", "Е")
+            .replace("“", '"').replace("”", '"').replace("„", '"').replace("«", '"').replace("»", '"')
+            .replace("’", "'").replace("‘", "'").replace("—", "-").replace("–", "-"))
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    return text
+
+
+def locate_evidence(text: str, evidence: str) -> Optional[Tuple[int, int, str, str]]:
+    """Найти evidence в исходном тексте и вернуть (start, end, matched_text, mode).
+
+    span всегда указывает на исходный text. Мягкое сравнение разрешено только для
+    пробелов/кавычек/регистра/типографики; при неуверенности возвращается None.
+    """
+    if not isinstance(evidence, str):
+        return None
+    ev = evidence.strip()
+    if not ev or not text:
+        return None
+    pos = text.find(ev)
+    if pos >= 0:
+        return pos, pos + len(ev), ev, "exact"
+
+    norm_text = _norm_evidence(text)
+    norm_ev = _norm_evidence(ev)
+    if not norm_ev:
+        return None
+    pos_norm = norm_text.find(norm_ev)
+    if pos_norm < 0:
+        compact_text = norm_text.replace(" ", "")
+        compact_ev = norm_ev.replace(" ", "")
+        if len(compact_ev) < 12:
+            return None
+        pos_compact = compact_text.find(compact_ev)
+        if pos_compact < 0:
+            return None
+        # восстановим приблизительный span через окно в исходном тексте
+        approx = max(0, pos_compact - 8)
+        window = text[approx: approx + max(len(ev) * 3, 64)]
+        wnorm = _norm_evidence(window)
+        wpos = wnorm.find(norm_ev)
+        if wpos < 0:
+            return None
+        # грубое отображение: взять исходный срез с тем же числом символов вокруг найденного окна
+        start = approx
+        end = min(len(text), approx + len(ev))
+        matched = text[start:end]
+        if _norm_evidence(matched) != norm_ev:
+            # fallback: скан по окнам
+            for i in range(max(0, approx - 20), min(len(text), approx + 20)):
+                cand = text[i:i + len(ev)]
+                if _norm_evidence(cand) == norm_ev:
+                    return i, i + len(ev), cand, "normalized_compact"
+            return None
+        return start, end, matched, "normalized_compact"
+
+    # Отобразить позицию из нормализованного текста обратно в исходный.
+    # Строим карту нормализованных индексов к исходным.
+    norm_chars = []
+    orig_idx = []
+    last_space = False
+    for i, ch in enumerate(unicodedata.normalize("NFKC", text)):
+        ch = (ch.replace("\u00a0", " ").replace("ё", "е").replace("Ё", "Е")
+              .replace("“", '"').replace("”", '"').replace("„", '"').replace("«", '"').replace("»", '"')
+              .replace("’", "'").replace("‘", "'").replace("—", "-").replace("–", "-"))
+        for c in ch:
+            if c.isspace():
+                if not last_space:
+                    norm_chars.append(" ")
+                    orig_idx.append(i)
+                    last_space = True
+            else:
+                norm_chars.append(c.lower())
+                orig_idx.append(i)
+                last_space = False
+    norm_built = "".join(norm_chars).strip()
+    # при strip могли уйти крайние пробелы - найти с учётом этого
+    lead = len("".join(norm_chars)) - len("".join(norm_chars).lstrip())
+    pos_norm2 = norm_built.find(norm_ev)
+    if pos_norm2 < 0 or not orig_idx:
+        return None
+    left_n = lead + pos_norm2
+    right_n = left_n + len(norm_ev) - 1
+    if left_n >= len(orig_idx) or right_n >= len(orig_idx):
+        return None
+    start = orig_idx[left_n]
+    end = orig_idx[right_n] + 1
+    matched = text[start:end]
+    if not matched.strip():
+        return None
+    # защищаемся от слишком далёкого совпадения
+    if abs(len(matched) - len(ev)) > max(8, len(ev) // 2):
+        # попробуем точнее расширить/сузить вокруг start
+        window = text[max(0, start - 4): min(len(text), start + len(ev) + 8)]
+        wnorm = _norm_evidence(window)
+        if norm_ev in wnorm:
+            base = max(0, start - 4)
+            for delta in range(0, 9):
+                for s in range(max(0, start - delta), min(len(text), start + delta + 1)):
+                    cand = text[s:s + len(ev)]
+                    if _norm_evidence(cand) == norm_ev:
+                        return s, s + len(ev), cand, "normalized"
+    return start, end, matched, "normalized"
 
 
 def parse_extraction(raw: str, text: str) -> Dict[str, List[dict]]:
@@ -68,22 +181,38 @@ def parse_extraction(raw: str, text: str) -> Dict[str, List[dict]]:
         entities.append({"name": e["name"].strip(), "type": etype})
 
     facts = []
+    dropped = []
+    seen = set()
     for f in data.get("facts") or []:
         if not isinstance(f, dict):
+            dropped.append({"reason": "invalid_item"})
             continue
         s, r, o, ev = (f.get(k) for k in ("s", "r", "o", "evidence"))
         if not all(isinstance(x, str) and x.strip() for x in (s, r, o, ev)):
+            dropped.append({"reason": "missing_fields", "fact": {"s": s, "r": r, "o": o}})
             continue
-        if noise_reason(s) or noise_reason(o):
+        s, r, o, ev = s.strip(), r.strip(), o.strip(), ev.strip()
+        reason = noise_reason(s) or noise_reason(o)
+        if reason:
+            dropped.append({"reason": "noise", "noise_reason": reason, "fact": {"s": s, "r": r, "o": o}})
             continue
-        if ev not in text:              # дословная проверка: иначе span невалиден
+        loc = locate_evidence(text, ev)
+        if loc is None:
+            dropped.append({"reason": "evidence_not_found", "fact": {"s": s, "r": r, "o": o, "evidence": ev}})
             continue
+        start, end, matched, mode = loc
         conf = f.get("conf", 0.5)
         if not isinstance(conf, (int, float)) or isinstance(conf, bool):
             conf = 0.5
-        facts.append({"s": s.strip(), "r": r.strip(), "o": o.strip(), "evidence": ev,
-                      "conf": min(1.0, max(0.0, float(conf)))})
-    return {"entities": entities, "facts": facts}
+        conf = min(1.0, max(0.0, float(conf)))
+        key = (_norm_evidence(s), _norm_evidence(r), _norm_evidence(o), start, end)
+        if key in seen:
+            dropped.append({"reason": "duplicate", "fact": {"s": s, "r": r, "o": o}})
+            continue
+        seen.add(key)
+        facts.append({"s": s, "r": r, "o": o, "evidence": matched, "evidence_mode": mode,
+                      "span": [start, end], "conf": conf})
+    return {"entities": entities, "facts": facts, "dropped": dropped}
 
 
 def make_extractor(llm_call: Callable[[str], str], speaker: Optional[str] = None
@@ -94,8 +223,12 @@ def make_extractor(llm_call: Callable[[str], str], speaker: Optional[str] = None
     """
     def extract(text: str) -> Dict[str, List[dict]]:
         last_err = None
-        for _ in range(2):
-            raw = llm_call(build_prompt(text, speaker))
+        for attempt in range(2):
+            prompt = build_prompt(text, speaker)
+            if attempt and last_err:
+                prompt += ("\n\nПредыдущий ответ был некорректным: " + str(last_err) +
+                          "\nВерни только валидный JSON по схеме.")
+            raw = llm_call(prompt)
             try:
                 return parse_extraction(raw, text)
             except ExtractionError as exc:
@@ -104,18 +237,120 @@ def make_extractor(llm_call: Callable[[str], str], speaker: Optional[str] = None
     return extract
 
 
+def _chunk_text(text: str, max_chars: int = 1800, overlap: int = 120) -> List[Tuple[int, str]]:
+    if len(text) <= max_chars:
+        return [(0, text)]
+    chunks = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(n, start + max_chars)
+        if end < n:
+            nl = text.rfind("\n", start + max_chars // 2, end)
+            dot = text.rfind(". ", start + max_chars // 2, end)
+            cut = max(nl, dot)
+            if cut > start:
+                end = cut + 1
+        chunk = text[start:end]
+        if chunk.strip():
+            chunks.append((start, chunk))
+        if end >= n:
+            break
+        start = max(end - overlap, start + 1)
+    return chunks or [(0, text)]
+
+
+def extract_facts(text: str, llm_call: Callable[[str], str], speaker: Optional[str] = None,
+                  chunk_chars: int = 1800) -> Dict[str, List[dict]]:
+    """Экстракция с чанкингом для длинных текстов и дедупликацией фактов.
+
+    Возвращает entities/facts/dropped/chunks. Span фактов — глобальные координаты в исходном тексте.
+    """
+    if not text or not text.strip():
+        return {"entities": [], "facts": [], "dropped": [], "chunks": 0}
+    chunks = _chunk_text(text, max_chars=chunk_chars) if len(text) > chunk_chars else [(0, text)]
+    extractor = make_extractor(llm_call, speaker=speaker)
+    entities: List[dict] = []
+    facts: List[dict] = []
+    dropped: List[dict] = []
+    seen_entities = set()
+    seen_facts = set()
+    for offset, chunk in chunks:
+        try:
+            out = extractor(chunk)
+        except ExtractionError as exc:
+            dropped.append({"reason": "chunk_extraction_failed", "offset": offset, "error": str(exc)})
+            continue
+        for e in out.get("entities") or []:
+            key = (_norm_evidence(e.get("name", "")), e.get("type", "other"))
+            if key in seen_entities or not key[0]:
+                continue
+            seen_entities.add(key)
+            entities.append(e)
+        for f in out.get("facts") or []:
+            span = f.get("span") or [0, 0]
+            gstart = int(span[0]) + offset
+            gend = int(span[1]) + offset
+            gstart = max(0, min(len(text), gstart))
+            gend = max(0, min(len(text), gend))
+            evidence = text[gstart:gend] if gend > gstart else f.get("evidence", "")
+            key = (_norm_evidence(f.get("s", "")), _norm_evidence(f.get("r", "")),
+                   _norm_evidence(f.get("o", "")), gstart, gend)
+            if key in seen_facts:
+                dropped.append({"reason": "duplicate_global", "fact": {"s": f.get("s"), "r": f.get("r"), "o": f.get("o")}})
+                continue
+            seen_facts.add(key)
+            nf = dict(f)
+            nf["evidence"] = evidence
+            nf["span"] = [gstart, gend]
+            facts.append(nf)
+        for d in out.get("dropped") or []:
+            item = dict(d)
+            item["offset"] = offset
+            dropped.append(item)
+    return {"entities": entities, "facts": facts, "dropped": dropped, "chunks": len(chunks)}
+
+
 def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
-                       temperature: float = 0.0, max_tokens: int = 1024) -> Callable[[str], str]:
-    """Вызов /chat/completions без стрима. temperature=0 — детерминированная экстракция."""
+                       temperature: float = 0.0, max_tokens: int = 1024,
+                       extra_body: Optional[Dict[str, object]] = None) -> Callable[[str], str]:
+    """Вызов /chat/completions без стрима. temperature=0 — детерминированная экстракция.
+
+    extra_body — дополнительные поля запроса (например, отключение reasoning/thinking
+    для экстракции): они объединяются с телом запроса поверх стандартных полей.
+    """
     url = base_url.rstrip("/") + "/chat/completions"
 
     def call(prompt: str) -> str:
-        body = json.dumps({"model": model, "temperature": temperature, "max_tokens": max_tokens,
-                           "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"},
-                                     method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        payload: Dict[str, object] = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if extra_body:
+            payload.update(extra_body)
+
+        def _post(pl: Dict[str, object]) -> dict:
+            body = json.dumps(pl).encode("utf-8")
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            data = _post(payload)
+        except urllib.error.HTTPError as exc:
+            # Некоторые серверы не знают extra_body-поля (reasoning_effort/think/chat_template_kwargs).
+            # Для экстракции важнее получить JSON, чем сохранить отключение reasoning.
+            if extra_body and exc.code in (400, 422):
+                fallback = {k: v for k, v in payload.items() if k not in (extra_body or {})}
+                try:
+                    data = _post(fallback)
+                except Exception:  # noqa: BLE001 — вернём исходную ошибку ниже
+                    raise
+            else:
+                raise
         content = (data["choices"][0]["message"].get("content") or "").strip()
         if not content:
             raise ExtractionError(

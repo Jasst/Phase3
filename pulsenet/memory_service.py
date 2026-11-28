@@ -11,7 +11,7 @@ import logging
 import os
 import shutil
 import subprocess
-from typing import Callable, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .triplex import ExtractionError, HashEncoder, OpenAIEmbedder, make_extractor, openai_chat_caller
 from .triplex.embed_server import EmbeddingServer, EmbeddingServerError
@@ -204,6 +204,34 @@ def loaded_chat_model(env) -> str:
     return ids[0] if ids else ""
 
 
+def _extraction_extra_body(env) -> Optional[dict]:
+    """Доп. поля запроса для экстракции фактов.
+
+    По умолчанию отключаем reasoning/thinking: экстракции нужен чистый JSON в content,
+    а не цепочка рассуждений (она расходует max_tokens и может оставить content пустым).
+    Поведение можно переопределить через TRIPLEX_LLM_EXTRA_BODY (JSON-объект).
+    """
+    raw = (env.get("TRIPLEX_LLM_EXTRA_BODY") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            logging.getLogger("pulsenet.memory").warning(
+                "TRIPLEX_LLM_EXTRA_BODY: некорректный JSON (%s), использую умолчание", exc)
+        else:
+            return data if isinstance(data, dict) else None
+    if (env.get("TRIPLEX_LLM_DISABLE_REASONING") or "1") == "0":
+        return None
+    # Широкий набор ключей для совместимости с разными OpenAI-compatible серверами:
+    # LM Studio/vLLM/Qwen часто понимают chat_template_kwargs.enable_thinking,
+    # некоторые серверы принимают reasoning_effort/think.
+    return {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+        "think": False,
+    }
+
+
 def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
     """Экстрактор фактов через OpenAI-совместимый сервер (TRIPLEX_LLM_URL). Без адреса — None:
     документы сохраняются, факты не извлекаются.
@@ -219,6 +247,12 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
         return None
     explicit = (model or "").strip()
     speaker = (env.get("TRIPLEX_USER_NAME") or "").strip() or None
+    extra_body = _extraction_extra_body(env)
+    try:
+        max_tokens = int((env.get("TRIPLEX_EXTRACT_MAX_TOKENS") or "2048").strip() or "2048")
+    except (TypeError, ValueError):
+        max_tokens = 2048
+    max_tokens = max(512, min(8192, max_tokens))
 
     def with_fallback(chosen: str) -> Callable[[str], str]:
         """Чат может идти под своей моделью: экстракция пробует её, затем .env, затем загруженную.
@@ -242,15 +276,19 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
                         except (TypeError, ValueError):
                             ctx = 8192
                         ensure_lmstudio_cpu(mid, env, context=ctx)
-                    return openai_chat_caller(url, mid)(prompt)
+                    return openai_chat_caller(url, mid, extra_body=extra_body, max_tokens=max_tokens)(prompt)
                 except Exception as exc:  # noqa: BLE001 — чужая модель недоступна или пуста
                     last_err = exc
             raise ExtractionError(
                 f"ни одна из моделей ({', '.join(tried) or 'нет'}) не вернула JSON: {last_err}")
         return call
 
-    if explicit:
-        return make_extractor(with_fallback(explicit), speaker=speaker)
+    from .triplex.extract import extract_facts
 
-    chosen = loaded_chat_model(env) or (env.get("TRIPLEX_LLM_MODEL") or "local").strip()
-    return make_extractor(with_fallback(chosen), speaker=speaker)
+    llm = with_fallback(explicit) if explicit else with_fallback(
+        loaded_chat_model(env) or (env.get("TRIPLEX_LLM_MODEL") or "local").strip())
+
+    def extract(text: str) -> Dict[str, List[dict]]:
+        return extract_facts(text, llm, speaker=speaker)
+
+    return extract

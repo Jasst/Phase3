@@ -360,7 +360,7 @@ class TriplexMemory:
                     self.chunk_index.add(c.chunk_id, v)
                     self.chunk_lsh.add(c.chunk_id, v)
             out = {"doc_id": doc.doc_id, "status": "ok", "facts": [],
-                   "needs_confirmation": [], "relations_proposed": []}
+                   "needs_confirmation": [], "relations_proposed": [], "dropped": []}
             use_extractor = extractor or self.extractor
             if use_extractor is None:
                 out["status"] = "no_extractor"
@@ -375,20 +375,35 @@ class TriplexMemory:
             types = {e["name"].lower(): e["type"] for e in extracted.get("entities", [])
                      if not is_noise_entity(e["name"])}
             valid_from = doc.recorded_at
-            for f in extracted.get("facts", []):
-                a = doc.text.find(f["evidence"])
+            for d in extracted.get("dropped") or []:
+                out["dropped"].append(d)
+            for f in extracted.get("facts") or []:
+                span = f.get("span")
+                if isinstance(span, (list, tuple)) and len(span) == 2:
+                    a, b = int(span[0]), int(span[1])
+                    if a < 0 or b > len(doc.text) or b <= a:
+                        a = doc.text.find(f.get("evidence", ""))
+                        b = a + len(f.get("evidence", "")) if a >= 0 else -1
+                else:
+                    ev = f.get("evidence", "")
+                    a = doc.text.find(ev) if isinstance(ev, str) else -1
+                    b = a + len(ev) if a >= 0 else -1
                 if a < 0:                                     # защита повторно: span из текста
+                    out["dropped"].append({"reason": "evidence_not_found",
+                                           "fact": {"s": f.get("s"), "r": f.get("r"), "o": f.get("o")}})
                     continue
                 # Шум экстракции не должен становиться узлом: иначе «ты» склеивает
                 # несвязанные факты в один хаб и портит активационные пути.
                 s_noise, o_noise = noise_reason(f["s"]), noise_reason(f["o"])
                 if s_noise or o_noise:
+                    out["dropped"].append({"reason": "noise", "noise_reason": s_noise or o_noise,
+                                           "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
                     out["facts"].append({"status": "rejected_noise",
                                          "message": "шумная сущность",
                                          "reason": s_noise or o_noise,
                                          "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
                     continue
-                span = [a, a + len(f["evidence"])]
+                span = [a, b]
                 s_act, s_id, s_cf, s_c = self.link_entity(f["s"], types.get(f["s"].lower()))
                 o_act, o_id, o_cf, o_c = self.link_entity(f["o"], types.get(f["o"].lower()))
                 if "ask" in (s_act, o_act):
@@ -628,14 +643,176 @@ class TriplexMemory:
     def think(self, query: str, goal: str = "", as_of: Optional[str] = None,
               k: int = 8, steps: int = 3, scope: str = "",
               parent_thought_id: Optional[str] = None, adaptive: bool = True) -> dict:
-        """Запустить активационный поток и вернуть Thought (а не просто top-k фактов)."""
-        r = self.recall(query, as_of=as_of, k_facts=k, activate=True, goal=goal,
-                        steps=steps, scope=scope, parent_thought_id=parent_thought_id,
-                        adaptive=adaptive)
-        return r["thought"] or {"status": "empty", "query": query, "goal": goal,
-                                "steps": [], "path": [], "facts": [], "activation": {},
-                                "paths": [], "alternatives": [], "open_questions": [],
-                                "conflicts": []}
+        """Запустить координированные потоки мыслей и вернуть синтезированную Thought."""
+        out = self.think_orchestrated(query, goal=goal, as_of=as_of, k=k, steps=steps,
+                                      scope=scope, parent_thought_id=parent_thought_id,
+                                      adaptive=adaptive)
+        return out.get("thought") or {"status": "empty", "query": query, "goal": goal,
+                                      "steps": [], "path": [], "facts": [], "activation": {},
+                                      "paths": [], "alternatives": [], "open_questions": [],
+                                      "conflicts": []}
+
+    def _thought_stream_specs(self, query: str, goal: str) -> List[dict]:
+        subs = split_goal(goal)
+        specs = []
+        base_goal = goal or query
+        if subs:
+            for i, sub in enumerate(subs, 1):
+                specs.append({"id": f"goal-{i}", "query": query, "goal": sub, "weight": 1.0, "kind": "subgoal"})
+        else:
+            specs.append({"id": "goal-1", "query": query, "goal": base_goal, "weight": 1.0, "kind": "goal"})
+        # дополнительный скептический поток: ищет конфликты/ограничения
+        if len(specs) == 1:
+            specs.append({"id": "verify", "query": query,
+                          "goal": f"проверить ограничения и противоречия: {base_goal}",
+                          "weight": 0.8, "kind": "verify"})
+        return specs[:4]
+
+    def think_orchestrated(self, query: str, goal: str = "", as_of: Optional[str] = None,
+                           k: int = 8, steps: int = 3, scope: str = "",
+                           parent_thought_id: Optional[str] = None, adaptive: bool = True) -> dict:
+        """Координированный multi-stream think: несколько потоков активации + синтез."""
+        with self._lock:
+            as_of = as_of or _now()
+            t = _dt(as_of)
+            live = self.journal.query(as_of=as_of)
+            live = [f for f in live if not self.is_archived(f, t)]
+            by_id = {f.fact_id: f for f in live}
+            allowed = set(by_id)
+            qv = self.encoder.embed_query([query])[0]
+            specs = self._thought_stream_specs(query, goal)
+            streams = []
+            for spec in specs:
+                subgoal = spec["goal"]
+                subs = split_goal(subgoal) if adaptive else [subgoal]
+                cue_vecs = [self.encoder.embed_query([s])[0] for s in subs] if subs else [qv]
+                budget = plan_budget(len(live), subgoal, k, steps) if adaptive else {
+                    "steps": steps, "top_k": max(12, k * 2), "fanout": 4, "beam": 2, "subgoals": subs}
+                # seed selection
+                seeds = []
+                if allowed:
+                    fl = self.fact_lsh.topk(qv, 64, allowed)
+                    ff = [k_ for k_, _ in self.fact_index.topk(qv, 64, allowed)]
+                    seed_rank = [k_ for k_, _ in rrf([fl, ff])]
+                    for cv in cue_vecs:
+                        gl = self.fact_lsh.topk(cv, 32, allowed)
+                        gf = [k_ for k_, _ in self.fact_index.topk(cv, 32, allowed)]
+                        seed_rank.extend(k_ for k_, _ in rrf([gl, gf])[:24])
+                    seen = set()
+                    for fid in seed_rank:
+                        if fid in seen or fid not in by_id:
+                            continue
+                        seen.add(fid)
+                        seeds.append(fid)
+                        if len(seeds) >= budget.get("top_k", 24):
+                            break
+                if not seeds:
+                    streams.append({"spec": spec, "thought": None, "seeds": []})
+                    continue
+                th = activation_layer.run(
+                    self, seeds, live, by_id, qv, cue_vecs, t, query, goal=subgoal,
+                    steps=budget["steps"], top_k=budget["top_k"], fanout=budget["fanout"], beam=budget.get("beam", 2))
+                streams.append({"spec": spec, "thought": th, "seeds": seeds[:8]})
+
+            synthesized = self._synthesize_streams(query, goal, streams, by_id, scope,
+                                                    parent_thought_id=parent_thought_id)
+            if synthesized.get("thought_id"):
+                self._thoughts[scope or ""] = {"thought": synthesized, "at": time.monotonic()}
+            return {"status": synthesized.get("status", "empty"), "thought": synthesized,
+                    "streams": [{
+                        "id": s["spec"]["id"], "kind": s["spec"]["kind"], "goal": s["spec"]["goal"],
+                        "seed_count": len(s["seeds"]),
+                        "status": (s["thought"].status if s["thought"] else "empty"),
+                        "path": [self._fact_text(by_id[f]) for f in (s["thought"].path if s["thought"] else []) if f in by_id][:6],
+                    } for s in streams]}
+
+    def _synthesize_streams(self, query: str, goal: str, streams: List[dict], by_id: Dict[str, Fact],
+                            scope: str, parent_thought_id: Optional[str] = None) -> dict:
+        # Собираем активации и пути из всех потоков
+        merged_act: Dict[str, float] = {}
+        merged_paths: List[dict] = []
+        conflicts = []
+        open_questions = []
+        subgoals = []
+        for s in streams:
+            spec = s["spec"]
+            th = s["thought"]
+            subgoals.append(spec["goal"])
+            if th is None:
+                continue
+            w = float(spec.get("weight", 1.0))
+            for fid, a in (th.activation or {}).items():
+                merged_act[fid] = merged_act.get(fid, 0.0) + a * w
+            for p in (th.paths or []):
+                item = dict(p)
+                item["stream"] = spec["id"]
+                item["score"] = round(float(p.get("score", 0.0)) * w, 6)
+                merged_paths.append(item)
+            for c in (th.conflicts or []):
+                if c not in conflicts:
+                    conflicts.append(c)
+            for q in (th.open_questions or []):
+                if q not in open_questions:
+                    open_questions.append(q)
+        # нормализуем и выбираем лучший путь
+        merged_paths.sort(key=lambda p: (-float(p.get("score", 0.0)), len(p.get("ids") or [])))
+        seen_keys = set()
+        uniq_paths = []
+        for p in merged_paths:
+            key = tuple(p.get("ids") or [])
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            uniq_paths.append(p)
+        primary = uniq_paths[0]["ids"] if uniq_paths else []
+        thought_id = uuid.uuid4().hex[:12]
+        status = "conflict" if conflicts else ("ok" if primary else "empty")
+        # собрать ThoughtState-подобный dict
+        def line(fid: str) -> dict:
+            f = by_id.get(fid)
+            return {
+                "fact_id": fid,
+                "text": self._fact_text(f) if f is not None else fid,
+                "relation": f.r if f is not None else None,
+                "activation": round(merged_act.get(fid, 0.0), 4),
+                "source": f.source if f is not None else None,
+                "confidence": round(f.confidence, 4) if f is not None else None,
+            }
+        ranked = sorted(merged_act.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        thought = {
+            "status": status,
+            "query": query,
+            "goal": goal,
+            "thought_id": thought_id,
+            "scope": scope,
+            "parent_thought_id": parent_thought_id,
+            "subgoals": subgoals,
+            "mode": "orchestrated",
+            "paths": uniq_paths[:6],
+            "alternatives": uniq_paths[1:6],
+            "open_questions": open_questions[:10],
+            "conflicts": conflicts[:10],
+            "path": [line(fid) for fid in primary],
+            "facts": [line(fid) for fid, _ in ranked],
+            "activation": {fid: round(a, 4) for fid, a in ranked},
+            "path_length": len(primary),
+            "steps": [{"step": 1, "active": len(merged_act), "streams": len(streams)}],
+            "outcome": {},
+            "created_at": _now(),
+            "updated_at": _now(),
+        }
+        # сохранить в журнал мыслей
+        try:
+            state = ThoughtState(thought_id=thought_id, scope=scope, parent_thought_id=parent_thought_id,
+                                 query=query, goal=goal, subgoals=subgoals, mode="orchestrated",
+                                 status=status, activation=dict(merged_act), path=list(primary),
+                                 paths=uniq_paths[:6], alternatives=uniq_paths[1:6],
+                                 open_questions=open_questions[:10], conflicts=conflicts[:10],
+                                 steps=thought["steps"])
+            self.thoughts.append(state)
+        except Exception:
+            pass
+        return thought
 
     # Причины структурированных verdict'ов и их вклад в подкрепление.
     _VERDICT_SCALE = {
