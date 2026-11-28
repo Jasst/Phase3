@@ -236,12 +236,18 @@ class TriplexMemory:
             key = r.strip().lower()
             if key in self._rel_alias:
                 return self._rel_alias[key], "known"
-            # Отрицание меняет смысл: «не умеет» нельзя приравнять к «загружает» по косинусу.
-            if self.rel_index.keys and not key.startswith(("не ", "не_", "без ")):
+            # Отрицание меняет смысл в обе стороны: «не умеет» нельзя приравнять к
+            # «загружает», а «работает_в» — к существующему «не_является». Боевой прогон
+            # показал именно такую инверсию. Косинусный маппинг дополнительно требует
+            # словарного покрытия, иначе «сидит_на» превращается в «проведена_на».
+            negation = ("не ", "не_", "без ")
+            if self.rel_index.keys and not key.startswith(negation):
                 vec = self.encoder.embed([r.strip()])[0]
-                top = self.rel_index.topk(vec, 1)
-                if top and top[0][1] >= REL_COS:
-                    return top[0][0], "mapped"
+                for canonical, cos in self.rel_index.topk(vec, 8):
+                    if cos < REL_COS or canonical.startswith(negation):
+                        continue
+                    if _lex_overlap(r, canonical) >= LEX_LINK_MIN:
+                        return canonical, "mapped"
             canon = r.strip()
             self._write_meta({"op": "relation", "canonical": canon, "aliases": [],
                               "functional": False, "tau_days": None, "proposed": True})
@@ -275,8 +281,12 @@ class TriplexMemory:
                     continue
                 if self._type_compat(etype, self.entities[e]["type"]):
                     cands.append((e, cos))
+            # bge-m3 на коротких строках даёт завышенный базовый cos (~0.86 у «Ёлка» и
+            # «2026»), поэтому словарное покрытие требуется и для сильных кандидатов.
+            # Синонимы/написания связываются явно через triplex_link, а не по косинусу.
             strong = [c for c in cands if c[1] >= LINK_HI
-                      and _same_version(name, self.entities[c[0]]["canonical"])]
+                      and _same_version(name, self.entities[c[0]]["canonical"])
+                      and _lex_overlap(name, self.entities[c[0]]["canonical"]) >= LEX_LINK_MIN]
             if len(strong) >= 2:
                 return "ask", None, 1.0, [{"entity_id": e, "canonical": self.entities[e]["canonical"],
                                            "cos": round(c, 3)} for e, c in strong]

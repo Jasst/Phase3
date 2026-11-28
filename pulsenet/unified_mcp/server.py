@@ -157,16 +157,16 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
     def triplex_ingest(text: str = Field(..., description="Текст для сохранения (сообщение, решение, заметка)"),
                        session_id: str = Field("", description="Необязательный id сессии"),
                        role: str = Field("user", description="user | assistant | system"),
-                       model: str = Field("", description="Модель экстракции; пусто — загруженная в LM Studio "
-                                                          "(иначе TRIPLEX_LLM_MODEL). Чат передаёт свою модель"),
+                       model: str = Field("", description="Модель экстракции; пусто — уже загруженная в LM Studio "
+                                                          "(иначе TRIPLEX_LLM_MODEL). Без переключения модели"),
                        recorded_at: str = Field("", description="Стабильная ISO-метка для идемпотентной "
                                                                 "загрузки чата; пусто — время сервера"),
                        ctx: Context = None) -> Dict[str, Any]:
         """Сохранить документ в память и извлечь из него факты. Документ сохраняется даже при сбое
         извлечения. Возвращает doc_id: его нужно указать как source при triplex_assert.
 
-        model — модель, которой извлекаются факты: чат передаёт свою текущую модель; пусто —
-        модель, реально загруженная в LM Studio, и только при её отсутствии .env."""
+        model — модель извлечения: чат передаёт свою текущую модель; пусто — уже загруженная
+        в LM Studio. Экстракция не загружает и не переключает модель."""
         uid, mem, e = mem_of(ctx)
         if e:
             return e

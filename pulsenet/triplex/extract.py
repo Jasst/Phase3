@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 import urllib.error
@@ -40,6 +41,51 @@ PROMPT = """Извлеки устойчивые факты из текста. В
 
 class ExtractionError(RuntimeError):
     pass
+
+
+def _json_from_reasoning(raw: str) -> Optional[str]:
+    """Достать сбалансированный JSON-объект из текста reasoning_content.
+
+    Некоторые reasoning-модели кладут ответ в рассуждение, даже когда thinking
+    формально выключен. Возвращаем первый объект с полем facts (или любой первый
+    объект), чтобы не терять документ только из-за расположения JSON.
+    """
+    best = None
+    for start, ch in enumerate(raw):
+        if ch != "{":
+            continue
+        depth = 0
+        in_string = False
+        escaped = False
+        for pos in range(start, len(raw)):
+            c = raw[pos]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_string = False
+                continue
+            if c == '"':
+                in_string = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = raw[start:pos + 1]
+                    try:
+                        obj = json.loads(candidate)
+                    except ValueError:
+                        break
+                    if isinstance(obj, dict):
+                        if "facts" in obj:
+                            return candidate
+                        if best is None:
+                            best = candidate
+                    break
+    return best
 
 
 def build_prompt(text: str, speaker: Optional[str] = None) -> str:
@@ -227,7 +273,8 @@ def make_extractor(llm_call: Callable[[str], str], speaker: Optional[str] = None
             prompt = build_prompt(text, speaker)
             if attempt and last_err:
                 prompt += ("\n\nПредыдущий ответ был некорректным: " + str(last_err) +
-                          "\nВерни только валидный JSON по схеме.")
+                          "\nНе используй рассуждения (thinking/reasoning): верни только валидный "
+                          "JSON по схеме в content.")
             raw = llm_call(prompt)
             try:
                 return parse_extraction(raw, text)
@@ -342,8 +389,12 @@ def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
             data = _post(payload)
         except urllib.error.HTTPError as exc:
             # Некоторые серверы не знают extra_body-поля (reasoning_effort/think/chat_template_kwargs).
-            # Для экстракции важнее получить JSON, чем сохранить отключение reasoning.
+            # Для экстракции важнее получить JSON, чем сохранить отключение reasoning, но такой
+            # откат должен быть видим: именно здесь reasoning включается неявно.
             if extra_body and exc.code in (400, 422):
+                logging.getLogger("pulsenet.extract").warning(
+                    "сервер отклонил extra_body для модели %s (HTTP %s): повторяем без подавления reasoning",
+                    model, exc.code)
                 fallback = {k: v for k, v in payload.items() if k not in (extra_body or {})}
                 try:
                     data = _post(fallback)
@@ -351,10 +402,24 @@ def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
                     raise
             else:
                 raise
-        content = (data["choices"][0]["message"].get("content") or "").strip()
+        message = data["choices"][0]["message"]
+        content = (message.get("content") or "").strip()
+        reasoning = (message.get("reasoning_content") or message.get("reasoning")
+                     or message.get("thinking") or "").strip()
+        if reasoning and not content:
+            recovered = _json_from_reasoning(reasoning)
+            if recovered:
+                logging.getLogger("pulsenet.extract").warning(
+                    "модель %s вернула пустой content: JSON извлечён из reasoning_content (%d симв.)",
+                    model, len(reasoning))
+                content = recovered
+        elif reasoning:
+            logging.getLogger("pulsenet.extract").debug(
+                "модель %s вернула reasoning_content (%d симв.) вместе с JSON", model, len(reasoning))
         if not content:
+            hint = f"; reasoning_content: {len(reasoning)} симв." if reasoning else ""
             raise ExtractionError(
-                f"модель {model!r} вернула пустой ответ: загрузите текстовую LLM "
-                f"или укажите TRIPLEX_LLM_MODEL")
+                f"модель {model!r} вернула пустой ответ{hint}: загрузите текстовую LLM в чате "
+                f"(TRIPLEX_LLM_MODEL — только для отдельного сервера экстракции)")
         return content
     return call

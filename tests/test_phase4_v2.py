@@ -252,3 +252,24 @@ def test_impulses_distill_only_confirmed_paths_and_respect_scope(tmp_path):
     assert "memory_impulses" in ct.available(web=False, memory=True)
     out = ct.run("memory_impulses", {"limit": 5})
     assert out.ok and "skill_candidate" in out.text and "источник:" in out.text
+
+
+def test_memory_impulses_reads_remote_journal_in_mcp_mode():
+    """Боевой конфиг PULSENET_MEMORY=mcp: RemoteMemory не имеет .thoughts."""
+    from pulsenet.mcp_client import RemoteMemory
+    from pulsenet.tools import ChatTools
+
+    calls = []
+
+    class FakeClient:
+        def call(self, name, args):
+            calls.append((name, dict(args)))
+            return {"user": "owner", "count": 1, "candidates": [{
+                "kind": "skill_candidate", "title": "Импульс: проверить сервер", "count": 2,
+                "open_questions": ["где источник?"], "thought_ids": ["t1", "t2"]}]}
+
+    ct = ChatTools(lambda q, k: {}, lambda text: {}, web=False, memory=RemoteMemory(FakeClient()))
+    assert "memory_impulses" in ct.available(web=False, memory=True)
+    out = ct.run("memory_impulses", {"limit": 3, "min_count": 2})
+    assert out.ok and "skill_candidate" in out.text and "источник: t1, t2" in out.text
+    assert calls == [("triplex_impulses", {"limit": 3, "min_count": 2})]

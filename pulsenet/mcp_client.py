@@ -82,10 +82,17 @@ def _is_outage(exc: BaseException, detail: str) -> bool:
 
 
 class MCPClient:
-    def __init__(self, url: str, token: str, timeout: float = 30.0, cooldown: float = 0.0):
+    def __init__(self, url: str, token: str, timeout: float = 30.0, cooldown: float = 0.0,
+                 ingest_timeout: Optional[float] = None):
         self.url = url
         self.token = token
         self.timeout = timeout
+        # Экстракция фактов — самая долгая операция: локальная LLM пишет JSON в несколько
+        # проходов. Общего таймаута в 30 с не хватает (боевой прогон с gemma-4-26b упирался
+        # в TimeoutError, хотя сервер успешно досылал документ). Таймаут отделяется только
+        # для ingest, остальные вызовы остаются быстрыми.
+        self.ingest_timeout = max(float(timeout),
+                                  float(ingest_timeout if ingest_timeout is not None else 180.0))
         # Пауза после сбоя связи: следующие вызовы сразу получают MemoryUnavailable, а не ждут
         # таймаут каждый. В одном ходе агента таких вызовов бывает несколько.
         self.cooldown = max(0.0, float(cooldown))
@@ -221,6 +228,11 @@ class RemoteMemory:
             args["outcome"] = outcome
         return self.client.call("triplex_feedback", args)
 
+    def impulses(self, limit: int = 5, min_count: int = 1) -> dict:
+        """Автономные мысли из журнала MCP-сервера: те же кандидаты, что и локальный дистиллят."""
+        return self.client.call("triplex_impulses",
+                                {"limit": int(limit), "min_count": int(min_count)})
+
     def ingest(self, text: str, session_id: str = "", role: str = "user",
                recorded_at: Optional[str] = None, model: str = "") -> dict:
         # Обычные сообщения сохраняются с серверным временем. А «чат → память»
@@ -231,7 +243,8 @@ class RemoteMemory:
             args["recorded_at"] = recorded_at
         if model:
             args["model"] = model
-        return self.client.call("triplex_ingest", args)
+        return self.client.call("triplex_ingest", args,
+                                timeout=getattr(self.client, "ingest_timeout", None))
 
     def stats(self) -> dict:
         return self.client.call("triplex_stats").get("memory", {})

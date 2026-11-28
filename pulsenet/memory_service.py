@@ -7,13 +7,14 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import subprocess
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .triplex import ExtractionError, HashEncoder, OpenAIEmbedder, make_extractor, openai_chat_caller
+from .triplex import HashEncoder, OpenAIEmbedder, make_extractor, openai_chat_caller
 from .triplex.embed_server import EmbeddingServer, EmbeddingServerError
 from .triplex.encoder import CachedEncoder, default_prefixes, list_model_ids, pick_embedding_model, probe_dim
 
@@ -130,8 +131,11 @@ def ensure_lmstudio_cpu(model: str, env, context: int = 8192) -> bool:
 
 
 def preload_memory_models(env) -> list:
-    """На старте MCP-сервера поднять эмбеддер и экстрактор на CPU,
-    если задано TRIPLEX_LOCAL_DEVICE=cpu. Возвращает список загруженных моделей."""
+    """На старте MCP-сервера поднять на CPU только эмбеддер.
+
+    Модель экстракции намеренно НЕ загружается: она должна оставаться той, что уже
+    загружена в чате. `lms load` из .env вытеснил бы чатовую модель.
+    """
     if (env.get("TRIPLEX_LOCAL_DEVICE") or "").strip().lower() != "cpu":
         return []
     from .triplex.encoder import list_model_ids, pick_embedding_model
@@ -139,7 +143,6 @@ def preload_memory_models(env) -> list:
     ids = loaded_model_ids(env)
     if ids is None:
         return []
-    models = []
     embed_model = (env.get("TRIPLEX_EMBED_MODEL") or "").strip()
     if not embed_model and (env.get("TRIPLEX_EMBED_URL") or "").strip():
         try:
@@ -147,21 +150,13 @@ def preload_memory_models(env) -> list:
                 list_model_ids((env.get("TRIPLEX_EMBED_URL") or "").strip())) or ""
         except (OSError, ValueError):
             embed_model = ""
-    if embed_model:
-        models.append(embed_model)
-    if (env.get("TRIPLEX_EXTRACT") or "1") != "0":
-        llm_model = (env.get("TRIPLEX_LLM_MODEL") or "").strip()
-        if llm_model:
-            models.append(llm_model)
-    loaded = []
-    for mid in dict.fromkeys(models):
-        try:
-            ctx = int(env.get("TRIPLEX_LLM_CONTEXT", "8192"))
-        except (TypeError, ValueError):
-            ctx = 8192
-        if ensure_lmstudio_cpu(mid, env, context=ctx):
-            loaded.append(mid)
-    return loaded
+    if not embed_model:
+        return []
+    try:
+        ctx = int(env.get("TRIPLEX_LLM_CONTEXT", "8192"))
+    except (TypeError, ValueError):
+        ctx = 8192
+    return [embed_model] if ensure_lmstudio_cpu(embed_model, env, context=ctx) else []
 
 
 def loaded_chat_model(env) -> str:
@@ -192,14 +187,12 @@ def loaded_chat_model(env) -> str:
             used = float(m.get("last_used") or 0)
         except (TypeError, ValueError):
             used = 0.0
-        # VLM на text-only запросе часто возвращает пустой content — для JSON не годится.
+        # VLM на text-only запросе часто возвращает пустой content — берём последним,
+        # но всё равно только из уже загруженных: .env-модель грузить нельзя.
         (vlm if m.get("type") == "vlm" else found).append((used, m["id"]))
     ids = [mid for _, mid in sorted(found, reverse=True) if mid not in embeddings]
     if ids:
         return ids[0]
-    configured = (env.get("TRIPLEX_LLM_MODEL") or "").strip()
-    if configured:
-        return configured
     ids = [mid for _, mid in sorted(vlm, reverse=True) if mid not in embeddings]
     return ids[0] if ids else ""
 
@@ -233,19 +226,27 @@ def _extraction_extra_body(env) -> Optional[dict]:
 
 
 def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
-    """Экстрактор фактов через OpenAI-совместимый сервер (TRIPLEX_LLM_URL). Без адреса — None:
-    документы сохраняются, факты не извлекаются.
+    """Экстрактор фактов через OpenAI-совместимый сервер (TRIPLEX_LLM_URL).
 
-    model — явно выбранная модель (например, из веб-чата). Если пусто, на каждый вызов
-    берётся реально загруженная в LM Studio модель, и только при её отсутствии —
-    TRIPLEX_LLM_MODEL из .env. Так факты идут моделью чата без второй загрузки.
+    Модель выбирается один раз и НИКОГДА не переключается:
+      1) явная модель чата (chat передаёт её в triplex_ingest);
+      2) модель, реально загруженная в LM Studio;
+      3) TRIPLEX_LLM_MODEL — только для отдельного сервера экстракции, когда LM Studio
+         не держит чатовую модель.
+
+    `lms load` и откат на .env после отказа чатовой модели убраны: раньше пустой
+    content заставлял экстракцию загрузить другую модель и вытеснить модель чата.
+    Если выбранная модель не отдает JSON, документ всё равно сохраняется без фактов.
     """
     if (env.get("TRIPLEX_EXTRACT") or "1") == "0":
         return None
     url = (env.get("TRIPLEX_LLM_URL") or "").strip()
     if not url:
         return None
-    explicit = (model or "").strip()
+    chosen = ((model or "").strip() or loaded_chat_model(env)
+              or (env.get("TRIPLEX_LLM_MODEL") or "").strip())
+    if not chosen:
+        return None
     speaker = (env.get("TRIPLEX_USER_NAME") or "").strip() or None
     extra_body = _extraction_extra_body(env)
     try:
@@ -254,39 +255,10 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
         max_tokens = 2048
     max_tokens = max(512, min(8192, max_tokens))
 
-    def with_fallback(chosen: str) -> Callable[[str], str]:
-        """Чат может идти под своей моделью: экстракция пробует её, затем .env, затем загруженную.
-
-        Так reasoning-модель чата, вернувшая пустой content, не ломает запись памяти —
-        факты извлекаются другой, более подходящей для JSON моделью.
-        """
-        configured = (env.get("TRIPLEX_LLM_MODEL") or "").strip()
-
-        def call(prompt: str) -> str:
-            tried, last_err = [], None
-            for mid in (chosen, configured, loaded_chat_model(env)):
-                mid = (mid or "").strip()
-                if not mid or mid in tried:
-                    continue
-                tried.append(mid)
-                try:
-                    if mid == configured and (env.get("TRIPLEX_LOCAL_DEVICE") or "").strip().lower() == "cpu":
-                        try:
-                            ctx = int(env.get("TRIPLEX_LLM_CONTEXT", "8192"))
-                        except (TypeError, ValueError):
-                            ctx = 8192
-                        ensure_lmstudio_cpu(mid, env, context=ctx)
-                    return openai_chat_caller(url, mid, extra_body=extra_body, max_tokens=max_tokens)(prompt)
-                except Exception as exc:  # noqa: BLE001 — чужая модель недоступна или пуста
-                    last_err = exc
-            raise ExtractionError(
-                f"ни одна из моделей ({', '.join(tried) or 'нет'}) не вернула JSON: {last_err}")
-        return call
-
     from .triplex.extract import extract_facts
 
-    llm = with_fallback(explicit) if explicit else with_fallback(
-        loaded_chat_model(env) or (env.get("TRIPLEX_LLM_MODEL") or "local").strip())
+    def llm(prompt: str) -> str:
+        return openai_chat_caller(url, chosen, extra_body=extra_body, max_tokens=max_tokens)(prompt)
 
     def extract(text: str) -> Dict[str, List[dict]]:
         return extract_facts(text, llm, speaker=speaker)

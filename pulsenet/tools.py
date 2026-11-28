@@ -679,11 +679,24 @@ class ChatTools:
 
     def _memory_impulses(self, args: dict) -> Outcome:
         mem = self._memory_obj()
-        if mem is None or not hasattr(mem, "thoughts"):
+        if mem is None:
             return Outcome(False, "Журнал мыслей недоступен.", label="Автономные мысли")
         limit = _int(args.get("limit"), 5, 1, 20)
         min_count = _int(args.get("min_count"), 1, 1, 10)
-        rows = mem.thoughts.impulse_candidates(limit, min_count=min_count)
+        try:
+            if hasattr(mem, "impulses"):          # PULSENET_MEMORY=mcp: журнал живёт на сервере
+                result = mem.impulses(limit=limit, min_count=min_count) or {}
+                if isinstance(result, dict) and result.get("status") == "error":
+                    return Outcome(False, _clip(str(result.get("message")), 180), label="Автономные мысли")
+                rows = result.get("candidates", []) if isinstance(result, dict) else result
+            elif hasattr(mem, "thoughts"):        # локальный режим: тот же дистиллят из журнала
+                rows = mem.thoughts.impulse_candidates(limit, min_count=min_count)
+            else:
+                return Outcome(False, "Журнал мыслей недоступен.", label="Автономные мысли")
+        except Exception as exc:                  # noqa: BLE001 — ошибка памяти не роняет ход
+            return Outcome(False, f"Автономные мысли недоступны: {_clip(str(exc), 160)}",
+                           label="Автономные мысли")
+        rows = rows or []
         if not rows:
             return Outcome(True, "Подтверждённых импульсов пока нет: пусти мысль через memory_think "
                            "и оцени её через memory_feedback.", label="Автономные мысли")

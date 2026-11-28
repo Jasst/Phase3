@@ -241,23 +241,29 @@ def test_build_extractor_honors_explicit_model(monkeypatch):
     assert seen[-1][1] == "chat/model"                    # модель чата перекрывает .env
 
 
-def test_build_extractor_falls_back_to_env_model(monkeypatch):
+def test_build_extractor_never_switches_chat_model(monkeypatch):
+    """Отказ чатовой модели не должен грузить .env-модель и вытеснять чат."""
     import pulsenet.memory_service as ms
+    from pulsenet.triplex import ExtractionError
 
     seen = []
 
     def fake_caller(url, model, **kw):
         seen.append(model)
         if model == "chat/model":
-            raise ms.ExtractionError("пустой ответ")
+            raise ExtractionError("пустой ответ")
         return lambda prompt: '{"facts": [], "entities": []}'
 
     monkeypatch.setattr(ms, "openai_chat_caller", fake_caller)
     monkeypatch.setattr(ms, "loaded_chat_model", lambda env: "chat/model")
-    env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "env-model"}
+    monkeypatch.setattr(ms, "ensure_lmstudio_cpu",
+                        lambda *a, **kw: pytest.fail("экстракция не должна грузить модель"))
+    env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "env-model",
+           "TRIPLEX_LOCAL_DEVICE": "cpu"}
     out = ms.build_extractor(env, model="chat/model")("текст")
-    assert out == {"facts": [], "entities": []}
-    assert seen == ["chat/model", "env-model"]     # загруженная модель не повторяется
+    assert set(seen) == {"chat/model"}              # .env-модель не вызывалась
+    assert out["facts"] == []
+    assert out["dropped"][0]["reason"] == "chunk_extraction_failed"
 
 
 def test_ingest_uses_one_off_extractor(tmp_path):

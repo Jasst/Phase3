@@ -191,7 +191,7 @@ def test_loaded_chat_model_skips_embeddings_and_uses_last_used(monkeypatch):
     assert memory_service.loaded_chat_model(env) == "new"
 
 
-def test_only_vlm_loaded_uses_configured_text_model(monkeypatch):
+def test_only_vlm_loaded_is_not_replaced_by_env_model(monkeypatch):
     def fake_http_json(url, timeout=10):
         return {"data": [
             {"id": "emb", "type": "embeddings", "state": "loaded", "last_used": 99},
@@ -200,7 +200,8 @@ def test_only_vlm_loaded_uses_configured_text_model(monkeypatch):
 
     monkeypatch.setattr(llm, "http_json", fake_http_json)
     env = {"LMSTUDIO_URL": "http://localhost:1234/v1", "TRIPLEX_LLM_MODEL": "text-model"}
-    assert memory_service.loaded_chat_model(env) == "text-model"
+    # .env-модель не загружена: экстракция не должна переключаться на неё.
+    assert memory_service.loaded_chat_model(env) == "vlm"
 
 
 def test_ensure_lmstudio_cpu_loads_missing_model(monkeypatch):
@@ -224,28 +225,43 @@ def test_ensure_lmstudio_cpu_skips_loaded_and_gpu_mode(monkeypatch):
     assert calls == []
 
 
-def test_build_extractor_preloads_configured_model_on_cpu(monkeypatch):
+def test_extraction_extra_body_disables_thinking_by_default():
+    """Gemma 4 отдаёт JSON в content только при выключенном reasoning."""
+    body = memory_service._extraction_extra_body({})
+    assert body["chat_template_kwargs"]["enable_thinking"] is False
+    assert body["think"] is False
+    assert body["reasoning_effort"] == "none"
+    assert memory_service._extraction_extra_body(
+        {"TRIPLEX_LLM_DISABLE_REASONING": "0"}) is None
+    assert memory_service._extraction_extra_body(
+        {"TRIPLEX_LLM_EXTRA_BODY": '{"response_format": {"type": "json_object"}}'}
+    ) == {"response_format": {"type": "json_object"}}
+
+
+def test_build_extractor_never_loads_model_on_cpu(monkeypatch):
     seen = []
     monkeypatch.setattr(memory_service, "ensure_lmstudio_cpu",
-                        lambda mid, env, context=8192: seen.append(mid) or True)
+                        lambda *a, **kw: pytest.fail("экстракция не должна грузить модель"))
     monkeypatch.setattr(memory_service, "loaded_chat_model", lambda env: "")
     monkeypatch.setattr(memory_service, "openai_chat_caller",
-                        lambda url, model, **kw: (lambda prompt: '{"facts": [], "entities": []}'))
+                        lambda url, model, **kw: seen.append(model) or
+                        (lambda prompt: '{"facts": [], "entities": []}'))
     env = {"TRIPLEX_LLM_URL": "http://llm/v1", "TRIPLEX_LLM_MODEL": "extract-model",
            "TRIPLEX_LOCAL_DEVICE": "cpu"}
     memory_service.build_extractor(env)("текст")
-    assert seen == ["extract-model"]
+    assert seen == ["extract-model"]       # отдельный сервер без LM Studio: .env — не переключение
 
 
-def test_preload_memory_models_loads_embedder_and_extractor(monkeypatch):
+def test_preload_memory_models_loads_only_embedder(monkeypatch):
     seen = []
     monkeypatch.setattr(memory_service, "loaded_model_ids", lambda env: {"other"})
     monkeypatch.setattr(memory_service, "ensure_lmstudio_cpu",
                         lambda mid, env, context=8192: seen.append(mid) or True)
     env = {"TRIPLEX_LOCAL_DEVICE": "cpu", "TRIPLEX_EMBED_MODEL": "bge-m3",
            "TRIPLEX_LLM_MODEL": "gemma-4-e4b"}
-    assert memory_service.preload_memory_models(env) == ["bge-m3", "gemma-4-e4b"]
-    assert seen == ["bge-m3", "gemma-4-e4b"]
+    # LLM из .env не грузим: он вытеснил бы модель, загруженную в чате.
+    assert memory_service.preload_memory_models(env) == ["bge-m3"]
+    assert seen == ["bge-m3"]
 
 
 def test_preload_memory_models_noop_without_cpu_mode(monkeypatch):

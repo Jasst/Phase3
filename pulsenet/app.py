@@ -238,7 +238,8 @@ class App:
         self._mcp = MCPClient(
             (self.env.get("PULSENET_MCP_URL") or "http://127.0.0.1:8010/mcp").strip(),
             (self.env.get("PULSENET_CHAT_MCP_TOKEN") or "").strip(),
-            cooldown=float(self.limits["mcp_cooldown"]))
+            cooldown=float(self.limits["mcp_cooldown"]),
+            ingest_timeout=_env_num(self.env, "PULSENET_MCP_INGEST_TIMEOUT", 180.0, 30.0, 1800.0))
         self.mcp_tools_enabled = (bool(self._mcp.token) and
                                   self.env.get("PULSENET_CHAT_TOOLS", "1") != "0")
         self._mcp_specs_cache: Optional[Dict[str, dict]] = None
