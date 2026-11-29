@@ -278,6 +278,33 @@ def test_different_model_version_not_linked_even_at_strong_cosine(mem, monkeypat
     assert action == "create" and got is None
 
 
+def test_phrase_with_short_entity_not_linked_by_mid_cosine(mem, monkeypatch):
+    """Фраза упоминает triplex_check, но не является этой сущностью (conf не должен падать)."""
+    eid = mem._create_entity("triplex_check", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.72)])
+    phrase = "работу whoami, triplex_search, triplex_think, triplex_feedback и triplex_check"
+    action, got, cf, _ = mem.link_entity(phrase)
+    assert action == "create" and got is None and cf == 1.0
+
+
+def test_assert_triple_keeps_confidence_for_phrase_not_linked_to_substring(mem, monkeypatch):
+    eid = mem._create_entity("triplex_check", "other")
+    phrase = "работу whoami, triplex_search, triplex_think, triplex_feedback и triplex_check"
+    phrase_vec = mem.encoder.embed([phrase])[0].tolist()
+
+    def fake_topk(vec, k):
+        return [(eid, 0.72)] if vec.tolist() == phrase_vec else []
+
+    monkeypatch.setattr(mem.entity_index, "topk", fake_topk)
+    out = mem.assert_triple("Боевая проверка", "подтвердила", phrase,
+                            source={"doc_id": "d:test", "span": [0, 10]}, confidence=0.9)
+    assert out["status"] == "ok"
+    assert out["confidence"] == pytest.approx(0.9)
+    fact = mem.journal.facts[out["fact_id"]]
+    assert mem.entities[fact.o]["canonical"] == phrase
+    assert mem.journal.check_invariants() == []
+
+
 # ---------- A3: relations ----------
 
 def test_relation_alias_and_proposal(mem):

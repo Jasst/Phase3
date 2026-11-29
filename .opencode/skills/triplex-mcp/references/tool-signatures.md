@@ -57,11 +57,10 @@
 
 | Инструмент | Аргументы |
 |---|---|
-| `code_list` | `root` (обязателен, из `CODE_ROOTS`), `subdir=""` |
-| `code_read` | `root`, `path`; `start=1`, `end=null` (до 300 строк за вызов) |
-| `code_search` | `root`, `pattern`; поиск без учёта регистра |
+| `code_glob` | `pattern` (glob: `phase3/**/*.py`, `**/*.py` или абсолютный путь из ответа); `content=false`, `start=1`, `end=null` (до 300 строк), `symbol=""`, `outline=true`, `context=2`, `limit=20`. Возвращает `root/base/path/abs_path`, `sha256`, outline, при `symbol` — определение с декораторами |
+| `code_audit` | `pattern`, `glob="**/*"`, `regex=false`, `context=1`, `symbols_only=false`, `limit=50`, `files_limit=200`, `hashes=true`. Возвращает `abs_path`, строку до/после, SHA-256 и блок `audit` со счётчиками |
 
-Доступ только для пользователей из `CODE_ACCESS_USERS`. Песочница: `realpath` внутри `CODE_ROOTS`, `.env` и секреты запрещены. Чат скрывает `code_*`.
+`whoami` возвращает `code_root_paths`: имя корня → абсолютный путь. Рабочий порядок: `code_audit(..., symbols_only=true)` найти definition, затем `code_glob(symbol=..., content=true)` прочитать его. Доступ только для пользователей из `CODE_ACCESS_USERS`. Песочница: `realpath` внутри `CODE_ROOTS`, `.env` и секреты запрещены. Чат скрывает `code_*`.
 
 ## Служебные
 

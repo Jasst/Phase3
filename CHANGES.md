@@ -1,5 +1,14 @@
 # Изменения
 
+## Инструменты чтения кода MCP
+
+- Вместо `code_list`, `code_read`, `code_search` осталось два инструмента: `code_glob` и `code_audit`.
+  Меньше вызовов: glob сразу отдаёт полные пути, outline и нужную функцию по `symbol`.
+- `code_audit` добавил проверяемость: `abs_path`, контекст до/после, `files_scanned/files_truncated/hits/truncated`
+  и SHA-256 файлов с совпадениями; `symbols_only` ищет определения по AST/regex-разметке.
+- `whoami` теперь возвращает `code_root_paths` (имена корней → абсолютные пути), а `pulsenet_guide` — `code_workflow`.
+- Абсолютный путь из ответа `code_glob` принимается обратно в `pattern` — агент не угадывает `root/subdir`.
+
 ## Исправления памяти
 
 - **Прямая запись не минует ядро.** `triplex_assert` теперь идёт через `TriplexMemory.assert_triple`:

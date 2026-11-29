@@ -36,10 +36,11 @@ description: Работа с памятью ТРИПЛЕКСИЯ, фазой 4+ 
 | `web_search` | `query` **или** `queries` (до 4), `max_results` 1–10 |
 | `web_fetch` | `url` — только публичные http(s), без редиректов |
 | `image_generate` | `prompt`; `steps` 1–60, `width/height` 64–1536 (кратно 8), `cfg_scale` 1–30, `seed` (-1 = случайно), `sampler`, `negative_prompt`, `backends`, `return_image=true` |
-| `code_list/read/search` | обязательный `root` из `CODE_ROOTS`; `subdir`, `path` + `start/end`, `pattern`; доступ только для `CODE_ACCESS_USERS` |
+| `code_glob` | `pattern` (glob; префикс корня или абсолютный путь), `content`, `start/end`, `symbol`, `outline`, `context`, `limit`; полные пути, outline, SHA-256 |
+| `code_audit` | `pattern`, `glob`, `regex`, `context`, `symbols_only`, `limit`, `files_limit`, `hashes`; контекст, счётчики и SHA-256 |
 | `activity_recent` | `limit=30`; `pulsenet_guide`, `whoami` — без аргументов |
 
-Полная таблица на 33 инструмента — в `references/tool-signatures.md`.
+Полная таблица инструментов — в `references/tool-signatures.md`.
 
 ## Память и безопасность
 

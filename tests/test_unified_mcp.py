@@ -126,14 +126,21 @@ def test_code_sandbox_blocks_traversal_and_secrets():
     outside = os.path.join(d, "outside.py")
     open(outside, "w").write("secret")
     ca = CodeAccess(parse_roots(f"proj={root}"), allowed_users={"owner"})
-    assert ca.read("alice", "proj", "src/a.py")["status"] == "error"  # не в списке
-    assert ca.read("owner", "proj", "src/a.py")["status"] == "ok"
-    assert ca.read("owner", "proj", "../outside.py")["status"] == "error"
-    assert ca.read("owner", "proj", ".env")["status"] == "error"
-    s = ca.search("owner", "proj", "print")
+    assert ca.glob_read("alice", "**/*")["status"] == "error"  # не в списке
+    ok = ca.glob_read("owner", "proj/src/*.py", content=True)
+    assert ok["status"] == "ok"
+    item = ok["files"][0]
+    assert item["path"].replace("\\", "/") == "src/a.py"
+    assert item["abs_path"].replace("\\", "/").endswith("src/a.py")
+    assert item["sha256"] and item["from"] == 1 and "print" in item["text"]
+    assert ca.glob_read("owner", "proj/../outside.py")["files"] == []
+    assert ca.glob_read("owner", "proj/.env")["files"] == []
+    assert ca.glob_read("owner", "/etc/passwd")["status"] == "error"
+    assert ca.glob_read("owner", "other/**/*")["files"] == []
+    s = ca.audit("owner", "print", glob="proj/**/*.py")
     assert s["hits"] and s["hits"][0]["path"].replace("\\", "/") == "src/a.py"
-    assert "доступны" in ca.read("owner", "other", "src/a.py")["message"]
-    assert "CODE_ROOTS" in CodeAccess({}, {"owner"}).read("owner", "proj", "x")["message"]
+    assert s["hits"][0]["sha256"] and s["audit"]["files_scanned"] == 1
+    assert "CODE_ROOTS" in CodeAccess({}, {"owner"}).glob_read("owner", "**/*")["message"]
 
 
 # ---------- SSRF ----------
@@ -217,7 +224,7 @@ def test_end_to_end_over_http():
         denied = asyncio.run(call(alice_tok, "core_propose", {"content": "Я стараюсь быть полезным и честным."}))
         assert denied["status"] == "error"
         # код закрыт по умолчанию
-        assert asyncio.run(call(alice_tok, "code_list", {"root": "x"}))["status"] == "error"
+        assert asyncio.run(call(alice_tok, "code_glob", {"pattern": "**/*"}))["status"] == "error"
     finally:
         srv.should_exit = True
 

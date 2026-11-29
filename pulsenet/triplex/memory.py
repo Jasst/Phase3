@@ -72,9 +72,21 @@ def _tokens(text: str) -> List[str]:
 
 
 def _lex_overlap(a: str, b: str) -> float:
-    """Покрытие токенами меньшего из двух имён: страховка от ложного link по косинусу."""
+    """Покрытие токенами меньшего имени, но не путать фразу с её коротким токеном.
+
+    Знаменатель `min` сам по себе опасен: «работу …, triplex_check» имеет покрытие 1.0
+    относительно сущности «triplex_check» и линкуется к ней по mid-cosine, хотя это
+    упоминание сущности внутри фразы, а не то же имя. Если меньший набор — строгое
+    подмножество большего и больший более чем вдвое длиннее, считаем, что имён нет.
+    Точные алиасы этот путь не трогает — они связываются через `triplex_link`.
+    """
     ta, tb = set(_tokens(a)), set(_tokens(b))
-    return len(ta & tb) / min(len(ta), len(tb)) if ta and tb else 0.0
+    if not ta or not tb:
+        return 0.0
+    smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    if len(larger) > 2 * len(smaller) and smaller < larger:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
 
 
 def _same_version(a: str, b: str) -> bool:

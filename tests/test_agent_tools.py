@@ -162,7 +162,7 @@ def test_discovery_limits_and_skips_code_tools(tmp_path):
 
         def list_tools(self):
             return [{"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
-                    for n in ("triplex_search", "code_read", "activity_recent", "triplex_facts",
+                    for n in ("triplex_search", "code_glob", "activity_recent", "triplex_facts",
                               "web_search")]
 
     app._mcp = Live()

@@ -155,8 +155,16 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 с метаданными (`status`, `backend`, `file_path`, `url`, `seed`, `attempts`). Если
 `return_image: false` или файл больше `IMAGE_INLINE_MAX_BYTES` — только JSON.
 
-**Код:** `code_list(root, subdir)`, `code_read(root, path, start, end)`, `code_search(root, pattern)` —
-только для `CODE_ACCESS_USERS` и только внутри `CODE_ROOTS`; `.env` и секреты запрещены, чтение до 300 строк.
+**Код:** два инструмента вместо трёх старых (`code_list`, `code_read`, `code_search` удалены).
+
+| Инструмент | Что делает |
+|---|---|
+| `code_glob(pattern, content, start, end, symbol, outline, context, limit)` | glob по `CODE_ROOTS`; возвращает `base`, `abs_path`, SHA-256, outline и при необходимости пронумерованный фрагмент или определение функции/класса по `symbol` (вместе с декораторами). Префикс именем корня (`phase3/...`) сужает поиск; абсолютный путь из ответа принимается обратно. По умолчанию до 20 файлов, фрагмент до 300 строк. |
+| `code_audit(pattern, glob, regex, context, symbols_only, limit, files_limit, hashes)` | проверяемый поиск: полные пути, строки до/после, счётчики `files_scanned/files_truncated/hits/truncated`, SHA-256 файлов с совпадениями. `symbols_only=true` ищет по именам определений из AST/regex-разметки. |
+
+Оба доступны только для `CODE_ACCESS_USERS`, только внутри `CODE_ROOTS`; `.env` и секреты запрещены.
+`whoami` дополнительно возвращает `code_root_paths` — соответствие имени корня абсолютному пути.
+`pulsenet_guide` содержит готовый `code_workflow`: `whoami → code_audit(symbols_only) → code_glob(symbol)`.
 
 **Служебные:** `activity_recent(limit)` (журнал действий), `pulsenet_guide` (описание сервера и порядок работы;
 вызывайте первым, если не уверены), `whoami`.

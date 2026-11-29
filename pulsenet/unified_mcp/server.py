@@ -11,7 +11,7 @@
   общее ядро        : core_get; core_propose / core_commit — только администратор
   интернет          : web_search, web_fetch
   изображения       : image_generate (локальный EasyDiffusion с цепочкой бэкендов)
-  код               : code_list, code_read, code_search — только CODE_ACCESS_USERS
+  код               : code_glob, code_audit — только CODE_ACCESS_USERS
   служебное         : whoami, pulsenet_guide (описание для агентов)
 """
 from __future__ import annotations
@@ -539,24 +539,47 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return uid, None
 
     @mcp.tool()
-    def code_list(root: str = Field(...), subdir: str = Field(""), ctx: Context = None) -> Dict[str, Any]:
-        """Список текстовых файлов в корне кода (CODE_ROOTS)."""
+    def code_glob(
+            pattern: str = Field(..., description="glob относительно CODE_ROOTS; префикс именем корня "
+                                                  "сужает поиск, например 'phase3/pulsenet/**/*.py'"),
+            content: bool = Field(False, description="вернуть пронумерованное содержимое файлов"),
+            start: int = Field(1, ge=1, description="первая строка при content=true"),
+            end: Optional[int] = Field(None, ge=1, description="последняя строка; по умолчанию 300 строк"),
+            symbol: str = Field("", description="имя функции/класса: прочитать только его определение"),
+            outline: bool = Field(True, description="вернуть AST-схему файла (def/class/import)"),
+            context: int = Field(2, ge=0, le=5, description="строки вокруг symbol"),
+            limit: int = Field(20, ge=1, le=100), ctx: Context = None) -> Dict[str, Any]:
+        """Найти файлы по glob и вернуть полные пути, outline и нужный фрагмент за один вызов.
+
+        Возвращает base/abs_path для каждого файла, SHA-256 и метаданные аудита. Абсолютный
+        путь из ответа можно сразу передать обратно в `pattern`. symbol читает определение
+        вместе с декораторами, без угадывания номеров строк.
+        """
         uid, e = _code_gate(ctx)
-        return e or code.list(uid, root, subdir)
+        return e or code.glob_read(uid, pattern, content=content, start=start, end=end,
+                                   symbol=symbol, outline=outline, context=context, limit=limit)
 
     @mcp.tool()
-    def code_read(root: str = Field(...), path: str = Field(...), start: int = Field(1, ge=1),
-                  end: Optional[int] = Field(None, ge=1), ctx: Context = None) -> Dict[str, Any]:
-        """Прочитать фрагмент файла с номерами строк (до 300 строк за вызов)."""
-        uid, e = _code_gate(ctx)
-        return e or code.read(uid, root, path, start, end)
+    def code_audit(
+            pattern: str = Field(..., description="текст или регулярное выражение"),
+            glob: str = Field("**/*", description="фильтр файлов, тот же glob-синтаксис"),
+            regex: bool = Field(False, description="трактовать pattern как regex"),
+            context: int = Field(1, ge=0, le=5, description="строки до и после совпадения"),
+            symbols_only: bool = Field(False, description="искать только определения def/class/const/heading"),
+            limit: int = Field(50, ge=1, le=200),
+            files_limit: int = Field(200, ge=1, le=2000),
+            hashes: bool = Field(True, description="SHA-256 файлов с совпадениями"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Проверяемый поиск по коду: полные пути, строки, контекст, счётчики и хеши.
 
-    @mcp.tool()
-    def code_search(root: str = Field(...), pattern: str = Field(...),
-                    ctx: Context = None) -> Dict[str, Any]:
-        """Поиск подстроки по коду без учёта регистра."""
+        symbols_only ищет по именам определений из AST/regex-разметки, а не по телу файла —
+        быстро находит, где именно реализован инструмент. Ограничения и количество
+        просканированных файлов всегда видны в блоке audit.
+        """
         uid, e = _code_gate(ctx)
-        return e or code.search(uid, root, pattern)
+        return e or code.audit(uid, pattern, glob=glob, regex=regex, context=context,
+                               symbols_only=symbols_only, limit=limit, files_limit=files_limit,
+                               hashes=hashes)
 
     @mcp.tool()
     @audit("triplex_graph")
@@ -630,7 +653,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         if e:
             return e
         # Каталог строится из реального реестра инструментов: ручной список
-        # однажды уже разошёлся с сигнатурой code_search.
+        # однажды уже разошёлся с сигнатурами code_*.
         def brief(tool) -> str:
             doc = (tool.description or "").strip().splitlines()
             text = doc[0] if doc else tool.name
@@ -662,6 +685,17 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "Картинка по описанию: image_generate (локальный EasyDiffusion, fallback на Pollinations).",
                 "Что уже делалось и что сорвалось: activity_recent.",
                 "Что накоплено: triplex_graph (узлы и связи) или triplex_stats.",
+                "Код: whoami → code_root_paths (имена и абсолютные пути корней).",
+                "Код: code_audit(pattern, glob, symbols_only=true) — найти definition и полный путь; "
+                "результат содержит счётчики и SHA-256 для проверки.",
+                "Код: code_glob('phase3/**/*.py', symbol='имя') — прочитать функцию/класс вместе "
+                "с декораторами и outline файла; abs_path из ответа можно передать обратно.",
+            ],
+            "code_workflow": [
+                "1. whoami: code_root_paths",
+                "2. code_audit(..., symbols_only=true): где именно определено, полный путь, хеш",
+                "3. code_glob(pattern=abs_path или 'root/**/*.py', symbol=..., content=true): нужный фрагмент",
+                "4. code_glob(..., outline=true): схема файла, если нужно понять соседние функции",
             ],
             "tools": tools,
             "tools_count": len(tools),
@@ -684,7 +718,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "admin": is_admin(uid), "code_access": uid in cfg.code_users,
                 "web_backends": web.backends_order(), "searxng_configured": bool(os.getenv("SEARXNG_URL")),
                 "image_backends": images.cfg.backends,
-                "code_roots": sorted(cfg.code_roots)}
+                "code_roots": sorted(cfg.code_roots),
+                 "code_root_paths": {k: v for k, v in sorted(cfg.code_roots.items())}}
 
     return mcp
 
