@@ -183,7 +183,7 @@ class ThoughtState:
                       for p in self.paths],
             "alternatives": [{"ids": list(p.get("ids") or []), "score": round(float(p.get("score") or 0.0), 4)}
                              for p in self.alternatives][:5],
-            "open_questions": self.open_questions[:10],
+            "open_questions": self.open_questions[:5],
             "conflicts": self.conflicts[:10],
             "streams": self.streams[:4],
             "activation_summary": {fid: round(a, 4) for fid, a in

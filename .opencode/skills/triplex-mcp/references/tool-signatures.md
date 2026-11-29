@@ -7,7 +7,7 @@
 | Инструмент | Аргументы |
 |---|---|
 | `triplex_ingest` | `text` (обязательно); `session_id=""`, `role="user"`, `model=""`, `recorded_at=""` |
-| `triplex_search` | `query` (обязательно); `k=8` (1–50), `as_of=null`, `include_archived=false`, `goal=""`, `activate=true`, `remember_thought=true` |
+| `triplex_search` | `query` (обязательно); `k=8` (1–50), `as_of=null`, `include_archived=false`, `goal=""`, `activate=true`, `remember_thought=true`, `open_questions_limit=5` (0–10), `min_confidence=0.7` (0–1) |
 | `triplex_think` | `query` (обязательно); `goal=""`, `k=8`, `steps=3` (1–8), `as_of=null`, `parent_thought_id=null`, `adaptive=true`; возвращает `path`, `paths`, `alternatives`, `open_questions`, `thought_id` |
 | `triplex_feedback` | старый вызов: `fact_ids` (fact_id из `thought.path`), `valence` (-1…1), `thought_id`; Phase4+: `verdicts=[{fact_id, valence, reason}]`, `overall_valence`, `outcome`. `reason`: good / irrelevant / outdated / wrong_relation / missing_link / contradiction |
 | `triplex_thoughts` | `limit=20` (1–200), `goal=""` — история мыслей текущего пользователя (переживает перезапуск) |

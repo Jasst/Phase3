@@ -24,12 +24,22 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MAX_FILE_BYTES = 200_000
 MAX_READ_LINES = 300
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.1.0"
 
-TEXT_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".md", ".txt", ".json", ".yml", ".yaml",
-            ".toml", ".ini", ".cfg", ".html", ".css", ".sh", ".bat", ".ps1", ".sql",
-            ".rs", ".go", ".java", ".c", ".h", ".cpp"}
-DENY_NAME = re.compile(r"(^\.|\.env|secret|token|passw|credential|\.pem$|\.key$|id_rsa)", re.I)
+TEXT_EXT = {".py", ".pyi", ".js", ".ts", ".tsx", ".jsx", ".vue", ".md", ".txt", ".json",
+            ".jsonl", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".html", ".css",
+            ".svg", ".sh", ".bat", ".ps1", ".sql", ".rs", ".go", ".java", ".c", ".h",
+            ".cpp", ".example"}
+# Точные имена каталогов раньше проверялись только по «точке в начале»: data_unified
+# и __pycache__ проходили, поэтому инструмент чтения кода отдавал личные заметки
+# и скиллы из data_unified. Запрещаем по компоненту пути, а не по подстроке.
+DENY_DIRS = {"data", "data_unified", "logs", "__pycache__", ".venv", ".git", ".idea",
+             ".opencode", ".pytest_cache"}
+# «token» убран: он скрывал обычный tests/test_triplex_tokens.py. Секреты маскируются
+# по точным суффиксам и-name, а не по любому упоминанию слова.
+DENY_NAME = re.compile(
+    r"(^\.|secret|passw|credential|^id_rsa|\.pem$|\.key$|"
+    r"^tokens?\.sqlite|^mcp_token\.key$|^auth\.db$)", re.I)
 
 _RE_JS = (
     (re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)"), "function"),
@@ -59,8 +69,8 @@ def _parts(rel: str) -> List[str]:
 
 
 def _denied(rel: str) -> bool:
-    """Запрет проверяется по каждому компоненту пути, а не только по имени файла."""
-    return any(DENY_NAME.search(p) for p in _parts(rel))
+    """Запрет по точным именам каталогов/файлов, а не по подстроке в любом слове."""
+    return any(p.lower() in DENY_DIRS or DENY_NAME.search(p) for p in _parts(rel))
 
 
 def _sha256(path: str) -> str:
@@ -159,10 +169,10 @@ class CodeAccess:
             return [(parts[0], self.roots[parts[0]], "/".join(parts[1:]) or "**/*")], None
         return [(name, base, p) for name, base in sorted(self.roots.items())], None
 
-    def _iter_files(self, targets: List[Tuple[str, str, str]], files_limit: int) -> Tuple[List[dict], bool]:
+    def _iter_files(self, targets: List[Tuple[str, str, str]], files_limit: int) -> Tuple[List[dict], bool, int]:
+        """Возвращает (файлы до лимита, признак усечения, всего совпало)."""
         seen: set = set()
         files: List[dict] = []
-        truncated = False
         for name, base, rel_pattern in targets:
             full_pattern = os.path.join(base, rel_pattern.replace("/", os.sep))
             for raw in glob.glob(full_pattern, recursive=True):
@@ -192,13 +202,11 @@ class CodeAccess:
                     "bytes": size,
                     "mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(full))),
                 })
-                if len(files) >= files_limit:
-                    truncated = True
-                    break
-            if truncated:
-                break
         files.sort(key=lambda f: (f["root"], f["path"].lower()))
-        return files, truncated
+        matched_total = len(files)
+        if files_limit and matched_total > files_limit:
+            return files[:files_limit], True, matched_total
+        return files, False, matched_total
 
     @staticmethod
     def _read_text(path: str) -> str:
@@ -266,7 +274,7 @@ class CodeAccess:
         targets, err = self._targets(pattern)
         if err:
             return {"status": "error", "message": err}
-        files, truncated = self._iter_files(targets, limit)
+        files, truncated, matched_total = self._iter_files(targets, limit)
         items: List[dict] = []
         for f in files:
             text = self._read_text(f["abs_path"])
@@ -303,6 +311,7 @@ class CodeAccess:
                 "roots": {k: v for k, v in sorted(self.roots.items())},
                 "pattern": pattern,
                 "matched": len(files),
+                "matched_total": matched_total,
                 "returned": len(items),
                 "truncated": truncated,
                 "hash": "sha256",
@@ -328,8 +337,18 @@ class CodeAccess:
         except re.error as exc:
             return {"status": "error", "message": f"неверный regex: {exc}"}
         needle = pattern.lower()
-        files, files_truncated = self._iter_files(targets, files_limit)
+        files, files_truncated, _ = self._iter_files(targets, files_limit)
         hits: List[dict] = []
+        extra_hits = False
+
+        def _add(hit: dict) -> None:
+            """Собираем не больше limit хитов, но продолжаем поиск, чтобы знать о хвосте."""
+            nonlocal extra_hits
+            if len(hits) < limit:
+                hits.append(hit)
+            else:
+                extra_hits = True
+
         for f in files:
             text = self._read_text(f["abs_path"])
             lines = text.splitlines()
@@ -362,12 +381,8 @@ class CodeAccess:
             for h in found:
                 if digest is not None:
                     h["sha256"] = digest
-                hits.append(h)
-                if len(hits) >= limit:
-                    break
-            if len(hits) >= limit:
-                break
-        hits_truncated = len(hits) >= limit
+                _add(h)
+        hits_truncated = extra_hits
         return {
             "status": "ok",
             "tool": "code_audit",

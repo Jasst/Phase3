@@ -100,14 +100,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 34 инструмента:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 33 инструмента:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (34)
+## Инструменты (33)
 
 **Память (`triplex_*`)**
 
@@ -165,6 +165,20 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 Оба доступны только для `CODE_ACCESS_USERS`, только внутри `CODE_ROOTS`; `.env` и секреты запрещены.
 `whoami` дополнительно возвращает `code_root_paths` — соответствие имени корня абсолютному пути.
 `pulsenet_guide` содержит готовый `code_workflow`: `whoami → code_audit(symbols_only) → code_glob(symbol)`.
+
+Граница чтения (v2.1.0):
+
+- каталоги `data`, `data_unified`, `logs`, `__pycache__`, `.venv`, `.git`, `.idea`, `.opencode`,
+  `.pytest_cache` закрыты по точному имени компонента пути — личные заметки и навыки из
+  `data_unified/` **не** являются кодом и агентам через code-инструменты не отдаются;
+- секреты маскируются по точным шаблонам (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*secret*`,
+  `*passw*`, `*credential*`, `tokens.sqlite*`, `mcp_token.key`, `auth.db`). Подстрока `token`
+  в обычном имени файла (`tests/test_triplex_tokens.py`) больше не блокируется;
+- передаются только текстовые расширения из whitelist (включая `.conf`, `.jsonl`, `.svg`, `.pyi`,
+  `.vue`, `.example`); файлы больше 200 КБ и логи не отдаются;
+- `code_glob` вместе с `matched` (фактически возвращено) отдаёт `matched_total` — сколько файлов
+  совпало до применения `limit`; `code_audit` ставит `truncated=true` только когда есть хиты
+  сверх `limit`.
 
 **Служебные:** `activity_recent(limit)` (журнал действий), `pulsenet_guide` (описание сервера и порядок работы;
 вызывайте первым, если не уверены), `whoami`.

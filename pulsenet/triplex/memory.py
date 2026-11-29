@@ -89,6 +89,18 @@ def _lex_overlap(a: str, b: str) -> float:
     return len(ta & tb) / min(len(ta), len(tb))
 
 
+def _question_relevant(text: str, query: str, goal: str = "") -> bool:
+    """Открытый вопрос обязан пересекаться с запросом или целью — иначе это шум."""
+    qtok = set(_tokens(query))
+    gtok = set(_tokens(goal))
+    ttok = set(_tokens(text))
+    if not ttok:
+        return False
+    if not qtok and not gtok:
+        return True
+    return bool(ttok & qtok) or bool(ttok & gtok)
+
+
 def _same_version(a: str, b: str) -> bool:
     """Имена с разными версиями/моделями (gemma-4-e4b vs gemma-4-26b) не склеиваются."""
     va = {t for t in _tokens(a) if any(ch.isdigit() for ch in t)}
@@ -488,7 +500,8 @@ class TriplexMemory:
                budget_facts_chars: int = 3200, budget_chunks_chars: int = 1600,
                activate: bool = False, goal: str = "", steps: int = 3,
                scope: str = "", remember_thought: bool = True, adaptive: bool = True,
-               parent_thought_id: Optional[str] = None) -> dict:
+               parent_thought_id: Optional[str] = None,
+               open_questions_limit: int = 5, min_confidence: float = 0.7) -> dict:
         with self._lock:
             as_of = as_of or _now()
             t = _dt(as_of)
@@ -550,6 +563,7 @@ class TriplexMemory:
                     self, seeds, live, by_id, qv, cue_vecs,
                     t, query, goal=goal, steps=budget["steps"], top_k=budget["top_k"],
                     fanout=budget["fanout"], beam=budget["beam"],
+                    min_confidence=min_confidence,
                 )
                 path_w = dict(thought.activation)
                 candidates = list(dict.fromkeys(
@@ -560,6 +574,20 @@ class TriplexMemory:
                     thought, thought_id=tid, scope=scope,
                     parent_thought_id=parent_thought_id, subgoals=subs)
                 thought_meta = state.to_dict(self)
+                # Показываем только вопросы, привязанные к текущему запросу/цели.
+                # В activate=False мысль не строится — filtering нечего.
+                questions = thought_meta.get("open_questions") or []
+                seen_q, shown_q = set(), []
+                for q in questions:
+                    key = q.strip().lower()
+                    if not key or key in seen_q:
+                        continue
+                    if not _question_relevant(q, query, " ".join(subs)):
+                        continue
+                    seen_q.add(key)
+                    shown_q.append(q)
+                thought_meta["open_questions"] = shown_q[:max(0, int(open_questions_limit))]
+                state.open_questions = thought_meta["open_questions"]
                 if remember_thought:
                     self.thoughts.append(state)
                     self._thoughts[scope] = {"thought": thought_meta, "at": time.monotonic()}
@@ -775,7 +803,9 @@ class TriplexMemory:
                 if c not in conflicts:
                     conflicts.append(c)
             for q in (th.open_questions or []):
-                if q not in open_questions:
+                if not q or not _question_relevant(q, query, goal):
+                    continue
+                if q.lower() not in {x.lower() for x in open_questions}:
                     open_questions.append(q)
         # нормализуем и выбираем лучший путь
         merged_paths.sort(key=lambda p: (-float(p.get("score", 0.0)), len(p.get("ids") or [])))
@@ -824,7 +854,7 @@ class TriplexMemory:
             "mode": "orchestrated",
             "paths": uniq_paths[:6],
             "alternatives": uniq_paths[1:6],
-            "open_questions": open_questions[:10],
+            "open_questions": open_questions[:5],
             "conflicts": conflicts[:10],
             "path": [line(fid) for fid in primary],
             "facts": [line(fid) for fid, _ in ranked],
@@ -844,7 +874,7 @@ class TriplexMemory:
                                  query=query, goal=goal, subgoals=subgoals, mode="orchestrated",
                                  status=status, activation=dict(merged_act), path=list(primary),
                                  paths=uniq_paths[:6], alternatives=uniq_paths[1:6],
-                                 open_questions=open_questions[:10], conflicts=conflicts[:10],
+                                 open_questions=open_questions[:5], conflicts=conflicts[:10],
                                  steps=thought["steps"], streams=stream_meta)
             self.thoughts.append(state)
         except Exception:

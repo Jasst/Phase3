@@ -87,6 +87,7 @@ def test_code_tools_report_limits_and_denied_files(tmp_path):
 
     limited = ca.glob_read("owner", "proj/**/*.py", limit=2)
     assert limited["audit"]["matched"] == 2
+    assert limited["audit"]["matched_total"] == 3
     assert limited["audit"]["truncated"] is True
     assert ca.glob_read("owner", "proj/.env")["files"] == []
     assert limited["audit"]["roots"]["proj"] == os.path.realpath(str(root))
@@ -97,3 +98,47 @@ def test_audit_invalid_regex_is_error(tmp_path):
     ca = _access(str(tmp_path))
     r = ca.audit("owner", "[", regex=True)
     assert r["status"] == "error" and "regex" in r["message"]
+
+
+def test_deny_rules_are_exact_and_do_not_hide_test_names(tmp_path):
+    root = tmp_path / "proj"
+    (root / "tests").mkdir(parents=True)
+    (root / "data_unified" / "notes").mkdir(parents=True)
+    (root / "eval").mkdir()
+    (root / "web").mkdir()
+    (root / "tests" / "test_triplex_tokens.py").write_text("value = 1\n", encoding="utf-8")
+    (root / "data_unified" / "notes" / "private.md").write_text("личная заметка\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET=1", encoding="utf-8")
+    (root / "nginx.conf").write_text("server {}\n", encoding="utf-8")
+    (root / "eval" / "gold.jsonl").write_text("{}\n", encoding="utf-8")
+    (root / "web" / "icon.svg").write_text("<svg/>\n", encoding="utf-8")
+    ca = _access(str(root))
+
+    py = ca.glob_read("owner", "proj/**/*.py")
+    assert [f["path"].replace("\\", "/") for f in py["files"]] == ["tests/test_triplex_tokens.py"]
+    assert ca.glob_read("owner", "proj/**/*.md")["files"] == []
+
+    for pattern, expected in (
+        ("proj/**/*.conf", "nginx.conf"),
+        ("proj/**/*.jsonl", "eval/gold.jsonl"),
+        ("proj/**/*.svg", "web/icon.svg"),
+    ):
+        got = ca.glob_read("owner", pattern)["files"]
+        assert [f["path"].replace("\\", "/") for f in got] == [expected]
+
+    assert ca.glob_read("owner", "proj/.env")["files"] == []
+
+
+def test_audit_truncated_only_when_more_hits_exist(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "mod.py").write_text("\n".join(f"x = {i}" for i in range(3)) + "\n", encoding="utf-8")
+    ca = _access(str(root))
+
+    exact = ca.audit("owner", "x =", glob="proj/*.py", limit=3)
+    assert exact["audit"]["hits"] == 3
+    assert exact["audit"]["truncated"] is False
+
+    more = ca.audit("owner", "x =", glob="proj/*.py", limit=2)
+    assert more["audit"]["hits"] == 2
+    assert more["audit"]["truncated"] is True

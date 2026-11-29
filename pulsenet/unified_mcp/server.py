@@ -195,6 +195,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                        activate: bool = Field(True, description="Пускать активационный поток по графу"),
                        remember_thought: bool = Field(
                            True, description="Сохранять мысль для графа и обратной связи"),
+                       open_questions_limit: int = Field(
+                           5, ge=0, le=10, description="Сколько открытых вопросов показать"),
+                       min_confidence: float = Field(
+                           0.7, ge=0.0, le=1.0,
+                           description="Минимальная уверенность факта для открытого вопроса"),
                        ctx: Context = None) -> Dict[str, Any]:
         """Гибридный поиск: активация графа + факты с источниками + фрагменты документов."""
         uid, mem, e = mem_of(ctx)
@@ -202,7 +207,9 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             return e
         return mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
                           activate=activate, goal=goal, scope="mcp:" + uid,
-                          remember_thought=remember_thought)
+                          remember_thought=remember_thought,
+                          open_questions_limit=open_questions_limit,
+                          min_confidence=min_confidence)
 
     @mcp.tool()
     @audit("triplex_think", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")

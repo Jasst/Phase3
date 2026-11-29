@@ -48,6 +48,20 @@ BOOST_USAGE_WEIGHT = 0.5      # вклад boost в usage меньше, чем �
 BOOST_USAGE_CAP = 0.30        # потолок надбавки к весу ребра от usage
 # Лишнее звено с активацией ниже доли слабого звена пути — это не гипотеза, а шум.
 PATH_SUBSET_ACT_RATIO = 0.5
+# Открытый вопрос — это гипотеза с источником, а не любой отсечённый факт из шареной памяти.
+OPEN_QUESTION_MIN_CONFIDENCE = 0.7
+OPEN_QUESTION_ACT_RATIO = 0.45
+
+
+def _open_question_fact(f: Optional[Fact], min_confidence: float) -> Optional[Fact]:
+    """Факт годится в открытый вопрос только с провенансом и достаточной уверенностью."""
+    if f is None or f.retracted or f.valid_to:
+        return None
+    if not f.source or not f.source.get("doc_id"):
+        return None
+    if f.confidence < min_confidence:
+        return None
+    return f
 
 
 @dataclass
@@ -223,7 +237,9 @@ def _collapse_weak_supersets(paths: List[dict], act: Dict[str, float]) -> List[d
 def _alternatives(act: Dict[str, float], parents: Dict[str, str],
                   parent_candidates: Dict[str, List[str]], primary: List[str],
                   rmatch: Dict[str, float], by_id: Dict[str, Fact],
-                  beam: int, mem, t) -> Tuple[List[dict], List[dict], List[str]]:
+                  beam: int, mem, t,
+                  min_confidence: float = OPEN_QUESTION_MIN_CONFIDENCE
+                  ) -> Tuple[List[dict], List[dict], List[str]]:
     """Несколько путей вместо одного: разные концы и альтернативные родители.
 
     ``primary`` (старый путь) всегда остаётся первым — интерфейс и обратная
@@ -279,7 +295,7 @@ def _alternatives(act: Dict[str, float], parents: Dict[str, str],
         for other in options[2:]:
             if other in active or other in questions:
                 continue
-            f = by_id.get(other)
+            f = _open_question_fact(by_id.get(other), min_confidence)
             if f is not None and len(questions) < 8:
                 questions.append(mem._fact_text(f))
     return paths, alternatives, questions
@@ -311,7 +327,8 @@ def _trim(act: Dict[str, float], top_k: int, threshold: float) -> Dict[str, floa
 
 def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
         qv, cue_vec, t, query: str, goal: str = "", steps: int = ACT_STEPS,
-        top_k: int = ACT_TOP_K, fanout: int = ACT_FANOUT, beam: int = 1) -> Thought:
+        top_k: int = ACT_TOP_K, fanout: int = ACT_FANOUT, beam: int = 1,
+        min_confidence: float = OPEN_QUESTION_MIN_CONFIDENCE) -> Thought:
     """Прогнать импульс по графу и собрать Thought.
 
     ``beam`` управляет числом возвращаемых траекторий; основной путь и фронт
@@ -433,11 +450,16 @@ def run(mem, seeds: Sequence[str], live: Sequence[Fact], by_id: Dict[str, Fact],
                 uniq.append(parent)
         ranked_parents[nid] = uniq[:4]
     thought.paths, thought.alternatives, thought.open_questions = _alternatives(
-        act, thought.parents, ranked_parents, path, rmatch, by_id, thought.beam, mem, t)
-    # Звенья, отсечённые top-k/порогом, тоже остаются вопросом, если они были
-    # близки к бюджету. Раньше в open_questions попадали только лишние родители.
-    for fid, _ in sorted(pruned.items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
-        f = by_id.get(fid)
+        act, thought.parents, ranked_parents, path, rmatch, by_id, thought.beam, mem, t,
+        min_confidence=min_confidence)
+    # Звенья, отсечённые top-k/порогом, остаются вопросом только если они были
+    # близки к лучшей активации, имеют источник и достаточную уверенность. Иначе шареная
+    # память превращала open_questions в свалку случайных фактов.
+    top_act = max(act.values()) if act else 0.0
+    for fid, a in sorted(pruned.items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
+        if top_act and a < OPEN_QUESTION_ACT_RATIO * top_act:
+            continue
+        f = _open_question_fact(by_id.get(fid), min_confidence)
         if f is None:
             continue
         text = mem._fact_text(f)
