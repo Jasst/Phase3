@@ -947,6 +947,62 @@ def _tts_speak(h, b, _q):
     h.send_bytes(data, "audio/wav")
 
 
+def _selfdev_summary(h, _b, _q):
+    """Сводка S-слоя: эпизоды, калибровка, навыки и их ворота."""
+    handler = getattr(h.app, "selfdev_summary", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid))
+
+
+def _selfdev_signal(h, b, _q):
+    """Внешний сигнал: пользователь подтвердил/отклонил эпизод или навык."""
+    handler = getattr(h.app, "selfdev_signal", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, episode_id=str(b.get("episode_id") or ""),
+                        skill=str(b.get("skill") or ""), ok=bool(b.get("ok", True)),
+                        source=str(b.get("source") or "user"), note=str(b.get("note") or "")))
+
+
+def _selfdev_promote(h, b, _q):
+    """Продвинуть навык. Ворота серверные: интерфейс не может их обойти."""
+    name = str(b.get("skill") or "").strip()
+    if not name:
+        return h.send_json({"error": "нужен skill"}, 400)
+    handler = getattr(h.app, "promote_skill", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, name))
+
+
+def _selfdev_demote(h, b, _q):
+    """Понизить навык с указанием причины (причина видна в реестре)."""
+    name = str(b.get("skill") or "").strip()
+    if not name:
+        return h.send_json({"error": "нужен skill"}, 400)
+    handler = getattr(h.app, "demote_skill", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, name, str(b.get("reason") or "понижен вручную")))
+
+
+def _consensus(h, b, _q):
+    """M3: адвокат → критик → арбитр. Дороже обычного ответа, поэтому явный вызов."""
+    question = str(b.get("question") or "").strip()
+    if not question:
+        return h.send_json({"error": "нужен question"}, 400)
+    handler = getattr(h.app, "debate", None)
+    if not callable(handler):
+        return h.send_json({"error": "консилиум недоступен"}, 503)
+    h.send_json(handler(question, model=str(b.get("model") or ""),
+                        uid=h.storage_uid() if hasattr(h, "storage_uid") else ""))
+
+
 ROUTES = {
     ("GET", "/api/settings"): _settings_get,
     ("PUT", "/api/settings"): _settings_put,
@@ -983,6 +1039,11 @@ ROUTES = {
     ("POST", "/api/memory/recombine"): _recombine,
     ("POST", "/api/memory/edit"): _edit_fact,
     ("POST", "/api/memory/forget"): _forget,
+    ("GET", "/api/selfdev/summary"): _selfdev_summary,
+    ("POST", "/api/selfdev/signal"): _selfdev_signal,
+    ("POST", "/api/selfdev/promote"): _selfdev_promote,
+    ("POST", "/api/selfdev/demote"): _selfdev_demote,
+    ("POST", "/api/consensus"): _consensus,
 }
 
 

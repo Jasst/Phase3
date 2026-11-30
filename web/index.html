@@ -160,6 +160,7 @@
     <button class="tab" data-tab="search" type="button" role="tab" aria-selected="false">Поиск</button>
     <button class="tab" data-tab="ingest" type="button" role="tab" aria-selected="false">Добавить</button>
     <button class="tab" data-tab="graph" type="button" role="tab" aria-selected="false">Нейроны</button>
+    <button class="tab" data-tab="selfdev" type="button" role="tab" aria-selected="false">Развитие</button>
     <button class="tab" data-tab="status" type="button" role="tab" aria-selected="false">Статус</button>
   </div>
   <div class="drawer-body">
@@ -235,6 +236,30 @@
       <div class="growth" id="graphGrowth" aria-label="Рост памяти по дням"></div>
       <h3 class="pane-title">Выбранный нейрон</h3>
       <div class="cards" id="graphDetail"><div class="empty">Нажмите на узел на карте.</div></div>
+    </section>
+
+    <section class="pane" id="pane-selfdev" role="tabpanel">
+      <div class="pane-bar">
+        <button class="btn-ghost" id="selfdevReload" type="button">Обновить</button>
+        <span class="muted" id="selfdevMeta"></span>
+      </div>
+      <div class="stats" id="selfdevStats"></div>
+
+      <h3 class="pane-title">Эпизоды</h3>
+      <p class="muted">Ответы без вашей оценки не двигают навыки. «Принято» и «Не принято» — внешний сигнал, единственный, который считается при продвижении.</p>
+      <div class="cards" id="selfdevEpisodes"></div>
+
+      <h3 class="pane-title">Навыки</h3>
+      <p class="muted">Кандидат включается только после всех ворот. Продвижение проверяет сервер; понижение оставляет файл для аудита.</p>
+      <div class="cards" id="selfdevSkills"></div>
+
+      <h3 class="pane-title">Консилиум</h3>
+      <p class="muted">Адвокат → критик → арбитр. Три потока одной модели: это черновик с оценкой уверенности, а не истина. Дороже обычного ответа втрое.</p>
+      <div class="inline-form">
+        <input id="consensusQuestion" placeholder="Трудный вопрос для трёх мнений" autocomplete="off" aria-label="Вопрос для консилиума">
+        <button class="btn-primary" id="consensusBtn" type="button">Спросить три мнения</button>
+      </div>
+      <div class="cards consensus-out" id="consensusOut"></div>
     </section>
 
     <section class="pane" id="pane-status" role="tabpanel">

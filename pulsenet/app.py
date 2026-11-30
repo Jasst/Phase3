@@ -25,6 +25,8 @@ from .mcp_client import MCPClient, MemoryUnavailable, RemoteMemory
 from .memory_service import build_encoder
 from .triplex import TriplexMemory, make_extractor, openai_chat_caller
 from .triplex import sleep
+from .selfdev import Episode, EpisodeStore, SkillLedger, run_debate
+from .selfdev.consensus import as_system_block
 from .toolcalls import (COMMANDS, MAX_CALLS_PER_STEP, ToolCallFilter, agent_limits, find_bare_call,
                          find_bare_call_span, compact_model_text, parse_calls, parse_command,
                          strip_native_calls, tool_result_block)
@@ -227,6 +229,18 @@ class App:
                    or os.path.join(os.path.dirname(os.path.abspath(data_dir)), "data_unified"))
         self.workspace = Workspace(ws_root,
                                    skills_write=self.env.get("AGENT_SKILLS_WRITE", "1") == "1")
+        # S-слой: эпизоды опыта и реестр навыков с воротами. Живут рядом с workspace,
+        # чтобы совпадать с IdentityStore и не разъезжаться по разным каталогам.
+        self.selfdev_enabled = self.env.get("PULSENET_SELFDEV", "1") != "0"
+        self.skill_cfg = {
+            "min_runs": int(_env_num(self.env, "PULSENET_SKILL_MIN_RUNS", 3, 1, 50)),
+            "min_rate": _env_num(self.env, "PULSENET_SKILL_MIN_RATE", 0.8, 0.5, 1.0),
+            "min_strong": _env_num(self.env, "PULSENET_SKILL_MIN_STRONG", 1.0, 0.0, 10.0),
+            "min_margin": _env_num(self.env, "PULSENET_SKILL_MIN_MARGIN", 0.0, -1.0, 1.0),
+        }
+        self._selfdev: Dict[str, tuple] = {}
+        self._selfdev_lock = threading.Lock()
+        self._impulse_next = 0.0        # дистиллят мыслей — не чаще раза в 2 минуты
         # Корневой AGENTS.md описывает инструменты для внешних клиентов (opencode). В чат его
         # подключают только по AGENT_PROJECT_RULES=1; по умолчанию чат читает data_unified/AGENTS.md.
         self.project_agents = None
@@ -497,6 +511,155 @@ class App:
         return ("Твоя личная цепочка идентичности (подтверждённые самоформулировки; держись их и не "
                 "пересказывай вслух):\n" + "\n".join(lines)[:1200])
 
+    def selfdev_for(self, uid: Optional[str] = None):
+        """Пара (журнал эпизодов, реестр навыков) для uid. Кэшируется на процесс."""
+        key = (uid or "").strip() or "shared"
+        with self._selfdev_lock:
+            pair = self._selfdev.get(key)
+            if pair is None:
+                pair = (EpisodeStore(self.workspace.root, key),
+                        SkillLedger(self.workspace.root, key, self.workspace, self.skill_cfg))
+                self._selfdev[key] = pair
+            return pair
+
+    def _memory_impulses(self, limit: int = 3) -> List[dict]:
+        """Детерминированный дистиллят журнала мыслей: кандидаты в навыки."""
+        if not self.memory_enabled:
+            return []
+        try:
+            mem = self.memory
+            if hasattr(mem, "impulses"):              # MCP-режим: журнал на сервере
+                res = mem.impulses(limit=limit, min_count=2) or {}
+                if isinstance(res, dict):
+                    return list(res.get("candidates") or [])
+                return list(res or [])
+            if hasattr(mem, "thoughts"):              # локальный режим
+                return list(mem.thoughts.impulse_candidates(limit, min_count=2))
+        except Exception as exc:                      # noqa: BLE001 — импульсы не должны ломать ход
+            self.log_error("импульсы", exc)
+        return []
+
+    def _record_episode(self, *, uid: Optional[str], chat_id: str, message: str, answer: str,
+                        stop_reason: str, failures: int, trace: List[str], tools) -> str:
+        """Записать ход в журнал эпизодов. Возвращает id или "" при отключённом слое."""
+        if not self.selfdev_enabled:
+            return ""
+        try:
+            store, ledger = self.selfdev_for(uid)
+            signals: List[dict] = []
+            if failures > 0:
+                signals.append({"source": "tools", "valence": -0.3,
+                                "note": f"ошибок инструментов: {failures}", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+            if stop_reason in ("llm_error", "cancelled"):
+                signals.append({"source": "env", "valence": -0.5, "note": stop_reason,
+                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+            outcome = ("error" if failures > 0 or stop_reason in ("failures", "bad_calls", "llm_error")
+                       else "partial" if getattr(tools, "gaps", None) else "unknown")
+            ep = Episode(
+                uid=uid or "", chat_id=chat_id or "", task=message[:500], answer_chars=len(answer or ""),
+                thought_id=str(getattr(tools, "thought_id", "") or ""),
+                fact_ids=[str(x) for x in (getattr(tools, "thought_path", None) or [])][:20],
+                skills_used=[str(x) for x in (getattr(tools, "skills_used", None) or [])][:10],
+                tools=[row.split("(", 1)[0] for row in (trace or [])][:20],
+                policy={"model": self.model_id(), "memory": self.memory_backend},
+                outcome=outcome, stop_reason=stop_reason or "", failures=int(failures or 0),
+                gaps=list(getattr(tools, "gaps", None) or [])[:10], signals=signals)
+            episode_id = store.append(ep)
+            for name in ep.skills_used:
+                ledger.record_use(name)
+            if self.env.get("PULSENET_SELFDEV_IMPULSES", "1") != "0" and time.monotonic() >= self._impulse_next:
+                self._impulse_next = time.monotonic() + 120.0
+                for impulse in self._memory_impulses(3):
+                    ledger.observe(impulse, episode_id)
+            return episode_id
+        except Exception as exc:                      # noqa: BLE001 — журнал не должен ломать ответ
+            self.log_error("эпизод", exc)
+            return ""
+
+    def selfdev_summary(self, uid: Optional[str] = None) -> dict:
+        store, ledger = self.selfdev_for(uid)
+        return {"episodes": store.stats(), "skills": ledger.summary(),
+                "recent": [e.as_dict() for e in store.recent(10)]}
+
+    def selfdev_signal(self, uid: Optional[str], episode_id: str = "", skill: str = "",
+                       ok: bool = True, source: str = "user", note: str = "") -> dict:
+        store, ledger = self.selfdev_for(uid)
+        out: Dict[str, object] = {}
+        if episode_id:
+            out["episode"] = store.add_signal(episode_id, source, 1.0 if ok else -1.0, note)
+        if skill:
+            out["skill"] = ledger.signal(skill, ok, source, note)
+        return out or {"status": "nothing_to_do"}
+
+    def promote_skill(self, uid: Optional[str], name: str) -> dict:
+        """Продвинуть кандидата в active. Все ворота проверяет реестр, не интерфейс."""
+        _store, ledger = self.selfdev_for(uid)
+        return ledger.promote(str(name or "").strip())
+
+    def demote_skill(self, uid: Optional[str], name: str, reason: str = "") -> dict:
+        """Понизить навык: файл остаётся для аудита, каталог его больше не видит."""
+        _store, ledger = self.selfdev_for(uid)
+        return ledger.demote(str(name or "").strip(), reason)
+
+    def debate(self, question: str, model: str = "", uid: Optional[str] = None) -> dict:
+        """M3: адвокат → критик → арбитр. Три потока, третье мнение, внешняя оценка — опционально.
+
+        Внутри одного процесса потоки идут последовательно: llama-server обычно держит
+        одну модель, и параллельные запросы только встают в очередь. Это дороже обычного
+        ответа втрое, поэтому режим вызывается явно, а не на каждом ходу.
+        """
+        text = (question or "").strip()
+        if not text:
+            raise ValueError("нужен вопрос для консилиума")
+        model_name = self.resolve_model(model)
+
+        def collect(prompt: str, temperature: float) -> str:
+            chunks: List[str] = []
+
+            def on_delta(kind, payload):
+                if kind == "token":
+                    chunks.append(str(payload))
+
+            with self._llm_slot:
+                self.backend.stream(model_name, [{"role": "user", "content": prompt}],
+                                    on_delta, lambda: False,
+                                    temperature=temperature, max_tokens=700)
+            return "".join(chunks).strip()
+
+        def advocate(q: str) -> str:
+            return collect(
+                "Ты — адвокат решения. Дай конкретный ответ на вопрос и 3–6 проверяемых "
+                "утверждений. Не выдумывай факты о проекте, которых не знаешь; неизвестное "
+                f"помечай явно.\n\nВопрос: {q}", 0.7)
+
+        def critic(q: str, positive: str) -> str:
+            return collect(
+                "Ты — критик. Вот ответ на вопрос. Найди ошибки, риски и то, что нужно "
+                "проверить. Не переписывай ответ целиком, перечисли претензии по пунктам.\n\n"
+                f"Вопрос: {q}\n\nОтвет: {positive}", 0.7)
+
+        def arbiter(q: str, positive: str, negative: str) -> str:
+            return collect(
+                "Ты — арбитр. Ниже тезис и критика. Дай окончательный ответ, явно учтя "
+                "критику; если данных не хватает, скажи, чего именно не хватает. Не "
+                "пересказывай спор.\n\n"
+                f"Вопрос: {q}\n\nТезис: {positive}\n\nКритика: {negative}", 0.2)
+
+        decision = run_debate(text, advocate, critic, arbiter)
+        try:
+            store, _ = self.selfdev_for(uid)
+            store.append(Episode(
+                uid=uid or "", chat_id="debate", task=text[:500],
+                answer_chars=len(decision.chosen), confidence=float(decision.confidence),
+                policy={"mode": "debate", "model": model_name, "streams": 3},
+                outcome="unknown"))
+        except Exception as exc:                      # noqa: BLE001 — журнал не должен ломать консилиум
+            self.log_error("эпизод консилиума", exc)
+        out = decision.as_dict()
+        out["model"] = model_name
+        out["system_block"] = as_system_block(decision)
+        return out
+
     def _run_subagent(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
                       on_delta, cancelled, origin: str = "") -> Outcome:
         """Субагент: отдельный короткий цикл с тем же LLM. Его вызовы видны в трассе (поле sub).
@@ -764,11 +927,13 @@ class App:
         if not thought_id or not path:
             return
         # Явный отрицательный сигнал: инструменты сорвались/ответа нет.
+        # Только внешние отрицательные сигналы: инструменты сорвались, ответа нет,
+        # ход прервался. Раньше сюда же попадал «model_done + нет дыр» с +0.15 —
+        # то есть модель подкрепляла себя за собственный успех. Это главный канал
+        # самоподкрепления, поэтому положительная ветка убрана: положительный сигнал
+        # приходит от пользователя/тестов, а не от самого хода.
         if failures > 0 or stop_reason in {"failures", "bad_calls", "llm_error"} or not has_answer:
             valence, outcome = -0.25, "rejected"
-        # Явный положительный сигнал: ответ получен, ошибок не было, явных дыр не видно.
-        elif stop_reason == "model_done" and has_answer and failures == 0 and not getattr(tools, "gaps", []):
-            valence, outcome = 0.15, "accepted"
         else:
             return
         try:
@@ -1568,6 +1733,10 @@ class App:
             if fallback:
                 emit_text(fallback)
                 answer = "".join(parts).strip()
+        # Эпизод пишется после финального текста: в нём уже есть реальный исход,
+        # использованные навыки и внешние сигналы (ошибки инструментов, обрыв).
+        self._record_episode(uid=uid, chat_id=chat_id, message=message, answer=answer,
+                             stop_reason=stop_reason, failures=failures, trace=trace, tools=tools)
         if answer:
             # Компактный след кладём в реплику пользователя: следующий ход знает,
             # что уже сделано, и в истории не появляется два ассистента подряд.

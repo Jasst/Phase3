@@ -80,6 +80,9 @@
     graphLegend: $('graphLegend'), graphGrowth: $('graphGrowth'), graphDetail: $('graphDetail'),
     statusReload: $('statusReload'), consolidateBtn: $('consolidateBtn'), statusGrid: $('statusGrid'),
     errorsBox: $('errorsBox'), sleepOut: $('sleepOut'),
+    selfdevReload: $('selfdevReload'), selfdevMeta: $('selfdevMeta'), selfdevStats: $('selfdevStats'),
+    selfdevEpisodes: $('selfdevEpisodes'), selfdevSkills: $('selfdevSkills'),
+    consensusQuestion: $('consensusQuestion'), consensusBtn: $('consensusBtn'), consensusOut: $('consensusOut'),
     settingsDialog: $('settingsDialog'), setCompact: $('setCompact'), setFontSize: $('setFontSize'),
     setAutoScroll: $('setAutoScroll'), setEnterSends: $('setEnterSends'), setReasoning: $('setReasoning'),
     modelsReload: $('modelsReload'),
@@ -103,6 +106,7 @@
   let stopRequested = false;
   let statusBusy = false;
   let factsBusy = false;
+  let selfdevBusy = false;
   let searchBusy = false;
   let lastSearch = null;        // последний запрос/ответ панели «Поиск»
   let titleBeforeEdit = '';
@@ -3592,6 +3596,7 @@
     });
     document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('on', p.id === 'pane-' + name));
     if (name === 'facts') loadFacts();
+    if (name === 'selfdev') loadSelfdev();
     if (name === 'status') refreshStatus();
     if (name === 'graph') requestAnimationFrame(loadGraph);
     if (name === 'search') {
@@ -3661,6 +3666,277 @@
       refreshStatus();
     } catch (err) {
       toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  // ---------- развитие: эпизоды, навыки (S), консилиум (M3) ----------
+
+  const OUTCOME_LABEL = {
+    accepted: 'принято', partial: 'частично', rejected: 'отклонено',
+    error: 'ошибка', unknown: 'без оценки',
+  };
+
+  function selfdevNum(value, digits = 2) {
+    return (value === null || value === undefined || Number.isNaN(Number(value)))
+      ? '—' : Number(value).toFixed(digits);
+  }
+
+  function selfdevStat(label, value, title) {
+    const card = el('div', 'stat');
+    card.appendChild(el('b', '', String(value)));
+    card.appendChild(el('span', '', label));
+    if (title) card.title = title;
+    return card;
+  }
+
+  async function loadSelfdev() {
+    if (selfdevBusy) return;
+    selfdevBusy = true;
+    els.selfdevMeta.textContent = 'загрузка…';
+    try {
+      const data = await api('GET', '/api/selfdev/summary');
+      renderSelfdev(data);
+      els.selfdevMeta.textContent = 'обновлено ' + fmtTime(Date.now());
+    } catch (err) {
+      els.selfdevMeta.textContent = '';
+      els.selfdevEpisodes.innerHTML = '';
+      els.selfdevEpisodes.appendChild(el('div', 'empty', 'Ошибка: ' + (err.message || err)));
+    } finally {
+      selfdevBusy = false;
+    }
+  }
+
+  function renderSelfdev(data) {
+    const episodes = data.episodes || {};
+    const skills = data.skills || {};
+    els.selfdevStats.innerHTML = '';
+    els.selfdevStats.append(
+      selfdevStat('эпизодов', episodes.episodes ?? 0),
+      selfdevStat('внешних сигналов', episodes.external_signals ?? 0),
+      selfdevStat('самоподкрепление', selfdevNum(episodes.self_reinforcement_ratio, 2),
+        'Доля собственных сигналов модели. Выше 0.5 — цикл опирается на самооценку, продвижение стоит остановить.'),
+      selfdevStat('Brier', episodes.brier === null || episodes.brier === undefined
+        ? '—' : selfdevNum(episodes.brier, 3),
+        'Калибровка прогнозов: меньше — лучше. 0.25 — уровень «всегда 0.5».'),
+    );
+    renderEpisodes(data.recent || []);
+    renderSkills(skills);
+  }
+
+  function renderEpisodes(list) {
+    els.selfdevEpisodes.innerHTML = '';
+    const items = list.slice(-10).reverse();
+    if (!items.length) {
+      els.selfdevEpisodes.appendChild(el('div', 'empty',
+        'Эпизодов пока нет. Они появятся после первых ответов чата.'));
+      return;
+    }
+    for (const ep of items) {
+      const card = el('div', 'card');
+      card.appendChild(el('div', 'fact-text', shorten(ep.task || '(без текста)', 180)));
+      const meta = [ep.ts, OUTCOME_LABEL[ep.outcome] || ep.outcome, 'ошибок ' + (ep.failures || 0)];
+      if (Array.isArray(ep.skills_used) && ep.skills_used.length) {
+        meta.push('навыки: ' + ep.skills_used.join(', '));
+      }
+      card.appendChild(el('div', 'fact-meta', meta.filter(Boolean).join(' · ')));
+      const signals = (ep.signals || []).map((s) => {
+        const v = Number(s.valence) || 0;
+        return (s.source || '?') + (v > 0 ? '+' : '') + v;
+      });
+      if (signals.length) card.appendChild(el('div', 'fact-meta', 'сигналы: ' + signals.join(', ')));
+      card.appendChild(el('div', 'fact-meta', 'id: ' + (ep.episode_id || '—')));
+
+      const row = el('div', 'card-row');
+      const ok = el('button', 'btn-ghost', 'Принято');
+      ok.type = 'button';
+      ok.title = 'Внешний сигнал: ход принёс пользу';
+      ok.addEventListener('click', () => selfdevSignal({ episode_id: ep.episode_id, ok: true }, 'Ход подтверждён'));
+      const no = el('button', 'btn-ghost', 'Не принято');
+      no.type = 'button';
+      no.title = 'Внешний сигнал: результат неверный или бесполезный';
+      no.addEventListener('click', () => selfdevSignal({ episode_id: ep.episode_id, ok: false }, 'Ход отклонён'));
+      row.append(ok, no);
+      card.appendChild(row);
+      els.selfdevEpisodes.appendChild(card);
+    }
+  }
+
+  function gateChip(label, gate) {
+    const ok = !!(gate && gate.ok);
+    const chip = el('span', 'gate ' + (ok ? 'ok' : 'bad'), label);
+    chip.title = ok ? 'ворота пройдены' : 'ворота не пройдены';
+    return chip;
+  }
+
+  function renderSkills(skills) {
+    els.selfdevSkills.innerHTML = '';
+    const active = Array.isArray(skills.active) ? skills.active : [];
+    const candidates = Array.isArray(skills.candidates) ? skills.candidates : [];
+    if (!active.length && !candidates.length) {
+      els.selfdevSkills.appendChild(el('div', 'empty',
+        'Навыков пока нет. Кандидаты появляются из повторяющихся удачных ходов памяти.'));
+      return;
+    }
+    for (const s of active) {
+      const card = el('div', 'card');
+      card.appendChild(el('div', 'fact-text', s.name));
+      card.appendChild(el('div', 'fact-meta',
+        'active · версия ' + (s.version ?? 0) + ' · применений ' + (s.uses ?? 0) +
+        ' · успех ' + Math.round((Number(s.success_rate) || 0) * 100) + '%' +
+        (s.eval === null || s.eval === undefined ? '' : ' · eval ' + s.eval)));
+      const row = el('div', 'card-row');
+      const down = el('button', 'btn-danger', 'Понизить');
+      down.type = 'button';
+      down.addEventListener('click', () => demoteSkill(s.name));
+      const good = el('button', 'btn-ghost', 'Сработало');
+      good.type = 'button';
+      good.title = 'Внешний сигнал: навык применился успешно';
+      good.addEventListener('click', () => selfdevSkillSignal(s.name, true));
+      const bad = el('button', 'btn-ghost', 'Не сработало');
+      bad.type = 'button';
+      bad.title = 'Внешний сигнал: навык не помог или сломал';
+      bad.addEventListener('click', () => selfdevSkillSignal(s.name, false));
+      row.append(good, bad, down);
+      card.appendChild(row);
+      els.selfdevSkills.appendChild(card);
+    }
+    for (const c of candidates) {
+      const gates = c.gates || {};
+      const allOk = Object.values(gates).every((g) => g && g.ok);
+      const card = el('div', 'card');
+      card.appendChild(el('div', 'fact-text', c.name));
+      card.appendChild(el('div', 'fact-meta',
+        'candidate · применений ' + (c.runs ?? 0) +
+        ' · успех ' + Math.round((Number(c.success_rate) || 0) * 100) + '%'));
+      const chips = el('div', 'selfdev-gates');
+      if (gates.runs) chips.appendChild(gateChip('применений ' + gates.runs.value + '/' + gates.runs.need, gates.runs));
+      if (gates.strong_success) chips.appendChild(gateChip('сильных ' + gates.strong_success.value + '/' + gates.strong_success.need, gates.strong_success));
+      if (gates.success_rate) chips.appendChild(gateChip('успех ' + Math.round((Number(gates.success_rate.value) || 0) * 100) + '%/' + Math.round((Number(gates.success_rate.need) || 0) * 100) + '%', gates.success_rate));
+      if (gates.fail_streak) chips.appendChild(gateChip('провалов подряд ' + gates.fail_streak.value, gates.fail_streak));
+      card.appendChild(chips);
+      const row = el('div', 'card-row');
+      const up = el('button', 'btn-primary', 'Продвинуть');
+      up.type = 'button';
+      up.disabled = !allOk;
+      up.title = allOk ? 'Все ворота пройдены — включить навык' : 'Сначала пройдите все ворота';
+      up.addEventListener('click', () => promoteSkill(c.name));
+      const good = el('button', 'btn-ghost', 'Сработало');
+      good.type = 'button';
+      good.title = 'Внешний сигнал: навык применился успешно';
+      good.addEventListener('click', () => selfdevSkillSignal(c.name, true));
+      const bad = el('button', 'btn-ghost', 'Не сработало');
+      bad.type = 'button';
+      bad.title = 'Внешний сигнал: навык не помог или сломал';
+      bad.addEventListener('click', () => selfdevSkillSignal(c.name, false));
+      row.append(good, bad, up);
+      card.appendChild(row);
+      els.selfdevSkills.appendChild(card);
+    }
+  }
+
+  async function selfdevSkillSignal(name, ok) {
+    try {
+      const out = await api('POST', '/api/selfdev/signal', { skill: name, ok, source: 'user' });
+      if (out.skill && out.skill.status === 'ignored_self_signal') toast('Модель не может подтверждать свой навык');
+      else toast(ok ? 'Записано: сработало' : 'Записано: не сработало');
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function selfdevSignal(body, okText) {
+    try {
+      const out = await api('POST', '/api/selfdev/signal', body);
+      if (out.skill && out.skill.status === 'ignored_self_signal') {
+        toast('Модель не может подтверждать свой навык');
+      } else {
+        toast(okText);
+      }
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function promoteSkill(name) {
+    try {
+      const out = await api('POST', '/api/selfdev/promote', { skill: name });
+      if (out.status === 'promoted') toast('Навык включён: ' + name);
+      else if (out.status === 'blocked') toast('Ворота не пройдены: ' + ((out.failed || []).join(', ') || out.reason || '—'));
+      else toast('Статус: ' + (out.status || '—'));
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function demoteSkill(name) {
+    const ok = await ask('Понизить навык?',
+      '«' + name + '» перестанет попадать в каталог и в ответы. Файл останется для аудита.',
+      'Понизить');
+    if (!ok) return;
+    try {
+      await api('POST', '/api/selfdev/demote', { skill: name, reason: 'понижен вручную из интерфейса' });
+      toast('Навык понижен: ' + name);
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function runConsensus() {
+    const question = (els.consensusQuestion.value || '').trim();
+    if (!question) {
+      toast('Введите вопрос для консилиума');
+      els.consensusQuestion.focus();
+      return;
+    }
+    els.consensusBtn.disabled = true;
+    els.consensusOut.innerHTML = '';
+    els.consensusOut.appendChild(el('div', 'empty', 'Три потока думают… это может занять время.'));
+    try {
+      const data = await api('POST', '/api/consensus', { question });
+      renderConsensus(data);
+    } catch (err) {
+      els.consensusOut.innerHTML = '';
+      els.consensusOut.appendChild(el('div', 'empty', 'Ошибка: ' + (err.message || err)));
+    } finally {
+      els.consensusBtn.disabled = false;
+    }
+  }
+
+  function renderConsensus(d) {
+    els.consensusOut.innerHTML = '';
+    const head = el('div', 'card');
+    head.appendChild(el('div', 'fact-meta',
+      'уверенность ' + selfdevNum(d.confidence) +
+      ' · согласие ' + selfdevNum(d.agreement) +
+      ' · разнообразие ' + selfdevNum(d.diversity) +
+      ' · потоков ' + selfdevNum(d.effective_streams, 1) +
+      ' · выбрал ' + (d.selected_by || '—')));
+    if (Array.isArray(d.warnings) && d.warnings.length) {
+      head.appendChild(el('div', 'fact-meta', 'Ограничения: ' + d.warnings.join('; ')));
+    }
+    const row = el('div', 'card-row');
+    const insert = el('button', 'btn-ghost', 'Вставить в чат');
+    insert.type = 'button';
+    insert.title = 'Вставить вывод как черновик в поле ввода';
+    insert.addEventListener('click', () => {
+      els.input.value = String(d.chosen || '');
+      els.input.focus();
+      toast('Черновик вставлен в поле ввода');
+    });
+    row.appendChild(insert);
+    head.appendChild(row);
+    els.consensusOut.appendChild(head);
+
+    const roles = { advocate: 'Адвокат', critic: 'Критик', arbiter: 'Арбитр' };
+    for (const sample of d.samples || []) {
+      const card = el('div', 'card');
+      card.appendChild(el('div', 'fact-meta', roles[sample.role] || sample.role || 'поток'));
+      card.appendChild(el('div', 'fact-text consensus-text', sample.text || ''));
+      els.consensusOut.appendChild(card);
     }
   }
 
@@ -4391,6 +4667,12 @@
   });
   els.statusReload.addEventListener('click', refreshStatus);
   els.consolidateBtn.addEventListener('click', consolidate);
+
+  els.selfdevReload.addEventListener('click', loadSelfdev);
+  els.consensusBtn.addEventListener('click', runConsensus);
+  els.consensusQuestion.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); runConsensus(); }
+  });
 
   els.graphReload.addEventListener('click', loadGraph);
   if (els.graphThinkForm) {

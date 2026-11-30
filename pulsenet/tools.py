@@ -298,6 +298,7 @@ class ChatTools:
         self.thought_id: str = ""                  # последняя мысль memory_search/think этого хода
         self.thought_path: List[str] = []
         self.gaps: List[dict] = []                 # сигналы нехватки знаний
+        self.skills_used: List[str] = []           # какие навыки подгружены в этом ходе (для S-слоя)
         self.feedback_sent = False                 # авто-feedback за ход отправляется один раз
         # web: None — взять модуль веб-поиска автоматически; False — веб выключен (тесты, без сети)
         self._web = _web_module() if web is None else (web or None)
@@ -451,6 +452,8 @@ class ChatTools:
                 return Outcome(True, text, label=f"Навыки: {len(items)}")
             if name == "skill_read":
                 skill = ws.skill_read(_str(args.get("name")))
+                if skill["name"] not in self.skills_used:
+                    self.skills_used.append(skill["name"])
                 return Outcome(True, f"# {skill['name']}\n{skill['description']}\n\n{skill['body']}",
                                label=f"Навык: {skill['name']}", detail=_clip(skill["description"], 120))
             if name == "skill_write":
