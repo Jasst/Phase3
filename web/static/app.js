@@ -28,11 +28,13 @@
     { name: 'memory', arg: 'запрос', hint: 'найти в памяти факты и фрагменты' },
     { name: 'remember', arg: 'текст', hint: 'сохранить в память' },
     { name: 'chatmem', hint: 'чат → память: документ + факты, без дублей', local: true },
+    { name: 'find', arg: 'запрос', hint: 'поиск по памяти в панели: факты, фрагменты, путь мысли', local: true },
     { name: 'graph', hint: 'карта нейронов памяти', local: true },
     { name: 'new', hint: 'новый чат', local: true },
   ];
   const SUGGESTIONS = [
     { title: 'Что ты помнишь?', prompt: 'Что ты знаешь обо мне и моих предпочтениях?' },
+    { title: 'Поиск по памяти', prompt: '/find', local: true, hint: 'факты, фрагменты и путь мысли' },
     { title: 'Поиск в интернете', prompt: '/search ', fill: true, hint: 'введите запрос после команды' },
     { title: 'Сохранить в память', prompt: '/remember ', fill: true, hint: 'напишите, что запомнить' },
     { title: 'Чат в память', prompt: '/chatmem', local: true, hint: 'извлечь факты из всего диалога' },
@@ -64,6 +66,8 @@
     drawer: $('drawer'), drawerScrim: $('drawerScrim'), drawerClose: $('drawerClose'), drawerSub: $('drawerSub'),
     factsReload: $('factsReload'), factsMeta: $('factsMeta'), factsList: $('factsList'),
     searchForm: $('searchForm'), searchQuery: $('searchQuery'), searchResults: $('searchResults'),
+    searchThought: $('searchThought'), searchArchived: $('searchArchived'), searchK: $('searchK'),
+    searchSummary: $('searchSummary'),
     ingestText: $('ingestText'), ingestBtn: $('ingestBtn'), ingestOut: $('ingestOut'),
     graphReload: $('graphReload'), graphLive: $('graphLive'), graphStats: $('graphStats'),
     graphPaths: $('graphPaths'), graphTrace: $('graphTrace'), graphNotes: $('graphNotes'),
@@ -99,6 +103,8 @@
   let stopRequested = false;
   let statusBusy = false;
   let factsBusy = false;
+  let searchBusy = false;
+  let lastSearch = null;        // последний запрос/ответ панели «Поиск»
   let titleBeforeEdit = '';
   let toastTimer = null;
   let paintTimer = null;
@@ -1265,14 +1271,19 @@
   // ---------- трасса работы агента: шаги, карточки инструментов, план ----------
 
   const openTraceCards = new Set();
-  const TRACE_BADGE = { web: 'веб', mem: 'память', img: 'картинка', skill: 'навык', note: 'заметка', plan: 'план', tool: 'инструмент' };
+  const TRACE_BADGE = { web: 'веб', mem: 'память', img: 'картинка', skill: 'навык', note: 'заметка',
+                        plan: 'план', code: 'код', server: 'сервер', tool: 'инструмент' };
   const TRACE_GROUP = {
     web: ['web_search', 'web_fetch'],
-    mem: ['memory_search', 'memory_remember', 'triplex_search', 'triplex_ingest'],
+    mem: ['memory_search', 'memory_remember', 'triplex_search', 'triplex_think', 'triplex_feedback',
+          'triplex_facts', 'triplex_query', 'triplex_graph', 'triplex_ingest', 'triplex_impulses',
+          'activity_recent'],
     img: ['image_generate'],
     skill: ['skill_list', 'skill_read', 'skill_write', 'skill_patch'],
     note: ['note_write', 'note_append', 'note_read', 'note_list'],
     plan: ['todo_write'],
+    code: ['code_glob', 'code_audit'],
+    server: ['whoami', 'pulsenet_guide'],
   };
   const STOP_LABEL = {
     model_done: 'ответ готов', round_limit: 'лимит шагов', call_limit: 'лимит вызовов',
@@ -1523,6 +1534,7 @@
     if (name === 'graph') openDrawer('graph');
     else if (name === 'new') createChat();
     else if (name === 'chatmem') saveChatMemory(currentId, { command: true });
+    else if (name === 'find') openDrawer('search');
   }
 
   async function send(override, reuse) {
@@ -1531,6 +1543,19 @@
     if (voiceRec) stopVoice();
     const text = String(override !== undefined ? override : els.input.value).trim();
     if (!text && !reuse) return;
+    const findCmd = /^\/find(?:\s+(.+))?$/i.exec(text);
+    if (findCmd) {
+      els.input.value = '';
+      autoSize();
+      updateCounter();
+      hideCmdPop();
+      openDrawer('search');
+      if (findCmd[1]) {
+        els.searchQuery.value = findCmd[1].trim();
+        runSearch();
+      }
+      return;
+    }
     const local = /^\/(graph|new|chatmem|впамять)\s*$/i.exec(text);
     if (local) {
       els.input.value = '';
@@ -2048,6 +2073,10 @@
                  '≈' + Math.max(1, Math.round(String(m.text || '').length / 3.6)) + ' ток';
     showMenu(x, y, [
       { label: 'Копировать', disabled: !m.text, onClick: () => copyText(m.text || '') },
+      { label: 'Найти в памяти', disabled: !m.text,
+        onClick: () => { openDrawer('search'); els.searchQuery.value = shorten(m.text || '', 160); runSearch(); } },
+      { label: 'Сохранить сообщение в память', disabled: !m.text || busy,
+        onClick: () => saveMessageToMemory(idx) },
       { label: 'Другой ответ', disabled: !isBot || busy, onClick: () => regenerate(idx) },
       { label: speakingBtn && isBot ? 'Остановить озвучивание' : 'Озвучить',
         disabled: (!speakingBtn || !isBot) && (!isBot || !m.text),
@@ -2062,6 +2091,7 @@
       { label: 'Чат в память', disabled: !currentId || !(messages[currentId] || []).length,
         onClick: () => saveChatMemory(currentId, { command: true }) },
       { sep: true },
+      { label: 'Память: поиск', onClick: () => openDrawer('search') },
       { label: 'Память: факты', onClick: () => openDrawer('facts') },
       { label: 'Настройки', onClick: () => { if (els.settingsDialog.showModal) els.settingsDialog.showModal(); } },
     ]);
@@ -2087,8 +2117,9 @@
   function showFactMenu(x, y, fid, text) {
     showMenu(x, y, [
       { label: 'Копировать факт', disabled: !text, onClick: () => copyText(String(text || '')) },
+      { label: 'Копировать ID', disabled: !fid, onClick: () => copyText(String(fid || '')) },
       { label: 'Найти связанное', disabled: !text,
-        onClick: () => { openDrawer('search'); els.searchQuery.value = String(text || ''); runSearch(); } },
+        onClick: () => { openDrawer('search'); els.searchQuery.value = shorten(text || '', 160); runSearch(); } },
       { sep: true },
       { label: 'Верно', onClick: () => memoryAction('/api/memory/confirm', { fact_id: fid, yes: true }, 'Факт подтверждён') },
       { label: 'Неверно', onClick: () => memoryAction('/api/memory/confirm', { fact_id: fid, yes: false }, 'Уверенность снижена') },
@@ -3563,7 +3594,15 @@
     if (name === 'facts') loadFacts();
     if (name === 'status') refreshStatus();
     if (name === 'graph') requestAnimationFrame(loadGraph);
-    if (name === 'search') setTimeout(() => els.searchQuery.focus(), 30);
+    if (name === 'search') {
+      setTimeout(() => els.searchQuery.focus(), 30);
+      if (!lastSearch && !(els.searchQuery.value || '').trim()) {
+        els.searchResults.innerHTML = '';
+        els.searchSummary.hidden = true;
+        els.searchResults.appendChild(el('div', 'empty',
+          'Найдите факты, фрагменты и путь мысли. Кнопки под фактом меняют его уверенность.'));
+      }
+    }
   }
   function openDrawer(tab) {
     closeNav();
@@ -3618,6 +3657,7 @@
       toast(okText);
       await loadFacts();
       if (graphVisible()) await loadGraph();
+      if (drawerTab === 'search' && lastSearch) runSearch();   // уверенность/видимость изменились
       refreshStatus();
     } catch (err) {
       toast('Ошибка: ' + (err.message || err));
@@ -3633,6 +3673,7 @@
       toast(label + (out.reason ? ': ' + shorten(out.reason, 80) : ''));
       await loadFacts();
       if (graphVisible()) await loadGraph();
+      if (drawerTab === 'search' && lastSearch) runSearch();
       refreshStatus();
     } catch (err) {
       toast('Ошибка дистилляции: ' + (err.message || err));
@@ -3891,42 +3932,220 @@
     foot.append(cancel, pre, apply);
   }
 
-  function renderSearch(r) {
+  // ---------- панель «Поиск»: факты с действиями и путь мысли ----------
+
+  function escapeRe(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function appendHighlighted(container, text, query) {
+    const raw = String(text || '');
+    const tokens = [...new Set(String(query || '').toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter((t) => t.length > 2))].slice(0, 12);
+    if (!tokens.length) { container.textContent = raw; return; }
+    const re = new RegExp('(' + tokens.map(escapeRe).join('|') + ')', 'giu');
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (!m[0]) { re.lastIndex += 1; continue; }
+      if (m.index > last) container.append(document.createTextNode(raw.slice(last, m.index)));
+      container.append(el('mark', 'hl', m[0]));
+      last = m.index + m[0].length;
+    }
+    if (last < raw.length) container.append(document.createTextNode(raw.slice(last)));
+  }
+
+  function fmtConf(c) {
+    const n = Number(c);
+    return Number.isFinite(n) ? String(Math.round(n * 100) / 100) : '—';
+  }
+
+  function confidenceClass(c) {
+    const n = Number(c);
+    if (!Number.isFinite(n)) return '';
+    if (n < 0.4) return ' low';
+    if (n >= 0.8) return ' high';
+    return '';
+  }
+
+  function searchFactCard(f, query) {
+    const card = el('div', 'card search-card');
+    const head = el('div', 'search-card-head');
+    if (f.score !== undefined && f.score !== null) head.append(el('span', 'score', 'score ' + f.score));
+    if (f.confidence !== undefined && f.confidence !== null) {
+      head.append(el('span', 'conf-badge' + confidenceClass(f.confidence),
+        'уверенность ' + fmtConf(f.confidence)));
+    }
+    if (head.childNodes.length) card.append(head);
+    const text = el('div', 'fact-text');
+    appendHighlighted(text, f.text, query);
+    card.append(text);
+    const meta = [];
+    if (f.fact_id) meta.push(f.fact_id);
+    if (f.relation) meta.push(f.relation);
+    if (f.source && f.source.doc_id) meta.push('источник ' + f.source.doc_id);
+    if (meta.length) card.append(el('div', 'fact-meta', meta.join(' · ')));
+    factActions(f.fact_id, card);
+    attachMenu(card, (x, y) => showFactMenu(x, y, f.fact_id, f.text));
+    return card;
+  }
+
+  function thoughtStepCard(step, idx) {
+    const card = el('div', 'thought-step');
+    const act = Math.max(0, Math.min(1, Number(step.activation) || 0));
+    card.append(el('span', 'thought-idx', String(idx + 1)));
+    const body = el('div', 'thought-body');
+    const text = el('div', 'fact-text');
+    appendHighlighted(text, step.text || step.fact_id || '', '');
+    body.append(text);
+    const meta = [];
+    if (step.relation) meta.push(step.relation);
+    meta.push('активация ' + act.toFixed(2));
+    if (step.confidence !== undefined && step.confidence !== null) {
+      meta.push('уверенность ' + fmtConf(step.confidence));
+    }
+    if (step.source && step.source.doc_id) meta.push(step.source.doc_id);
+    body.append(el('div', 'fact-meta', meta.join(' · ')));
+    const bar = el('div', 'thought-bar');
+    const fill = el('i', 'thought-fill');
+    fill.style.width = Math.round(act * 100) + '%';
+    bar.append(fill);
+    body.append(bar);
+    card.append(body);
+    if (step.fact_id) {
+      const more = el('button', 'icon-btn thought-more', '⋯');
+      more.type = 'button';
+      more.title = 'Действия с фактом';
+      more.setAttribute('aria-label', more.title);
+      more.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showFactMenu(e.clientX, e.clientY, step.fact_id, step.text || '');
+      });
+      card.append(more);
+      attachMenu(card, (x, y) => showFactMenu(x, y, step.fact_id, step.text || ''));
+    }
+    return card;
+  }
+
+  function renderThought(t) {
+    if (!t || typeof t !== 'object') return null;
+    const path = Array.isArray(t.path) ? t.path : [];
+    const alts = Array.isArray(t.alternatives) ? t.alternatives : [];
+    const questions = Array.isArray(t.open_questions) ? t.open_questions : [];
+    const conflicts = Array.isArray(t.conflicts) ? t.conflicts : [];
+    if (!path.length && !alts.length && !questions.length && !conflicts.length) return null;
+    const box = el('div', 'search-thought');
+    const head = el('div', 'search-thought-head');
+    head.append(el('span', 'card-kind', 'мысль'));
+    const title = t.goal ? 'к цели «' + t.goal + '»'
+      : (t.query ? 'по запросу «' + t.query + '»' : 'путь активации');
+    head.append(el('span', 'card-label', title));
+    if (t.path_length || path.length) head.append(el('span', 'muted', 'звеньев ' + (t.path_length || path.length)));
+    if (t.thought_id) head.append(el('span', 'muted', t.thought_id));
+    box.append(head);
+    if (path.length) {
+      const list = el('div', 'thought-path');
+      path.slice(0, 12).forEach((s, i) => list.append(thoughtStepCard(s, i)));
+      box.append(list);
+    }
+    if (alts.length) {
+      const row = el('div', 'thought-alt');
+      row.append(el('span', 'muted', 'ещё пути:'));
+      for (const a of alts.slice(0, 5)) {
+        const ids = Array.isArray(a.ids) ? a.ids.length : 0;
+        row.append(el('span', 'note-chip', ids + ' зв. · ' + fmtConf(a.score)));
+      }
+      box.append(row);
+    }
+    if (questions.length) {
+      const row = el('div', 'thought-alt');
+      row.append(el('span', 'muted', 'вопросы:'));
+      for (const q of questions) row.append(el('span', 'note-chip question', String(q)));
+      box.append(row);
+    }
+    if (conflicts.length) {
+      const row = el('div', 'thought-alt');
+      row.append(el('span', 'muted', 'конфликты:'));
+      for (const c of conflicts) {
+        const label = typeof c === 'string' ? c : (c && (c.text || c.label)) || JSON.stringify(c);
+        row.append(el('span', 'note-chip conflict', String(label)));
+      }
+      box.append(row);
+    }
+    return box;
+  }
+
+  function renderSearch(r, opts) {
+    opts = opts || {};
+    const query = opts.query || '';
     els.searchResults.innerHTML = '';
-    const status = r.status === 'rag_fallback' ? 'только фрагменты (RAG)' : 'факты и фрагменты';
-    els.searchResults.appendChild(el('div', 'muted', 'статус: ' + status));
+    els.searchSummary.hidden = false;
+    els.searchSummary.innerHTML = '';
     const facts = Array.isArray(r.facts) ? r.facts : [];
     const chunks = Array.isArray(r.chunks) ? r.chunks : [];
+    const status = r.status === 'rag_fallback' ? 'только фрагменты (RAG)'
+      : (r.status === 'ok' ? 'готово' : (r.status || '—'));
+    const bits = ['факты ' + facts.length, 'фрагменты ' + chunks.length];
+    const thoughtPath = r.thought && Array.isArray(r.thought.path) ? r.thought.path : [];
+    if (thoughtPath.length) bits.push('путь ' + (r.thought.path_length || thoughtPath.length));
+    if (opts.ms) bits.push(fmtMs(opts.ms));
+    els.searchSummary.append(el('span', 'search-status', status), el('span', 'muted', bits.join(' · ')));
+
+    const thoughtBox = renderThought(r.thought);
+    if (thoughtBox) els.searchResults.append(thoughtBox);
+
     if (!facts.length && !chunks.length) {
-      els.searchResults.appendChild(el('div', 'empty', 'Ничего не найдено'));
+      const empty = el('div', 'empty', 'Ничего не найдено');
+      empty.append(el('div', 'muted',
+        'Попробуйте другую формулировку, включите «путь мысли» или «отозванные».'));
+      els.searchResults.append(empty);
       return;
     }
-    for (const f of facts) {
-      const card = el('div', 'card');
-      card.appendChild(el('span', 'score', 'score ' + f.score));
-      card.appendChild(el('div', 'fact-text', f.text || ''));
-      card.appendChild(el('div', 'fact-meta', 'уверенность ' + f.confidence));
-      els.searchResults.appendChild(card);
-    }
+    for (const f of facts) els.searchResults.append(searchFactCard(f, query));
     for (const c of chunks) {
-      const card = el('div', 'card');
-      card.appendChild(el('div', 'chunk', c.text || ''));
-      els.searchResults.appendChild(card);
+      const card = el('div', 'card chunk-card');
+      if (c.chunk_id) card.append(el('div', 'fact-meta', 'фрагмент ' + c.chunk_id));
+      const body = el('div', 'chunk');
+      appendHighlighted(body, c.text, query);
+      card.append(body);
+      attachMenu(card, (x, y) => showMenu(x, y, [
+        { label: 'Копировать фрагмент', disabled: !c.text, onClick: () => copyText(c.text || '') },
+        { label: 'Искать по фрагменту', disabled: !c.text,
+          onClick: () => { els.searchQuery.value = shorten(c.text || '', 160); runSearch(); } },
+      ]));
+      els.searchResults.append(card);
     }
   }
 
   async function runSearch(e) {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
     const query = (els.searchQuery.value || '').trim();
-    if (!query) return;
+    if (!query || searchBusy) return;
+    searchBusy = true;
+    const btn = els.searchForm.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
     els.searchResults.innerHTML = '';
     els.searchResults.appendChild(el('div', 'empty', 'Ищу…'));
+    els.searchSummary.hidden = true;
+    const t0 = performance.now();
     try {
-      const r = await api('POST', '/api/memory/search', { query, k: 8 });
-      renderSearch(r);
+      const body = {
+        query,
+        k: Number(els.searchK.value || 8),
+        activate: !!els.searchThought.checked,
+        include_archived: !!els.searchArchived.checked,
+        remember_thought: false,       // поиск в панели не должен подменять мысль агента
+      };
+      const r = await api('POST', '/api/memory/search', body);
+      lastSearch = { query, result: r };
+      renderSearch(r, { query, ms: performance.now() - t0 });
     } catch (err) {
       els.searchResults.innerHTML = '';
       els.searchResults.appendChild(el('div', 'empty', 'Ошибка: ' + (err.message || err)));
+    } finally {
+      searchBusy = false;
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -4017,6 +4236,27 @@
 
   // Один чат = один документ в памяти. Повтор той же history не создаёт дубли:
   // сервер выводит recorded_at из времени последнего сообщения, а doc_id хеширует текст.
+  async function saveMessageToMemory(idx) {
+    const s = currentSession();
+    const m = s && (messages[s.id] || [])[idx];
+    const text = String((m && m.text) || '').trim();
+    if (!text) return;
+    try {
+      toast('Сохраняю в память…');
+      const body = { text, role: m.role === 'user' ? 'user' : 'assistant',
+                     session_id: chatKey(s) };
+      if (settings.model) body.model = settings.model;
+      const out = await api('POST', '/api/memory/ingest', body);
+      const ok = (out.facts || []).filter((f) => f && f.status === 'ok').length;
+      toast('В память: фактов ' + ok +
+            (out.status && out.status !== 'ok' ? ' · ' + out.status : ''));
+      if (!factsBusy) loadFacts();
+      if (drawerTab === 'search' && lastSearch) runSearch();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
   async function saveChatMemory(id, opts) {
     const s = sessions.find((v) => v.id === id);
     if (!s) { toast('Чат не найден'); return; }
@@ -4142,6 +4382,9 @@
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => selectTab(t.dataset.tab)));
   els.factsReload.addEventListener('click', loadFacts);
   els.searchForm.addEventListener('submit', runSearch);
+  for (const node of [els.searchThought, els.searchArchived, els.searchK]) {
+    if (node) node.addEventListener('change', () => { if (lastSearch && drawerTab === 'search') runSearch(); });
+  }
   els.ingestBtn.addEventListener('click', runIngest);
   els.ingestText.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); runIngest(); }

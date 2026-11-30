@@ -752,10 +752,16 @@ def _tools(h, _b, _q):
 
 
 def _search(h, b, _q):
+    """Поиск из панели «Поиск»: можно запросить путь мысли и отозванные факты."""
     query = (b.get("query") or "").strip()
     if not query:
         raise ValueError("пустой запрос")
-    h.send_json(h.app.memory.recall(query, as_of=b.get("as_of"), k_facts=int(b.get("k", 8))))
+    h.send_json(h.app.memory.recall(
+        query, as_of=b.get("as_of"), k_facts=int(b.get("k", 8)),
+        include_archived=bool(b.get("include_archived", False)),
+        activate=bool(b.get("activate", False)),
+        remember_thought=bool(b.get("remember_thought", True)),
+        goal=str(b.get("goal") or ""), steps=int(b.get("steps", 3))))
 
 
 def _think(h, b, _q):

@@ -357,8 +357,9 @@ class App:
                                    "description": SPECS["image_generate"]["description"],
                                    "parameters": SPECS["image_generate"]["parameters"],
                                    "timeout": self.limits["image_timeout"]}
-        priority = ("triplex_search", "triplex_facts", "triplex_graph", "activity_recent",
-                    "web_search", "web_fetch", "pulsenet_guide", "whoami")
+        priority = ("triplex_search", "triplex_think", "triplex_feedback", "triplex_facts",
+                    "triplex_query", "triplex_graph", "activity_recent",
+                    "pulsenet_guide", "whoami", "web_search", "web_fetch")
         local = {"memory_search", "memory_remember", "web_search", "web_fetch"}
         ordered = []
         by_name = {t["name"]: t for t in discovered}
@@ -369,10 +370,13 @@ class App:
             n = t["name"]
             if n not in local and n not in ordered and n != "image_generate":
                 ordered.append(n)
-        # Не вываливаем все 27 схем в локальную модель: ограничиваем топ лимитом.
-        room = max(0, self.limits["native_max"] - len(specs))
+        # TOOL_NATIVE_MAX=0 — без ограничения (как и при отправке схем в модель).
+        # Раньше 0 давал room=0 и отключал MCP-инструменты полностью.
+        cap = self.limits["native_max"]
+        room = len(ordered) if not cap else max(0, cap - len(specs))
+        code_enabled = self.env.get("PULSENET_CHAT_CODE", "0") == "1"
         for n in ordered[:room]:
-            if n.startswith("code_"):       # доступ к коду — только по явному разрешению сервера
+            if n.startswith("code_") and not code_enabled:   # доступ к коду — только по явному разрешению
                 continue
             t = by_name[n]
             shown = "mcp__" + n if n in local else n
@@ -998,6 +1002,8 @@ class App:
             system.append(instructions(names, specs, native=native_enabled))
         system.append(
             "Оркестрация: для нетривиальной задачи сначала проверяй память (memory_search/memory_think), "
+            "у triplex_search/triplex_facts бери fact_id и thought_id — они нужны memory_feedback, "
+            "чтобы осознанно усилить или ослабить конкретный факт. "
             "при необходимости запускай независимые инструменты параллельно в одном шаге. "
             "Если задача распадается на независимые подзадачи, используй subagent и затем синтезируй один ответ. "
             "Не имитируй параллельную работу текстом; финальный ответ должен быть согласованным.")

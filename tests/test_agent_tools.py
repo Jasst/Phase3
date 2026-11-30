@@ -174,6 +174,44 @@ def test_discovery_limits_and_skips_code_tools(tmp_path):
     assert len(specs) <= 4
 
 
+def test_discovery_unlimited_native_max_exposes_mcp(tmp_path):
+    """TOOL_NATIVE_MAX=0 значит «все схемы», а не «ни одной»."""
+    app = _app(tmp_path, [["ok"]], env={"PULSENET_CHAT_TOOLS": "1",
+                                        "PULSENET_CHAT_MCP_TOKEN": "fake",
+                                        "TOOL_NATIVE_MAX": "0"})
+
+    class Live:
+        token = "fake"
+
+        def list_tools(self):
+            return [{"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
+                    for n in ("triplex_search", "triplex_think", "triplex_facts", "activity_recent")]
+
+    app._mcp = Live()
+    specs = app._mcp_tool_specs()
+    assert {"triplex_search", "triplex_think", "triplex_facts", "activity_recent"} <= set(specs)
+
+
+def test_code_tools_need_explicit_chat_flag(tmp_path):
+    def specs_for(flag):
+        env = {"PULSENET_CHAT_TOOLS": "1", "PULSENET_CHAT_MCP_TOKEN": "fake",
+               "TOOL_NATIVE_MAX": "0", "PULSENET_CHAT_CODE": flag}
+        app = _app(tmp_path, [["ok"]], env=env)
+
+        class Live:
+            token = "fake"
+
+            def list_tools(self):
+                return [{"name": "code_audit", "description": "c",
+                         "inputSchema": {"type": "object", "properties": {}}}]
+
+        app._mcp = Live()
+        return app._mcp_tool_specs()
+
+    assert "code_audit" not in specs_for("0")
+    assert "code_audit" in specs_for("1")
+
+
 # ---------- агентный цикл с картинкой ----------
 
 def test_chat_calls_image_tool_and_emits_sse_image(tmp_path):

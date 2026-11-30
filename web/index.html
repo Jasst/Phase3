@@ -172,10 +172,26 @@
     </section>
 
     <section class="pane" id="pane-search" role="tabpanel">
-      <form class="inline-form" id="searchForm">
-        <input id="searchQuery" placeholder="Что найти в памяти?" autocomplete="off" aria-label="Запрос к памяти">
-        <button class="btn-primary" type="submit">Найти</button>
+      <form class="search-form" id="searchForm">
+        <div class="inline-form">
+          <input id="searchQuery" type="search" placeholder="Что найти в памяти?" autocomplete="off"
+                 enterkeyhint="search" aria-label="Запрос к памяти">
+          <button class="btn-primary" type="submit">Найти</button>
+        </div>
+        <div class="pane-bar search-options">
+          <label class="check"><input type="checkbox" id="searchThought" checked> путь мысли</label>
+          <label class="check"><input type="checkbox" id="searchArchived"> отозванные</label>
+          <label class="search-k">фактов
+            <select id="searchK" aria-label="Сколько фактов показать">
+              <option value="5">5</option>
+              <option value="8" selected>8</option>
+              <option value="15">15</option>
+              <option value="25">25</option>
+            </select>
+          </label>
+        </div>
       </form>
+      <div class="search-summary" id="searchSummary" hidden></div>
       <div class="cards" id="searchResults"></div>
     </section>
 

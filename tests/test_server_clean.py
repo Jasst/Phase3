@@ -280,6 +280,23 @@ def test_think_endpoint_starts_impulse_and_feeds_graph(running):
     assert any(e.get("activation", 0) > 0 for e in graph["edges"])
 
 
+def test_search_endpoint_can_return_thought_path(running):
+    app, port = running
+    text = "Маша любит кота. Кот лежит на коврике."
+    status, doc = _json(port, "POST", "/api/memory/ingest", {"text": text, "recorded_at": T0})
+    assert status == 200
+    source = {"doc_id": doc["doc_id"], "span": [0, 1]}
+    app.memory.assert_triple("Маша", "любит", "кот", source=source)
+    app.memory.assert_triple("кот", "лежит_на", "коврик", source=source)
+
+    status, res = _json(port, "POST", "/api/memory/search", {
+        "query": "Маша", "goal": "коврик", "k": 5, "activate": True, "remember_thought": False})
+    assert status == 200
+    thought = res.get("thought") or {}
+    assert thought.get("path"), thought          # панель поиска получает путь, а не только факты
+    assert thought.get("thought_id") == ""       # но не пишет его в историю мыслей агента
+
+
 def test_bad_json_and_unknown_fact_return_proper_codes(running):
     app, port = running
     status, body = _json(port, "POST", "/api/memory/retract", {"fact_id": "f:none"})
