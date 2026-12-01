@@ -1071,6 +1071,7 @@ def make_server(app, host="127.0.0.1", port=8000, web_dir=WEB_DIR_DEFAULT, auth=
     _H.chat_store = chat_store
     _H.settings_store = settings_store
     _H.token_store = token_store
+    app.token_store = token_store
     _H.chat_notifier = notifier
     _H.jobs = ChatJobs(app, store=chat_store, notifier=notifier)
 

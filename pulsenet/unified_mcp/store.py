@@ -39,10 +39,15 @@ SCOPES = ("per_user", "shared")
 
 
 class UserMemories:
-    """Память ТРИПЛЕКСИИ, выбор хранилища — scope:
-      per_user — отдельная память на пользователя: data/users/<uid>/triplex/ (изоляция токенов);
-      shared   — одна память для всех ваших агентов: data/triplex/. Агент виден в каждом факте
-                 (поле agent, берётся из токена), ограничений доступа между агентами нет.
+    """Хранилища памяти.
+
+    per_user: личные данные лежат в data/users/<uid>/triplex, а отдельная глобальная
+              память — в data/triplex. Личная память не читается другими пользователями;
+              в глобальную память данные попадают только через явную дистилляцию.
+    shared:   legacy-режим, все пользователи работают непосредственно с data/triplex;
+              изоляции между пользователями в этом режиме нет.
+
+    data/triplex одновременно является legacy shared-хранилищем и глобальной памятью.
     Эмбеддер и экстрактор создаются один раз и общие для всех пользователей."""
 
     def __init__(self, data_dir: str, encoder_factory: Optional[Callable] = None,
@@ -62,14 +67,19 @@ class UserMemories:
         extractor = self.extractor_factory() if self.extractor_factory else None
         return TriplexMemory(root, encoder=enc, extractor=extractor)
 
+    def global_memory(self) -> TriplexMemory:
+        """Отдельная глобальная память; запись в неё отдельно контролируется сервером."""
+        with self._lock:
+            if self._shared is None:
+                self._shared = self._build(os.path.join(self.data_dir, "triplex"))
+            return self._shared
+
     def for_user(self, uid: str) -> TriplexMemory:
         if not valid_user_id(uid):
             raise ValueError("некорректный user_id")
         with self._lock:
             if self.scope == "shared":
-                if self._shared is None:
-                    self._shared = self._build(os.path.join(self.data_dir, "triplex"))
-                return self._shared
+                return self.global_memory()
             if uid not in self._cache:
                 self._cache[uid] = self._build(os.path.join(self.data_dir, "users", uid, "triplex"))
             return self._cache[uid]

@@ -23,7 +23,7 @@
 | `MCP_ADMIN_USERS` | кто меняет общее ядро (через запятую) |
 | `MCP_ALLOWED_HOSTS` | принимаемые значения заголовка Host; для домена через nginx добавьте его сюда |
 | `MCP_ALLOWED_ORIGINS` | принимаемые значения заголовка Origin, если клиент его шлёт |
-| `MCP_MEMORY_SCOPE` | `shared` — одна память на всех агентов, `per_user` — отдельная на каждого (`shared`) |
+| `MCP_MEMORY_SCOPE` | `per_user` — личная память на каждого `user_id` + отдельная глобальная; `shared` — legacy-режим одной глобальной памяти для всех (`per_user`) |
 | `MCP_TOKEN_SECRET` | секрет шифрования токенов; без него сервер создаёт `mcp_token.key` рядом с данными |
 | `CODE_ACCESS_USERS` | кто читает код; пусто — никому |
 | `CODE_ROOTS` | корни для чтения кода в виде `имя=путь`, несколько через `;` |
@@ -41,6 +41,10 @@
 
 Для чата в `.env` задайте `PULSENET_MEMORY=mcp`, `PULSENET_MCP_URL` (по умолчанию
 `http://127.0.0.1:8010/mcp`) и `PULSENET_CHAT_MCP_TOKEN` — токен пользователя `chat`.
+В мультипользовательском веб-чате ключ выбирается по web `user_id`: сохранённый ключ пользователя из
+`tokens.sqlite` имеет приоритет; `PULSENET_CHAT_MCP_TOKENS=u1=...;u2=...` задаёт ключи явно;
+`PULSENET_CHAT_MCP_TOKEN_AUTO=1` выдаёт отдельный ключ каждому `user_id`; `PULSENET_CHAT_MCP_TOKEN`
+остаётся fallback. Ключ не передаётся модели и не публикуется.
 Экстракция фактов идёт дольше обычных вызовов: для неё используется отдельный таймаут
 `PULSENET_MCP_INGEST_TIMEOUT` (по умолчанию 180 с), остальные MCP-вызовы по-прежнему
 ограничены 30 с.
@@ -52,6 +56,16 @@
 - **Остальные пользователи** — токены в базе `tokens.sqlite`. Хеш хранится всегда; при заданном
   `MCP_TOKEN_SECRET` (иначе сгенерированный `mcp_token.key`) токен хранится зашифрованным и может
   быть показан через `active()` / Настройки.
+- **Один пользователь — отдельные ключи для разных ИИ.** `user_id` определяет память, ключ — только
+  аутентификацию. Обычный пользователь может создать свой ключ через `mcp_issue_token` или веб-настройки
+  без администратора. Администратор (`MCP_ADMIN_USERS`) может выпустить/повернуть/отозвать ключ за другого
+  пользователя и посмотреть список без значений. Новый ключ возвращается один раз. `mcp_rotate_token`
+  отзывает все БД-ключи пользователя; `mcp_revoke_token(token_fingerprint=...)` отзывает один.
+- **Администратор остаётся отдельным.** `PULSENET_MCP_TOKEN` — ключ владельца `MCP_OWNER_ID`;
+  админские права не даются ключом и не выдаются обычному пользователю. Для администратора укажите его
+  `user_id` в `MCP_ADMIN_USERS`, перезапустите сервер и выпустите ему ключ. Права на общее ядро и управление
+  чужими ключами проверяются по этому списку. Ключ владельца из env нельзя отозвать через MCP; меняется
+  `PULSENET_MCP_TOKEN` + рестарт.
 
 Команды (запускаются из **корня репозитория** с тем же `PULSENET_DATA_DIR`, что у сервера):
 
@@ -100,21 +114,21 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 35 инструментов:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 40 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (35)
+## Инструменты (40)
 
 **Память (`triplex_*`)**
 
 | Инструмент | Что делает |
 |---|---|
 | `triplex_ingest` | сохранить текст как документ и извлечь факты; возвращает `doc_id` |
-| `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context` |
+| `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context`; `memory=personal|global` |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
 | `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives` |
@@ -122,8 +136,8 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
 | `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; `note_write`/`skill_write` в этом MCP не выставлены |
-| `triplex_query` | действующие факты на момент `as_of` |
-| `triplex_facts` | список действующих фактов с полем `agent` (кто записал) |
+| `triplex_query` | действующие факты на момент `as_of`; `memory=personal|global` |
+| `triplex_facts` | список действующих фактов с полем `agent` (кто записал); `memory=personal|global` |
 | `triplex_graph` | узлы и связи памяти (карта); при живом следе мысли — `path`, `paths`, `alternatives`, `subgoals`, `open_fact_ids`, `conflicts` |
 | `triplex_assert` | записать факт; нужны `doc_id` и `span=[start,end]` из `triplex_ingest` |
 | `triplex_supersede` | заменить факт новым; обязательны `valid_from`, `doc_id`, `span` |
@@ -133,9 +147,19 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_define_relation` | онтология: синонимы, функциональность, срок затухания |
 | `triplex_stats` | счётчики |
 | `triplex_check` | проверка инвариантов журнала |
-| `triplex_consolidate` | «Сон», сухой прогон: без обучения |
+| `triplex_consolidate` | «Сон», сухой прогон: без обучения; `memory=personal|global` |
+| `triplex_distill` | явная дистилляция выбранных фактов в `memory=global`; `dry_run=true` по умолчанию; исходные документы не публикуются |
 
 Подробности фазы 4 — в `docs/PHASE4.md`.
+
+**MCP-токены**
+
+| Инструмент | Кто может | Что делает |
+|---|---|---|
+| `mcp_issue_token(user_id="")` | свой ключ — любой пользователь; за другого — админ | создать отдельный ключ; значение один раз |
+| `mcp_rotate_token(user_id="")` | свой — любой; чужой — админ | отозвать все БД-ключи и выпустить новый |
+| `mcp_revoke_token(user_id="", token_fingerprint="")` | свой — любой; чужой — админ | отозвать один/все БД-ключи |
+| `mcp_list_tokens(user_id="")` | свой — любой; чужой — админ | список без значений ключей |
 
 **Идентичность и общее ядро**
 
@@ -204,7 +228,8 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 - Экстракция фактов идёт моделью, уже загруженной в чате (или переданной чатом явно). Сервер не
   вызывает `lms load` для LLM и не откатывается на `TRIPLEX_LLM_MODEL` после отказа чатовой модели:
   при пустом content документ сохраняется без фактов, а модель чата остаётся прежней.
-- Выдача токенов — только через CLI на сервере; веб-страницы для этого нет.
-- `MCP_MEMORY_SCOPE=shared` — одна память для **всех токенов/пользователей сервера**. Изоляция только при `per_user`.
+- Первый ключ можно выпустить через веб-настройки, CLI на сервере или администратора.
+- `MCP_MEMORY_SCOPE=per_user` (по умолчанию) — личная память по `user_id`; одна глобальная память отдельно в `data_unified/triplex`.
+  Чтение глобальной: `memory=global`; запись: `triplex_distill(..., dry_run=false)`. `MCP_MEMORY_SCOPE=shared` — legacy-режим без личной изоляции.
 - `/images/<user>/<file>.png` раздаётся без авторизации (middleware защищает только `/mcp`). Не публикуйте приватные картинки.
 - `IMAGE_OUTPUT_DIR` по умолчанию не зависит от `PULSENET_DATA_DIR`; при смене каталога данных задайте его явно.

@@ -254,11 +254,17 @@ class App:
             (self.env.get("PULSENET_CHAT_MCP_TOKEN") or "").strip(),
             cooldown=float(self.limits["mcp_cooldown"]),
             ingest_timeout=_env_num(self.env, "PULSENET_MCP_INGEST_TIMEOUT", 180.0, 30.0, 1800.0))
-        self.mcp_tools_enabled = (bool(self._mcp.token) and
-                                  self.env.get("PULSENET_CHAT_TOOLS", "1") != "0")
+        # Per-user token storage is attached by make_server; standalone App keeps PULSENET_CHAT_MCP_TOKEN.
+        self.token_store = None
+        self.mcp_tools_enabled = (bool(
+            self._mcp.token or
+            (self.env.get("PULSENET_CHAT_MCP_TOKENS") or "").strip() or
+            (self.env.get("PULSENET_CHAT_MCP_TOKEN_AUTO") or "0") == "1") and
+            self.env.get("PULSENET_CHAT_TOOLS", "1") != "0")
         self._mcp_specs_cache: Optional[Dict[str, dict]] = None
-        # local — свой журнал в data_dir (как раньше); mcp — память у MCP-сервера pulsenet-unified,
-        # общая для всех ваших агентов. Значение по умолчанию local: без .env поведение прежнее.
+        # local — свой журнал в data_dir (как раньше); mcp — память у MCP-сервера pulsenet-unified.
+        # Изоляция MCP задаётся MCP_MEMORY_SCOPE и user_id выбранного per-user ключа.
+        # Значение по умолчанию local: без .env поведение прежнее.
         self.memory_backend = (self.env.get("PULSENET_MEMORY") or "local").strip().lower()
         self.memory = self._make_remote_memory() if self.memory_backend == "mcp" else self._make_memory(data_dir)
         # Индексация не должна конкурировать с ответом чата: пока идёт ход, фоновые записи ждут.
@@ -346,6 +352,33 @@ class App:
         if timeout is None and name == "image_generate":
             timeout = self.limits["image_timeout"]
         return self._mcp.call(name, args, timeout=timeout)
+
+    def _mcp_token_for_uid(self, uid: Optional[str]) -> str:
+        """Выбрать MCP-ключ текущего web-пользователя без передачи его модели.
+
+        Приоритет: явный PULSENET_CHAT_MCP_TOKENS → сохранённый ключ пользователя →
+        PULSENET_CHAT_MCP_TOKEN. При PULSENET_CHAT_MCP_TOKEN_AUTO=1 создаётся ключ
+        для storage_uid; user_id определяет личную память на MCP-сервере.
+        """
+        user = (uid or "").strip() or "local_user"
+        raw = (self.env.get("PULSENET_CHAT_MCP_TOKENS") or "").strip()
+        if raw:
+            for item in raw.replace(";", "\n").splitlines():
+                if "=" in item:
+                    key, value = item.split("=", 1)
+                    if key.strip() == user:
+                        return value.strip()
+        store = getattr(self, "token_store", None)
+        if store is not None:
+            try:
+                info = store.active(user)
+                if info and (info.get("token") or "").strip():
+                    return info["token"].strip()
+                if (self.env.get("PULSENET_CHAT_MCP_TOKEN_AUTO") or "0") == "1":
+                    return store.issue(user).strip()
+            except (ValueError, TypeError, OSError) as exc:
+                self.log_error("выбор MCP-ключа пользователя", exc)
+        return (self.env.get("PULSENET_CHAT_MCP_TOKEN") or self._mcp.token or "").strip()
 
     def _mcp_tool_specs(self) -> Dict[str, dict]:
         """Каталог MCP-инструментов для модели: image_generate + discovery через list_tools().
@@ -446,24 +479,29 @@ class App:
                 self._busy_cv.wait(timeout=1.0)
 
     def _flush_batch(self, batch: list) -> None:
-        # Один ingest на чат/роль вместо одного LLM-вызова экстракции на каждое сообщение.
+        # Один ingest на пользователя/чат/роль вместо одного LLM-вызова на каждое сообщение.
         # Границы реплик сохраняем внутри одного документа явным разделителем, а не теряем
-        # их при склейке; это совместимо с тестом test_messages_are_batched_into_one_ingest_per_chat.
+        # их при склейке. Ключ и session_id тоже разделяют пользователей.
         grouped: dict = {}
-        for text, chat_id, role in batch:
-            key = (chat_id or "default", role or "user")
+        for text, chat_id, role, uid in batch:
+            user = uid or "local_user"
+            key = (user, chat_id or "default", role or "user")
             grouped.setdefault(key, []).append(text)
-        for (key, role), texts in grouped.items():
+        for (user, key, role), texts in grouped.items():
             combined = "\n\n---\n\n".join(texts)
-            for attempt in range(MEMORY_RETRIES):
-                try:
-                    self.ingest(combined, session_id=key, role=role)
-                    break
-                except MemoryUnavailable as exc:
-                    if attempt == MEMORY_RETRIES - 1:
-                        self.log_error("индексация: память недоступна, сообщение не сохранено", exc)
-                    else:
-                        time.sleep(MEMORY_RETRY_SECONDS)
+            token_reset = self._mcp.set_token(self._mcp_token_for_uid(user))
+            try:
+                for attempt in range(MEMORY_RETRIES):
+                    try:
+                        self.ingest(combined, session_id=key, role=role)
+                        break
+                    except MemoryUnavailable as exc:
+                        if attempt == MEMORY_RETRIES - 1:
+                            self.log_error("индексация: память недоступна, сообщение не сохранено", exc)
+                        else:
+                            time.sleep(MEMORY_RETRY_SECONDS)
+            finally:
+                self._mcp.reset_token(token_reset)
 
     def ingest(self, text: str, session_id: str = "", role: str = "user", recorded_at=None,
                model: str = "") -> dict:
@@ -482,22 +520,24 @@ class App:
             self.log_error("экстракция фактов", RuntimeError(out.get("error", "неизвестная ошибка")))
         return out
 
-    def index_async(self, text: str, chat_id: str, role: str = "user", force: bool = False) -> None:
+    def index_async(self, text: str, chat_id: str, role: str = "user", force: bool = False,
+                    uid: Optional[str] = None) -> None:
         """Поставить текст в индексацию. Обычные сообщения: короткие, команды и повторы пропускаются;
         force=True — явный /remember и инструмент memory_remember."""
         if not self.memory_enabled:
             return
         clean = " ".join(str(text or "").split())
+        user = (uid or "local_user").strip() or "local_user"
         if not force:
             if self.index_cfg["mode"] == "off" or len(clean) < self.index_cfg["min_chars"]:
                 return
             if TRIVIAL_RE.match(clean):           # приветствия и служебные реплики фактов не содержат
                 return
-            key = hash((chat_id or "default", clean))
+            key = (user, chat_id or "default", clean)
             if key in self._index_recent:
                 return
             self._index_recent.append(key)
-        self._index_q.put((clean, chat_id, role))
+        self._index_q.put((clean, chat_id, role, user))
 
     def index_pending(self) -> int:
         return self._index_q.qsize()
@@ -917,10 +957,13 @@ class App:
         return self.memory.recall(query, k_facts=k, activate=True,
                                   remember_thought=remember_thought, scope=scope)
 
-    def _tool_remember(self, text: str, chat_id: str) -> dict:
+    def _tool_remember(self, text: str, chat_id: str, uid: Optional[str] = None) -> dict:
         if not self.memory_enabled:
             return {"status": "disabled"}
-        self.index_async(text, chat_id, "user", force=True)
+        if uid is None:
+            self.index_async(text, chat_id, "user", force=True)
+        else:
+            self.index_async(text, chat_id, "user", force=True, uid=uid)
         return {"status": "queued"}
 
     def _auto_memory_feedback(self, tools, stop_reason: str, has_answer: bool,
@@ -1016,8 +1059,12 @@ class App:
             self._chat_busy += 1
             stop_epoch = self.stop_epoch
         try:
-            return self._chat_impl(message, chat_id, on_delta, cancelled=cancelled, web=web,
-                                   model=model, uid=uid, stop_epoch=stop_epoch)
+            token_reset = self._mcp.set_token(self._mcp_token_for_uid(uid))
+            try:
+                return self._chat_impl(message, chat_id, on_delta, cancelled=cancelled, web=web,
+                                       model=model, uid=uid, stop_epoch=stop_epoch)
+            finally:
+                self._mcp.reset_token(token_reset)
         finally:
             with self._busy_cv:
                 self._chat_busy -= 1
@@ -1095,7 +1142,7 @@ class App:
         mcp_specs = self._mcp_tool_specs()
         memory_scope = f"chat:{uid or 'anon'}:{chat_id or 'default'}"
         tools = ChatTools(recall=lambda q, k: self._tool_recall(q, k, scope=memory_scope, remember_thought=True),
-                          remember=lambda text: self._tool_remember(text, chat_id),
+                          remember=lambda text: self._tool_remember(text, chat_id, uid=uid),
                           mcp_call=self._mcp_tool_call if self.mcp_tools_enabled else None,
                           mcp_specs=mcp_specs,
                           workspace=self.workspace,
@@ -1753,7 +1800,7 @@ class App:
             self._append_history(chat_id, "assistant", answer)
         # Команда /remember уже поставила текст в очередь индексации; обычное сообщение — тоже в очередь.
         if cmd is None:
-            self.index_async(message, chat_id, "user")
+            self.index_async(message, chat_id, "user", uid=uid)
         return answer
 
     def stop(self) -> None:

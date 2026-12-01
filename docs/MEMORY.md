@@ -33,10 +33,21 @@ graph transformer и не backprop. Он даёт объяснимый выбо�
 - веб/API → `data/triplex/`;
 - MCP → `data_unified/triplex/` (или `<PULSENET_DATA_DIR>/triplex`, если он задан).
 
-При `MCP_MEMORY_SCOPE=shared` все токены и агенты видят одну память MCP; при `per_user` —
-`data_unified/users/<uid>/triplex/`. Это важно при диагностике и чистке: нужно проверять тот
-каталог, который использует процесс. Внутри: `docs.jsonl`, `journal.jsonl`, `meta.jsonl`,
-`thoughts.jsonl`, `embed_cache.jsonl`.
+При `MCP_MEMORY_SCOPE=per_user` (по умолчанию) личная память —
+`data_unified/users/<uid>/triplex/`, а отдельная глобальная память — `data_unified/triplex/`.
+Пользовательские ключи одного `user_id` открывают одну личную память, но не дают доступа к памяти других.
+Внутренний веб-чат выбирает сохранённый ключ по web `user_id`; `PULSENET_CHAT_MCP_TOKENS` задаёт ключи явно,
+`PULSENET_CHAT_MCP_TOKEN_AUTO=1` создаёт отдельный ключ для каждого пользователя, а `PULSENET_CHAT_MCP_TOKEN`
+остаётся fallback. Если fallback-ключ выпущен для `chat`, без per-user ключа/автовыдачи все web-пользователи
+попадут в один `user_id=chat`.
+Глобальная память читается `memory=global`; в неё ничего не попадает автоматически. Явная дистилляция
+`triplex_distill(..., dry_run=false)` копирует только выбранные факты, не сырые личные документы, создаёт
+маленький источник в глобальной памяти и сохраняет `original_doc_id`, `original_span`, `original_fact_id`,
+`original_agent`, `distilled_by`. `triplex_consolidate(memory=global)` — отдельный сухой прогон «сна»
+над глобальной памятью; он не публикует факты и не запускает обучение.
+При `MCP_MEMORY_SCOPE=shared` все токены и агенты напрямую видят `data_unified/triplex/`; изоляции нет.
+Это важно при диагностике и чистке: нужно проверять тот каталог, который использует процесс.
+Внутри: `docs.jsonl`, `journal.jsonl`, `meta.jsonl`, `thoughts.jsonl`, `embed_cache.jsonl`.
 
 ## Время
 
