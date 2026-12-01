@@ -11,7 +11,7 @@
   общее ядро        : core_get; core_propose / core_commit — только администратор
   интернет          : web_search, web_fetch
   изображения       : image_generate (локальный EasyDiffusion с цепочкой бэкендов)
-  код               : code_list, code_read, code_search — только CODE_ACCESS_USERS
+  код               : code_glob, code_audit — только CODE_ACCESS_USERS
   служебное         : whoami, pulsenet_guide (описание для агентов)
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ import functools
 import inspect
 import logging
 import os
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -41,10 +42,14 @@ from .code import CodeAccess, parse_roots
 from .store import IDENTITY_KINDS, IdentityStore, SharedCore, UserMemories
 
 SERVER_NAME = "pulsenet-unified"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.2.0"
 
 # Явно «не извлекать факты»: отличается от None («использовать экстрактор по умолчанию»).
 _NO_EXTRACT = lambda _text: {"entities": [], "facts": []}
+
+# Для triplex_task_end: обучаем память только на внешнем сигнале, не на самооценке модели.
+_EXTERNAL_SIGNALS = {"user", "test", "eval", "tool_result", "document"}
+_TASK_OUTCOMES = {"success", "partial", "failed"}
 
 
 @dataclass
@@ -59,7 +64,7 @@ class Settings:
     allowed_origins: List[str] = field(default_factory=lambda: ["http://127.0.0.1:*", "http://localhost:*"])
     identity_min_days: int = 2
     core_min_interval_hours: float = 24.0
-    memory_scope: str = "shared"            # shared — память всех токенов сервера; per_user — изоляция
+    memory_scope: str = "per_user"          # per_user — личная память + отдельная глобальная; shared — legacy
     env: Dict[str, str] = field(default_factory=dict)   # переменные для эмбеддера и экстрактора
 
     @classmethod
@@ -83,7 +88,7 @@ class Settings:
             allowed_origins=allowed_origins,
             identity_min_days=int(env.get("IDENTITY_MIN_DAYS", "2")),
             core_min_interval_hours=float(env.get("CORE_MIN_INTERVAL_HOURS", "24")),
-            memory_scope=(env.get("MCP_MEMORY_SCOPE") or "shared").strip().lower(),
+            memory_scope=(env.get("MCP_MEMORY_SCOPE") or "per_user").strip().lower(),
             env=dict(env),
         )
 
@@ -101,12 +106,22 @@ def _uid(ctx) -> tuple:
 
 
 def _err(msg: str, **extra) -> Dict[str, Any]:
-    return {"status": "error", "message": msg, **extra}
+    """Стабильная ошибка инструмента: логика не ломает транспорт, агент видит code/retryable."""
+    code = extra.pop("code", "error")
+    retryable = extra.pop("retryable", False)
+    conflict = extra.pop("conflict", False)
+    details = extra.pop("details", None)
+    out = {"status": "error", "message": msg, "code": code, "retryable": bool(retryable),
+           "conflict": bool(conflict)}
+    if details is not None:
+        out["details"] = details
+    out.update(extra)
+    return out
 
 
 def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
               core: SharedCore, code: CodeAccess, transport_security=None,
-              image_cfg: Optional[ImageConfig] = None) -> FastMCP:
+              image_cfg: Optional[ImageConfig] = None, tokens: Optional[TokenStore] = None) -> FastMCP:
     mcp = FastMCP(SERVER_NAME, stateless_http=True, json_response=True,
                   transport_security=transport_security)
     activity = ActivityLog(cfg.data_dir)
@@ -141,10 +156,14 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             return wrapper
         return deco
 
-    def mem_of(ctx):
+    def mem_of(ctx, memory: str = "personal"):
         uid, err = _uid(ctx)
         if err:
             return None, None, _err(err)
+        if memory not in ("personal", "global"):
+            return None, None, _err("memory должен быть personal или global", code="invalid_memory")
+        if memory == "global":
+            return uid, memories.global_memory(), None
         return uid, memories.for_user(uid), None
 
     def is_admin(uid: str) -> bool:
@@ -195,14 +214,23 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                        activate: bool = Field(True, description="Пускать активационный поток по графу"),
                        remember_thought: bool = Field(
                            True, description="Сохранять мысль для графа и обратной связи"),
+                       open_questions_limit: int = Field(
+                           5, ge=0, le=10, description="Сколько открытых вопросов показать"),
+                       min_confidence: float = Field(
+                           0.7, ge=0.0, le=1.0,
+                           description="Минимальная уверенность факта для открытого вопроса"),
+                       memory: str = Field(
+                           "personal", description="personal — личная память; global — общая дистиллированная память"),
                        ctx: Context = None) -> Dict[str, Any]:
         """Гибридный поиск: активация графа + факты с источниками + фрагменты документов."""
-        uid, mem, e = mem_of(ctx)
+        uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
         return mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
                           activate=activate, goal=goal, scope="mcp:" + uid,
-                          remember_thought=remember_thought)
+                          remember_thought=remember_thought and memory != "global",
+                          open_questions_limit=open_questions_limit,
+                          min_confidence=min_confidence)
 
     @mcp.tool()
     @audit("triplex_think", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
@@ -261,9 +289,10 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
     @audit("triplex_query", lambda k: f"{k.get('s')} {k.get('r')} {k.get('o')}")
     def triplex_query(s: Optional[str] = Field(None), r: Optional[str] = Field(None),
                       o: Optional[str] = Field(None), as_of: Optional[str] = Field(None),
+                      memory: str = Field("personal", description="personal или global"),
                       ctx: Context = None) -> Dict[str, Any]:
         """Действующие факты по любой комбинации субъекта, отношения и объекта."""
-        uid, mem, e = mem_of(ctx)
+        uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
         facts = mem.journal.query(s=s, r=r, o=o, as_of=as_of)
@@ -314,9 +343,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
 
     @mcp.tool()
     @audit("triplex_facts", lambda k: "")
-    def triplex_facts(limit: int = Field(50, ge=1, le=500), ctx: Context = None) -> Dict[str, Any]:
+    def triplex_facts(limit: int = Field(50, ge=1, le=500),
+                      memory: str = Field("personal", description="personal или global"),
+                      ctx: Context = None) -> Dict[str, Any]:
         """Действующие факты с провенансом и автором (поле agent)."""
-        uid, mem, e = mem_of(ctx)
+        uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
         facts = mem.list_facts(limit)
@@ -360,6 +391,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return mem.confirm(fact_id, yes)
 
     @mcp.tool()
+    @audit("triplex_define_relation", lambda k: k.get("canonical", ""))
     def triplex_define_relation(canonical: str = Field(...),
                                 aliases: List[str] = Field(default_factory=list),
                                 functional: bool = Field(False),
@@ -394,16 +426,209 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"ok": not v, "violations": v}
 
     @mcp.tool()
-    def triplex_consolidate(ctx: Context = None) -> Dict[str, Any]:
+    @audit("triplex_consolidate", lambda k: "")
+    def triplex_consolidate(memory: str = Field("personal", description="personal или global"),
+                            ctx: Context = None) -> Dict[str, Any]:
         """«Сон», сухой прогон: отбор фактов для закрепления в весах. Обучение не запускается —
         оно делается командой python -m pulsenet train-sleep (нужен GPU)."""
-        uid, mem, e = mem_of(ctx)
+        uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
         from ..triplex import sleep          # модуль «Сна» нужен только этому инструменту
         plan = sleep.plan_consolidation(mem)
         return {"status": plan["status"], "eligible": plan["eligible"], "rehearsal": plan["rehearsal"],
                 "training": "не запущено (сухой прогон); обучение: python -m pulsenet train-sleep"}
+
+    @mcp.tool()
+    @audit("triplex_distill", lambda k: f"{len(k.get('fact_ids') or [])} facts; dry_run={k.get('dry_run', True)}")
+    def triplex_distill(
+            fact_ids: List[str] = Field(default_factory=list,
+                                        description="fact_id из triplex_facts/triplex_search; пусто — предпросмотр первых limit фактов"),
+            memory: str = Field("personal", description="источник: personal или global"),
+            target: str = Field("global", description="пока только global"),
+            dry_run: bool = Field(True, description="true — только предпросмотр, ничего не писать"),
+            reason: str = Field("", description="зачем факт должен стать глобальным"),
+            limit: int = Field(20, ge=1, le=100, description="сколько фактов показать в предпросмотре"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Дистилляция фактов в отдельную глобальную память.
+
+        По умолчанию dry_run=true. При dry_run=false копируются только выбранные активные факты:
+        s/r/o, confidence, valid_from/functional и исходный source сохраняются; исходный документ
+        не публикуется. В глобальной памяти создаётся отдельный маленький документ-источник с
+        провенансом original_doc_id/original_span/original_fact_id. Нужные fact_ids выбираются
+        явно; автоматической публикации личной памяти нет.
+        """
+        uid, mem, e = mem_of(ctx, memory)
+        if e:
+            return e
+        if target != "global":
+            return _err("target должен быть global", code="invalid_target")
+        active = mem.journal.query()
+        by_id = {f.fact_id: f for f in active}
+        selected_ids = [x.strip() for x in fact_ids if x and x.strip()]
+        if selected_ids:
+            unknown = [x for x in selected_ids if x not in by_id]
+            if unknown:
+                return _err("не найдены действующие факты: " + ", ".join(unknown[:10]),
+                            code="fact_not_found")
+            selected = [by_id[x] for x in selected_ids]
+        else:
+            if not dry_run:
+                return _err("для записи укажите fact_ids явно", code="fact_ids_required")
+            selected = active[:limit]
+        candidates = []
+        for f in selected:
+            s = mem._ename(f.s)
+            o = mem._ename(f.o)
+            original_source = dict(f.source)
+            original_span = list(original_source.get("span") or [])
+            candidates.append({
+                "fact_id": f.fact_id, "s": s, "r": f.r, "o": o,
+                "confidence": f.confidence, "valid_from": f.valid_from, "valid_to": f.valid_to,
+                "functional": f.functional, "original_agent": mem.agent_of(f),
+                "original_doc_id": original_source.get("doc_id"), "original_span": original_span,
+                "source": original_source,
+            })
+        if dry_run:
+            return {"status": "ok", "dry_run": True, "target": "global", "count": len(candidates),
+                    "facts": candidates, "note": "ничего не записано; для публикации повторите с dry_run=false и fact_ids"}
+
+        target_mem = memories.global_memory()
+        distillation_id = uuid.uuid4().hex
+        applied: List[Dict[str, Any]] = []
+        for f, candidate in zip(selected, candidates):
+            triple_text = f"{candidate['s']} {f.r} {candidate['o']}"
+            original_source = candidate["source"]
+            original_memory = "global" if memory == "global" or memories.scope == "shared" else "personal"
+            doc_text = triple_text
+            doc_id = ""
+            source: Dict[str, Any] = {}
+            out: Dict[str, Any] = {}
+            try:
+                # Отдельный документ в глобальной памяти нужен для I1; сырой личный документ не копируем.
+                with target_mem._lock:
+                    ingest_out = target_mem.ingest(
+                        doc_text, session_id="distillation:" + distillation_id, role="assistant",
+                        agent=uid, extractor=_NO_EXTRACT)
+                    doc_id = ingest_out["doc_id"]
+                    source = {
+                        "doc_id": doc_id, "span": [0, len(triple_text)], "agent": uid,
+                        "original_memory": original_memory, "original_agent": candidate["original_agent"],
+                        "original_fact_id": f.fact_id, "original_doc_id": candidate["original_doc_id"],
+                        "original_span": candidate["original_span"], "original_source": original_source,
+                        "original_valid_from": f.valid_from, "original_valid_to": f.valid_to,
+                        "distilled_by": uid, "distillation_id": distillation_id,
+                        "distillation_reason": reason,
+                    }
+                    out = target_mem.assert_triple(
+                        candidate["s"], f.r, candidate["o"], source=source,
+                        confidence=f.confidence, functional=f.functional, valid_from=f.valid_from)
+                applied.append({"fact_id": f.fact_id, "global_fact_id": out.get("fact_id"),
+                                "status": out.get("status", "ok"), "source_doc_id": doc_id,
+                                "original_doc_id": candidate["original_doc_id"],
+                                "original_span": candidate["original_span"]})
+            except (ValueError, KeyError, TypeError) as exc:
+                applied.append({"fact_id": f.fact_id, "status": "error", "message": str(exc),
+                                "original_doc_id": candidate["original_doc_id"]})
+        failed = [x for x in applied if x["status"] not in ("ok", "corroborated")]
+        return {"status": "partial" if failed else "ok", "dry_run": False, "target": "global",
+                "distillation_id": distillation_id, "count": len(applied), "applied": applied,
+                "failed": failed, "note": "личная память не изменена; исходные документы не опубликованы"}
+
+    # ---------- MCP-токены ----------
+
+    def token_target(caller: str, user_id: str) -> tuple:
+        target = (user_id or caller).strip() or caller
+        if target != caller and not is_admin(caller):
+            return None, _err("только администратор может управлять ключом другого пользователя",
+                              code="admin_required")
+        return target, None
+
+    def token_store() -> Optional[TokenStore]:
+        return tokens
+
+    @mcp.tool()
+    @audit("mcp_issue_token", lambda k: k.get("user_id", ""))
+    def mcp_issue_token(user_id: str = Field("", description="для администратора: user_id получателя; пусто — себя"),
+                        ctx: Context = None) -> Dict[str, Any]:
+        """Создать отдельный MCP-ключ. Обычный пользователь создаёт только свой; администратор — за другого.
+
+        Ключ возвращается один раз и не логируется. Права администратора не приходят из ключа:
+        они остаются в MCP_ADMIN_USERS. Ключ другого пользователя получает только администратор.
+        Первый ключ обычного пользователя можно выпустить через веб-настройки, CLI или администратора.
+        """
+        caller, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store = token_store()
+        if store is None:
+            return _err("хранилище MCP-токенов недоступно", code="tokens_unavailable")
+        target, denied = token_target(caller, user_id)
+        if denied:
+            return denied
+        try:
+            token = store.issue(target)
+        except ValueError as exc:
+            return _err(str(exc), code="invalid_user_id")
+        return {"status": "ok", "user_id": target, "token": token, "admin": is_admin(target),
+                "created_by": caller, "warning": "сохраните ключ сейчас; повторно он не будет показан"}
+
+    @mcp.tool()
+    @audit("mcp_rotate_token", lambda k: k.get("user_id", ""))
+    def mcp_rotate_token(user_id: str = Field("", description="для администратора: user_id; пусто — себя"),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Отозвать все БД-ключи пользователя и выпустить новый. Ключ владельца из env не меняется."""
+        caller, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store = token_store()
+        if store is None:
+            return _err("хранилище MCP-токенов недоступно", code="tokens_unavailable")
+        target, denied = token_target(caller, user_id)
+        if denied:
+            return denied
+        try:
+            token = store.rotate(target)
+        except ValueError as exc:
+            return _err(str(exc), code="owner_token" if target == cfg.owner_id else "invalid_user_id")
+        return {"status": "ok", "user_id": target, "token": token, "admin": is_admin(target),
+                "warning": "старые БД-ключи пользователя отозваны; ключ владельца из env не меняется"}
+
+    @mcp.tool()
+    @audit("mcp_revoke_token", lambda k: f"{k.get('user_id', '')} {k.get('token_fingerprint', '')}")
+    def mcp_revoke_token(user_id: str = Field("", description="для администратора: user_id; пусто — себя"),
+                         token_fingerprint: str = Field("", description="fingerprint одного ключа; пусто — все БД-ключи пользователя"),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Отозвать один или все БД-ключи пользователя. Ключ владельца из env остаётся действующим."""
+        caller, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store = token_store()
+        if store is None:
+            return _err("хранилище MCP-токенов недоступно", code="tokens_unavailable")
+        target, denied = token_target(caller, user_id)
+        if denied:
+            return denied
+        fp = (token_fingerprint or "").strip().lower()
+        revoked = store.revoke_token(target, fp) if fp else store.revoke_user(target)
+        return {"status": "ok", "user_id": target, "revoked": revoked,
+                "note": "ключ владельца из env PULSENET_MCP_TOKEN не отзывается через MCP"}
+
+    @mcp.tool()
+    def mcp_list_tokens(user_id: str = Field("", description="для администратора: чей список; пусто — свой"),
+                        ctx: Context = None) -> Dict[str, Any]:
+        """Список ключей без значений. Обычный пользователь видит только свои."""
+        caller, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store = token_store()
+        if store is None:
+            return _err("хранилище MCP-токенов недоступно", code="tokens_unavailable")
+        target, denied = token_target(caller, user_id)
+        if denied:
+            return denied
+        rows = [r for r in store.list_tokens() if r["user_id"] == target]
+        return {"user": caller, "user_id": target, "count": len(rows), "tokens": rows}
 
     # ---------- личность ----------
 
@@ -539,24 +764,47 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return uid, None
 
     @mcp.tool()
-    def code_list(root: str = Field(...), subdir: str = Field(""), ctx: Context = None) -> Dict[str, Any]:
-        """Список текстовых файлов в корне кода (CODE_ROOTS)."""
+    def code_glob(
+            pattern: str = Field(..., description="glob относительно CODE_ROOTS; префикс именем корня "
+                                                  "сужает поиск, например 'phase3/pulsenet/**/*.py'"),
+            content: bool = Field(False, description="вернуть пронумерованное содержимое файлов"),
+            start: int = Field(1, ge=1, description="первая строка при content=true"),
+            end: Optional[int] = Field(None, ge=1, description="последняя строка; по умолчанию 300 строк"),
+            symbol: str = Field("", description="имя функции/класса: прочитать только его определение"),
+            outline: bool = Field(True, description="вернуть AST-схему файла (def/class/import)"),
+            context: int = Field(2, ge=0, le=5, description="строки вокруг symbol"),
+            limit: int = Field(20, ge=1, le=100), ctx: Context = None) -> Dict[str, Any]:
+        """Найти файлы по glob и вернуть полные пути, outline и нужный фрагмент за один вызов.
+
+        Возвращает base/abs_path для каждого файла, SHA-256 и метаданные аудита. Абсолютный
+        путь из ответа можно сразу передать обратно в `pattern`. symbol читает определение
+        вместе с декораторами, без угадывания номеров строк.
+        """
         uid, e = _code_gate(ctx)
-        return e or code.list(uid, root, subdir)
+        return e or code.glob_read(uid, pattern, content=content, start=start, end=end,
+                                   symbol=symbol, outline=outline, context=context, limit=limit)
 
     @mcp.tool()
-    def code_read(root: str = Field(...), path: str = Field(...), start: int = Field(1, ge=1),
-                  end: Optional[int] = Field(None, ge=1), ctx: Context = None) -> Dict[str, Any]:
-        """Прочитать фрагмент файла с номерами строк (до 300 строк за вызов)."""
-        uid, e = _code_gate(ctx)
-        return e or code.read(uid, root, path, start, end)
+    def code_audit(
+            pattern: str = Field(..., description="текст или регулярное выражение"),
+            glob: str = Field("**/*", description="фильтр файлов, тот же glob-синтаксис"),
+            regex: bool = Field(False, description="трактовать pattern как regex"),
+            context: int = Field(1, ge=0, le=5, description="строки до и после совпадения"),
+            symbols_only: bool = Field(False, description="искать только определения def/class/const/heading"),
+            limit: int = Field(50, ge=1, le=200),
+            files_limit: int = Field(200, ge=1, le=2000),
+            hashes: bool = Field(True, description="SHA-256 файлов с совпадениями"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Проверяемый поиск по коду: полные пути, строки, контекст, счётчики и хеши.
 
-    @mcp.tool()
-    def code_search(root: str = Field(...), pattern: str = Field(...),
-                    ctx: Context = None) -> Dict[str, Any]:
-        """Поиск подстроки по коду без учёта регистра."""
+        symbols_only ищет по именам определений из AST/regex-разметки, а не по телу файла —
+        быстро находит, где именно реализован инструмент. Ограничения и количество
+        просканированных файлов всегда видны в блоке audit.
+        """
         uid, e = _code_gate(ctx)
-        return e or code.search(uid, root, pattern)
+        return e or code.audit(uid, pattern, glob=glob, regex=regex, context=context,
+                               symbols_only=symbols_only, limit=limit, files_limit=files_limit,
+                               hashes=hashes)
 
     @mcp.tool()
     @audit("triplex_graph")
@@ -583,19 +831,191 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"user": uid, "count": len(rows), "thoughts": rows}
 
     @mcp.tool()
+    @audit("triplex_task_begin", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
+    def triplex_task_begin(query: str = Field(..., description="Формулировка задачи"),
+                           goal: str = Field("", description="Активная цель агента"),
+                           k: int = Field(8, ge=1, le=50),
+                           as_of: Optional[str] = Field(None, description="ISO 8601, по умолчанию сейчас"),
+                           include_archived: bool = Field(False),
+                           remember_thought: bool = Field(True),
+                           ctx: Context = None) -> Dict[str, Any]:
+        """Начать автономную задачу: получить task_id, thought_id, контекст, открытые вопросы и конфликты.
+
+        Обёртка над triplex_search/triplex_think. Ничего не публикует и не подтверждает факты;
+        завершение — triplex_task_end с внешним signal."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        result = mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
+                            activate=True, goal=goal, scope="mcp:" + uid,
+                            remember_thought=remember_thought, open_questions_limit=5, min_confidence=0.7)
+        thought = result.get("thought") or {}
+        task_id = "task:" + uuid.uuid4().hex[:16]
+        return {
+            "status": "ok",
+            "task_id": task_id,
+            "query": query,
+            "goal": goal,
+            "thought_id": thought.get("thought_id"),
+            "context": result.get("context"),
+            "facts": result.get("facts", []),
+            "chunks": result.get("chunks", []),
+            "open_questions": thought.get("open_questions") or [],
+            "conflicts": thought.get("conflicts") or [],
+            "alternatives": thought.get("alternatives") or [],
+            "recall": result,
+        }
+
+    @mcp.tool()
+    @audit("triplex_task_end", lambda k: f"{k.get('task_id', '')} {k.get('outcome', '')} {k.get('signal', '')}")
+    def triplex_task_end(task_id: str = Field(..., description="task_id из triplex_task_begin"),
+                         thought_id: Optional[str] = Field(None, description="thought_id из triplex_task_begin"),
+                         outcome: str = Field(..., description="success | partial | failed"),
+                         signal: str = Field("tool_result",
+                                             description="user | test | eval | tool_result | document | model"),
+                         verified: bool = Field(False, description="есть внешняя проверка; без неё факты/навыки не пишем"),
+                         facts: Optional[List[dict]] = Field(
+                             None, description="[{s,r,o,doc_id,span,confidence?,functional?}] — только с источником"),
+                         verdicts: Optional[List[dict]] = Field(
+                             None, description="[{fact_id,valence,reason}] из thought.path"),
+                         overall_valence: Optional[float] = Field(None, ge=-1, le=1),
+                         supersede: Optional[List[dict]] = Field(
+                             None, description="[{old_fact_id,s,r,o,valid_from,doc_id,span,confidence?,functional?}]"),
+                         retract: Optional[List[str]] = Field(None, description="fact_id для отзыва"),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Завершить задачу: feedback по мысли + проверяемые факты + supersede/retract + triplex_check.
+
+        Самообучение запрещено: feedback/facts/supersede/retract выполняются только при внешнем
+        signal, а facts/supersede/retract требуют verified=true. signal=model не считается подтверждением.
+        Факты всё равно требуют doc_id + span из triplex_ingest (инвариант I1); ничего не публикуется автоматически."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        if outcome not in _TASK_OUTCOMES:
+            return _err("outcome должен быть success|partial|failed", code="invalid_outcome", retryable=False)
+        signal = (signal or "").strip()
+        if not signal:
+            return _err("нужен внешний signal", code="missing_signal", retryable=False)
+        feedback_allowed = signal in _EXTERNAL_SIGNALS
+        writes_allowed = bool(verified) and feedback_allowed
+        warnings: List[str] = []
+        if not feedback_allowed:
+            warnings.append("signal=model или неизвестный signal: пропущены feedback/facts/supersede/retract")
+        elif not verified:
+            warnings.append("verified=false: пропущены facts/supersede/retract; feedback по пути разрешён при внешнем signal")
+
+        mem_outcome = {"success": "accepted", "failed": "rejected", "partial": "partial"}.get(outcome, outcome)
+        feedback_result: Optional[Dict[str, Any]] = None
+        asserted: List[Dict[str, Any]] = []
+        superseded: List[Dict[str, Any]] = []
+        retracted: List[str] = []
+        scope = "mcp:" + uid
+
+        with mem._lock:
+            if verdicts and feedback_allowed:
+                try:
+                    feedback_result = mem.feedback(None, None, thought_id=thought_id, scope=scope,
+                                                   verdicts=verdicts, overall_valence=overall_valence,
+                                                   outcome=mem_outcome)
+                    if feedback_result.get("status") == "rejected":
+                        warnings.append(feedback_result.get("message", "feedback rejected"))
+                except (ValueError, KeyError) as exc:
+                    warnings.append(f"feedback error: {exc}")
+                    feedback_result = _err(str(exc), code="feedback_error", retryable=False)
+
+            if writes_allowed:
+                for fact in facts or []:
+                    try:
+                        s = str(fact.get("s", "")).strip()
+                        r = str(fact.get("r", "")).strip()
+                        o = str(fact.get("o", "")).strip()
+                        doc_id = str(fact.get("doc_id", "")).strip()
+                        span = fact.get("span")
+                        if not s or not r or not o or not doc_id:
+                            warnings.append(f"fact skipped: need s/r/o/doc_id: {fact}")
+                            continue
+                        if (not isinstance(span, list) or len(span) != 2
+                                or not all(isinstance(x, int) for x in span)):
+                            warnings.append(f"fact skipped: span must be [start,end] ints: {fact}")
+                            continue
+                        out = mem.assert_triple(s, r, o, source={"doc_id": doc_id, "span": span, "agent": uid},
+                                                confidence=float(fact.get("confidence", 0.8)),
+                                                functional=bool(fact.get("functional", False)))
+                        asserted.append(out)
+                        if out.get("status") != "ok":
+                            warnings.append(out.get("message", f"fact not written: {out.get('status')}"))
+                    except (InvariantError, ValueError, KeyError, TypeError) as exc:
+                        warnings.append(f"fact error: {exc}")
+
+                for item in supersede or []:
+                    try:
+                        old_fact_id = str(item.get("old_fact_id", "")).strip()
+                        s = str(item.get("s", "")).strip()
+                        r = str(item.get("r", "")).strip()
+                        o = str(item.get("o", "")).strip()
+                        valid_from = str(item.get("valid_from", "")).strip()
+                        doc_id = str(item.get("doc_id", "")).strip()
+                        span = item.get("span")
+                        if not old_fact_id or not s or not r or not o or not valid_from or not doc_id:
+                            warnings.append(f"supersede skipped: missing fields: {item}")
+                            continue
+                        if (not isinstance(span, list) or len(span) != 2
+                                or not all(isinstance(x, int) for x in span)):
+                            warnings.append(f"supersede skipped: span must be [start,end] ints: {item}")
+                            continue
+                        out = mem.supersede(old_fact_id, s, r, o, valid_from=valid_from,
+                                            source={"doc_id": doc_id, "span": span, "agent": uid},
+                                            confidence=float(item.get("confidence", 0.8)),
+                                            functional=bool(item.get("functional", False)))
+                        superseded.append(out)
+                    except (InvariantError, ValueError, KeyError, TypeError) as exc:
+                        warnings.append(f"supersede error: {exc}")
+
+                for fact_id in retract or []:
+                    try:
+                        fact_id = str(fact_id)
+                        if fact_id not in mem.journal.facts:
+                            warnings.append(f"retract skipped: fact {fact_id!r} not found")
+                            continue
+                        mem.retract(fact_id)
+                        retracted.append(fact_id)
+                    except (KeyError, ValueError) as exc:
+                        warnings.append(f"retract error: {exc}")
+
+            violations = mem.journal.check_invariants()
+
+        return {
+            "status": "ok" if not violations else "error",
+            "task_id": task_id,
+            "thought_id": thought_id,
+            "outcome": outcome,
+            "signal": signal,
+            "verified": bool(verified),
+            "feedback": feedback_result,
+            "asserted": asserted,
+            "superseded": superseded,
+            "retracted": retracted,
+            "check": {"ok": not violations, "violations": violations},
+            "warnings": warnings,
+        }
+
+    @mcp.tool()
     @audit("triplex_impulses", lambda k: f"limit={k.get('limit')} min_count={k.get('min_count')}")
     def triplex_impulses(limit: int = Field(5, ge=1, le=20),
                          min_count: int = Field(1, ge=1, le=10),
                          ctx: Context = None) -> Dict[str, Any]:
         """Автономные мысли: дистиллят импульсов из журнала — кандидаты в заметку или скилл.
 
-        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник,
-        затем реши note_write(kind=self) или skill_write. Отклонённые мысли не попадают.
+        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник;
+        для проверенного факта — triplex_ingest + triplex_assert, для исхода задачи — triplex_task_end.
+        note_write(kind=self)/skill_write в этом MCP-сервере не выставлены; запись навыков/заметок —
+        в чат-агенте или отдельном workspace. Отклонённые мысли не попадают.
         """
         uid, mem, e = mem_of(ctx)
         if e:
             return e
-        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count)
+        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count,
+                                               is_live=mem.fact_is_live, describe=mem.fact_text)
         return {"user": uid, "count": len(rows), "candidates": rows,
                 "note": "кандидаты не являются фактами; для факта нужны triplex_ingest + triplex_assert"}
 
@@ -630,7 +1050,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         if e:
             return e
         # Каталог строится из реального реестра инструментов: ручной список
-        # однажды уже разошёлся с сигнатурой code_search.
+        # однажды уже разошёлся с сигнатурами code_*.
         def brief(tool) -> str:
             doc = (tool.description or "").strip().splitlines()
             text = doc[0] if doc else tool.name
@@ -647,6 +1067,9 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                         "документов; ответы без источника не записываются."),
             "workflow": [
                 "Перед нетривиальной задачей: triplex_search с формулировкой задачи.",
+                "Автономная задача: triplex_task_begin(query, goal) → task_id/thought_id/context; "
+                "triplex_task_end(task_id, outcome, signal, verified, verdicts, facts, supersede, retract). "
+                "Факты/supersede/retract только с внешним signal и verified=true; I1 doc_id+span обязательны.",
                 "Фаза 4+: triplex_think(query, goal) — пустить импульс и получить мысль: path, paths, "
                 "alternatives, open_questions и thought_id;",
                 "если мысль подтвердилась/опровергнулась — triplex_feedback(fact_ids из thought.path, "
@@ -654,21 +1077,33 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "с outcome; чужие id не принимаются.",
                 "История мыслей живёт после перезапуска: triplex_thoughts(limit, goal), "
                 "triplex_reflect(thought_id) — разбор путей и обратной связи.",
-                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты "
-                "на note_write(kind=self) или skill_write; публикует агент, а не сервер.",
+                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты; "
+                "публикует агент, а не сервер; note_write/skill_write в этом MCP не выставлены.",
                 "После решения: triplex_ingest (получить doc_id), затем triplex_assert с doc_id и span=[start,end].",
                 "Устаревший факт: triplex_supersede(old_fact_id, ..., valid_from, doc_id, span) или triplex_retract.",
                 "Свежие факты, документация, сравнения: web_search, затем web_fetch для полного текста.",
                 "Картинка по описанию: image_generate (локальный EasyDiffusion, fallback на Pollinations).",
                 "Что уже делалось и что сорвалось: activity_recent.",
                 "Что накоплено: triplex_graph (узлы и связи) или triplex_stats.",
+                "Код: whoami → code_root_paths (имена и абсолютные пути корней).",
+                "Код: code_audit(pattern, glob, symbols_only=true) — найти definition и полный путь; "
+                "результат содержит счётчики и SHA-256 для проверки.",
+                "Код: code_glob('phase3/**/*.py', symbol='имя') — прочитать функцию/класс вместе "
+                "с декораторами и outline файла; abs_path из ответа можно передать обратно.",
+            ],
+            "code_workflow": [
+                "1. whoami: code_root_paths",
+                "2. code_audit(..., symbols_only=true): где именно определено, полный путь, хеш",
+                "3. code_glob(pattern=abs_path или 'root/**/*.py', symbol=..., content=true): нужный фрагмент",
+                "4. code_glob(..., outline=true): схема файла, если нужно понять соседние функции",
             ],
             "tools": tools,
             "tools_count": len(tools),
             "memory_scope": cfg.memory_scope,
-            "memory_note": ("общая память: все пользователи/токены сервера пишут в одно хранилище; "
-                            "автор каждого факта — поле agent"
-                            if cfg.memory_scope == "shared" else "память у каждого пользователя своя"),
+            "memory_note": ("legacy shared: все пользователи пишут в одно хранилище; автор каждого факта — поле agent"
+                            if cfg.memory_scope == "shared" else
+                            "личная память изолирована по user_id; общая память читается memory=global, "
+                            "запись в неё только через явный triplex_distill(dry_run=false)"),
             "state": mem.stats(),
             "recent_activity": activity.recent(uid, 5),
         }
@@ -681,10 +1116,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         if err:
             return _err(err)
         return {"server": SERVER_NAME, "version": SERVER_VERSION, "user": uid,
-                "admin": is_admin(uid), "code_access": uid in cfg.code_users,
+                "admin": is_admin(uid), "memory_scope": cfg.memory_scope, "code_access": uid in cfg.code_users,
                 "web_backends": web.backends_order(), "searxng_configured": bool(os.getenv("SEARXNG_URL")),
                 "image_backends": images.cfg.backends,
-                "code_roots": sorted(cfg.code_roots)}
+                "code_roots": sorted(cfg.code_roots),
+                 "code_root_paths": {k: v for k, v in sorted(cfg.code_roots.items())}}
 
     return mcp
 
@@ -713,7 +1149,7 @@ def create_app(cfg: Settings) -> Starlette:
     sec = TSS(enable_dns_rebinding_protection=True, allowed_hosts=cfg.allowed_hosts,
               allowed_origins=cfg.allowed_origins)
     mcp = build_mcp(cfg, memories, identity, core, code, transport_security=sec,
-                    image_cfg=image_cfg)
+                    image_cfg=image_cfg, tokens=tokens)
     app = mcp.streamable_http_app()
     app.add_middleware(BearerAuthMiddleware, tokens=tokens)
     app.state.tokens = tokens

@@ -88,7 +88,7 @@ def test_guide_describes_server_and_state(server):
     described = json.dumps(g["tools"], ensure_ascii=False)
     for name in sorted(names):
         assert name in described, f"pulsenet_guide не описывает инструмент {name}"
-    assert g["tools_count"] == len(names) == 34
+    assert g["tools_count"] == len(names) == 40
 
     workflow = "\n".join(g["workflow"])
     assert "triplex_feedback(fact_ids" in workflow
@@ -145,25 +145,37 @@ def test_activity_records_operations_per_user(server):
     assert all("чай" not in i["summary"] for i in alice_log["items"])
 
 
-def test_graph_is_shared_between_agents_and_shows_author(server):
-    """Память общая для ваших агентов: факт, записанный одним, виден другому, автор — в поле agent."""
+def test_graph_is_private_and_global_distillation_is_explicit(server):
+    """Личная память изолирована; в общую попадает только явная дистилляция."""
     doc = _call(server["url"], server["alice"], "triplex_ingest",
                 {"text": "Алиса работает в Lab. Lab находится в Москве."})
     assert doc.get("doc_id")
     _call(server["url"], server["alice"], "triplex_assert",
           {"s": "Алиса", "r": "работает в", "o": "Lab", "doc_id": doc["doc_id"], "span": [0, 20]})
     def has_alice(graph):
-        # id сущности может быть e:..., человекочитаемое имя лежит в label.
         return any(n.get("id") == "Алиса" or n.get("label") == "Алиса" for n in graph["nodes"])
 
     g = _call(server["url"], server["alice"], "triplex_graph", {"max_edges": 50})
     assert has_alice(g)
     assert g["edges"] and g["growth"]
     other = _call(server["url"], server["bob"], "triplex_graph", {"max_edges": 50})
-    assert has_alice(other)
-    facts = _call(server["url"], server["bob"], "triplex_facts", {"limit": 50})["facts"]
-    mine = [f for f in facts if f["text"].startswith("Алиса")]
-    assert mine and mine[0]["agent"] == "alice"
+    assert not has_alice(other)
+    assert _call(server["url"], server["bob"], "triplex_facts", {"limit": 50})["facts"] == []
+
+    mine = _call(server["url"], server["alice"], "triplex_facts", {"limit": 50})["facts"]
+    fact_id = next(f["fact_id"] for f in mine if f["text"].startswith("Алиса"))
+    preview = _call(server["url"], server["alice"], "triplex_distill", {"fact_ids": [fact_id]})
+    assert preview["dry_run"] and preview["count"] == 1
+    assert _call(server["url"], server["bob"], "triplex_facts",
+                 {"memory": "global", "limit": 50})["facts"] == []
+    published = _call(server["url"], server["alice"], "triplex_distill",
+                      {"fact_ids": [fact_id], "dry_run": False, "reason": "общий факт"})
+    assert published["status"] == "ok"
+    global_facts = _call(server["url"], server["bob"], "triplex_facts",
+                         {"memory": "global", "limit": 50})["facts"]
+    shared = next(f for f in global_facts if f["text"].startswith("Алиса"))
+    assert shared["agent"] == "alice"
+    assert shared["source"]["original_fact_id"] == fact_id
 
 
 def test_link_and_facts_tools(server):

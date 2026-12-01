@@ -42,7 +42,8 @@ SUBAGENT_DENY = frozenset({SUBAGENT_TOOL, PLAN_TOOL, "skill_write", "skill_patch
 
 SPECS: Dict[str, dict] = {
     "memory_search": {
-        "description": "Поиск по памяти пользователя: факты и фрагменты документов с источниками.",
+        "description": "Поиск по памяти пользователя: факты с fact_id, фрагменты документов и путь мысли. "
+                       "fact_id и thought_id из ответа нужны для memory_feedback.",
         "parameters": {"type": "object",
                        "properties": {"query": {"type": "string"},
                                       "k": {"type": "integer", "minimum": 1, "maximum": 20}},
@@ -66,7 +67,8 @@ SPECS: Dict[str, dict] = {
     },
     "memory_feedback": {
         "description": "Оценить мысль из memory_think/memory_search: укрепить полезные факты или ослабить "
-                       "ошибочные. Передавай thought_id и fact_ids из path; valence от -1 до 1. "
+                       "ошибочные. thought_id и fact_ids бери из ответа памяти; если они не переданы, "
+                       "берутся из последней мысли этого хода. valence от -1 до 1. "
                        "Используй только при явном подтверждении или опровержении.",
         "parameters": {"type": "object",
                        "properties": {"thought_id": {"type": "string"},
@@ -240,6 +242,9 @@ def _thought_brief(thought: Any, limit: int = 6) -> List[str]:
     for i, item in enumerate(path[:limit], 1):
         text = _clip(item.get("text") or item.get("fact_id") or "?", 130)
         bits = []
+        fid = _str(item.get("fact_id"))
+        if fid:
+            bits.append(fid)
         rel = _str(item.get("relation"))
         if rel:
             bits.append(rel)
@@ -293,6 +298,7 @@ class ChatTools:
         self.thought_id: str = ""                  # последняя мысль memory_search/think этого хода
         self.thought_path: List[str] = []
         self.gaps: List[dict] = []                 # сигналы нехватки знаний
+        self.skills_used: List[str] = []           # какие навыки подгружены в этом ходе (для S-слоя)
         self.feedback_sent = False                 # авто-feedback за ход отправляется один раз
         # web: None — взять модуль веб-поиска автоматически; False — веб выключен (тесты, без сети)
         self._web = _web_module() if web is None else (web or None)
@@ -319,6 +325,11 @@ class ChatTools:
             think = self.memory or getattr(self._recall, "__self__", None)
             if think is not None and hasattr(think, "think") and hasattr(think, "feedback"):
                 names += list(MEMORY_THINK_TOOLS)
+        # MCP-память идёт сразу за локальной: triplex_* отдают fact_id и thought_id,
+        # без которых обратная связь по конкретному факту невозможна (PHASE4).
+        if self._mcp_call is not None:
+            names += [n for n in self._mcp_specs
+                      if n.startswith("triplex_") and n not in names]
         if self._subagent is not None:
             names.append(SUBAGENT_TOOL)
         if web and self._web is not None:
@@ -441,6 +452,8 @@ class ChatTools:
                 return Outcome(True, text, label=f"Навыки: {len(items)}")
             if name == "skill_read":
                 skill = ws.skill_read(_str(args.get("name")))
+                if skill["name"] not in self.skills_used:
+                    self.skills_used.append(skill["name"])
                 return Outcome(True, f"# {skill['name']}\n{skill['description']}\n\n{skill['body']}",
                                label=f"Навык: {skill['name']}", detail=_clip(skill["description"], 120))
             if name == "skill_write":
@@ -585,8 +598,14 @@ class ChatTools:
             return Outcome(False, "Пустой запрос.", label="Память", detail="пустой запрос")
         k = _int(args.get("k"), 8, 1, 20)
         r = self._recall(query, k)
-        facts = [f"- {f.get('text', '')} (уверенность {f.get('confidence', '?')})"
-                 for f in r.get("facts", [])]
+        # fact_id нужен модели, чтобы осознанно вызвать memory_feedback по конкретному
+        # факту. Без него обратная связь остаётся только эвристикой (см. PHASE4).
+        facts = []
+        for f in r.get("facts", []):
+            fid = _str(f.get("fact_id"))
+            meta = (f"id {fid}, уверенность {f.get('confidence', '?')}" if fid
+                    else f"уверенность {f.get('confidence', '?')}")
+            facts.append(f"- {f.get('text', '')} ({meta})")
         chunks = [f"> {_clip(c.get('text', ''), 400)}" for c in r.get("chunks", [])]
         thought = r.get("thought")
         self._capture_thought(thought)
@@ -602,6 +621,9 @@ class ChatTools:
                 parts += ["Фрагменты документов:"] + chunks
             if thought_lines:
                 parts += [""] + thought_lines
+                tid = _str((thought or {}).get("thought_id"))
+                if tid:
+                    parts.append(f"thought_id: {tid}")
             open_q = (thought or {}).get("open_questions") or []
             conflicts = (thought or {}).get("conflicts") or []
             if open_q:
@@ -657,11 +679,14 @@ class ChatTools:
         mem = self._memory_obj()
         if mem is None or not hasattr(mem, "feedback"):
             return Outcome(False, "Инструмент обратной связи недоступен.", label="Обратная связь")
-        thought_id = _str(args.get("thought_id"))
+        # Модель может не продублировать id — берём последнюю мысль этого хода.
+        thought_id = _str(args.get("thought_id")) or _str(self.thought_id)
         fact_ids = args.get("fact_ids") or []
         if not isinstance(fact_ids, list):
             fact_ids = []
         fact_ids = [_str(x) for x in fact_ids if _str(x)]
+        if not fact_ids:
+            fact_ids = [_str(x) for x in (self.thought_path or []) if _str(x)]
         try:
             valence = float(args.get("valence"))
         except (TypeError, ValueError):
@@ -690,7 +715,9 @@ class ChatTools:
                     return Outcome(False, _clip(str(result.get("message")), 180), label="Автономные мысли")
                 rows = result.get("candidates", []) if isinstance(result, dict) else result
             elif hasattr(mem, "thoughts"):        # локальный режим: тот же дистиллят из журнала
-                rows = mem.thoughts.impulse_candidates(limit, min_count=min_count)
+                rows = mem.thoughts.impulse_candidates(limit, min_count=min_count,
+                                                   is_live=getattr(mem, "fact_is_live", None),
+                                                   describe=getattr(mem, "fact_text", None))
             else:
                 return Outcome(False, "Журнал мыслей недоступен.", label="Автономные мысли")
         except Exception as exc:                  # noqa: BLE001 — ошибка памяти не роняет ход

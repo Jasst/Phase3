@@ -505,7 +505,69 @@ input:focus, textarea:focus, select:focus { border-color: var(--border-focus); }
 .card .score { float: right; color: var(--text-muted); font-size: 11.5px; }
 .card .chunk { white-space: pre-wrap; }
 .empty { padding: 14px 4px; color: var(--text-muted); font-size: 13px; }
+.empty .muted { margin-top: 4px; }
+
+/* ---------- панель «Поиск» ---------- */
+.search-form { margin-bottom: 10px; }
+.search-options { margin: 6px 0 0; gap: 12px; }
+.search-k { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); }
+.search-k select { padding: 3px 6px; font-size: 12.5px; border-radius: 7px; }
+.search-summary {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin: 0 0 8px; font-size: 11.5px; flex-wrap: wrap;
+}
+.search-summary[hidden] { display: none; }
+.search-status { color: var(--success-color); }
+.search-card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; flex-wrap: wrap; }
+.search-card .score { float: none; margin: 0; }
+.conf-badge {
+  padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border-color);
+  background: var(--bg-hover); color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.conf-badge.high { border-color: rgba(76, 195, 138, .35); color: var(--success-color); }
+.conf-badge.low { border-color: rgba(255, 69, 58, .35); color: var(--danger-color); }
+mark.hl {
+  background: rgba(255, 211, 110, .2); color: inherit; border-radius: 3px; padding: 0 1px;
+}
+.chunk-card .chunk { font-size: 12.5px; color: var(--text-secondary); }
+.search-thought {
+  margin-bottom: 10px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid rgba(166, 191, 224, .22);
+  background: linear-gradient(180deg, rgba(166, 191, 224, .07), rgba(26, 28, 33, .62));
+}
+.search-thought-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.search-thought-head .card-kind {
+  display: inline-block;
+  padding: 1px 7px; border-radius: 999px; border: 1px solid rgba(255, 211, 110, .3);
+  color: #ffd36e; background: rgba(255, 211, 110, .07); font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: .4px;
+}
+.thought-path { display: flex; flex-direction: column; gap: 7px; }
+.thought-step {
+  display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px; border-radius: 9px;
+  border: 1px solid var(--border-color); background: rgba(13, 16, 22, .45); position: relative;
+}
+.thought-idx {
+  flex: 0 0 auto; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 10.5px; color: var(--accent-light); border: 1px solid rgba(166, 191, 224, .35);
+}
+.thought-body { flex: 1; min-width: 0; }
+.thought-body .fact-text { font-size: 12.5px; }
+.thought-bar { height: 3px; margin-top: 5px; border-radius: 2px; background: rgba(166, 191, 224, .12); overflow: hidden; }
+.thought-fill { display: block; height: 100%; border-radius: 2px; background: var(--accent-gradient); }
+.thought-step .thought-more { width: 24px; height: 24px; font-size: 15px; flex: 0 0 auto; }
+.thought-alt { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; font-size: 11.5px; }
+.thought-alt .note-chip { max-width: 100%; overflow-wrap: anywhere; }
 .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+/* Развитие: ворота навыка и текст потока консилиума. */
+.selfdev-gates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.gate {
+  font-size: 11px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--border-color); color: var(--text-muted);
+}
+.gate.ok { color: var(--success-color); border-color: rgba(48, 209, 88, .35); }
+.gate.bad { color: var(--warning-color); border-color: rgba(255, 159, 10, .35); }
+.consensus-text { white-space: pre-wrap; }
 .stat {
   padding: 9px 10px; border-radius: 10px; border: 1px solid var(--border-color);
   background: rgba(26, 28, 33, .62);

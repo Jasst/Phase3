@@ -280,6 +280,23 @@ def test_think_endpoint_starts_impulse_and_feeds_graph(running):
     assert any(e.get("activation", 0) > 0 for e in graph["edges"])
 
 
+def test_search_endpoint_can_return_thought_path(running):
+    app, port = running
+    text = "Маша любит кота. Кот лежит на коврике."
+    status, doc = _json(port, "POST", "/api/memory/ingest", {"text": text, "recorded_at": T0})
+    assert status == 200
+    source = {"doc_id": doc["doc_id"], "span": [0, 1]}
+    app.memory.assert_triple("Маша", "любит", "кот", source=source)
+    app.memory.assert_triple("кот", "лежит_на", "коврик", source=source)
+
+    status, res = _json(port, "POST", "/api/memory/search", {
+        "query": "Маша", "goal": "коврик", "k": 5, "activate": True, "remember_thought": False})
+    assert status == 200
+    thought = res.get("thought") or {}
+    assert thought.get("path"), thought          # панель поиска получает путь, а не только факты
+    assert thought.get("thought_id") == ""       # но не пишет его в историю мыслей агента
+
+
 def test_bad_json_and_unknown_fact_return_proper_codes(running):
     app, port = running
     status, body = _json(port, "POST", "/api/memory/retract", {"fact_id": "f:none"})
@@ -388,3 +405,89 @@ def test_train_without_gpu_stack_is_clear_error(tmp_path):
         sleep.train("x.jsonl", str(tmp_path), str(tmp_path / "out"))
     with pytest.raises(sleep.SleepUnavailable):
         sleep.train("x.jsonl", "/нет/такой/папки", str(tmp_path / "out"))
+
+
+# ---------- selfdev: эпизоды, навыки (S), консилиум (M3) ----------
+
+def test_selfdev_summary_endpoint(running):
+    app, port = running
+    status, data = _json(port, "GET", "/api/selfdev/summary")
+    assert status == 200
+    assert "episodes" in data and "skills" in data
+    assert data["episodes"]["self_reinforcement_ratio"] == 0.0
+    assert set(data["skills"]["states"]) == {"candidate", "active", "deprecated"}
+
+
+def test_selfdev_signal_endpoint_rejects_model_self_reinforcement(running):
+    app, port = running
+    status, data = _json(port, "POST", "/api/selfdev/signal",
+                         {"skill": "no-such-skill", "ok": True, "source": "model"})
+    assert status == 200
+    # Самооценка модели отбрасывается до любых ворот — даже для несуществующего навыка.
+    assert data["skill"]["status"] == "ignored_self_signal"
+
+
+def test_consensus_endpoint_requires_question(running):
+    app, port = running
+    status, data = _json(port, "POST", "/api/consensus", {})
+    assert status == 400
+    assert "question" in data["error"]
+
+
+def test_consensus_endpoint_returns_three_streams(running):
+    app, port = running
+    status, data = _json(port, "POST", "/api/consensus", {"question": "что такое огонь?"})
+    assert status == 200
+    assert [s["role"] for s in data["samples"]] == ["advocate", "critic", "arbiter"]
+    assert data["chosen_index"] == 2
+    assert data["system_block"]
+    assert any("верификатор" in w for w in data["warnings"])
+
+
+def test_selfdev_promote_and_demote_endpoints(running, tmp_path):
+    app, port = running
+    from pulsenet.workspace import Workspace
+    app.workspace = Workspace(str(tmp_path / "ws"))
+    app._selfdev.clear()
+    _store, ledger = app.selfdev_for("local_user")
+    name = ledger.observe({"title": "Deploy nginx check", "trigger": "deploy nginx check procedure",
+                           "body": "1. docker ps"})["name"]
+    for source in ("user", "tests", "tools"):
+        ledger.signal(name, True, source)
+
+    # без имени навыка — 400
+    status, data = _json(port, "POST", "/api/selfdev/promote", {})
+    assert status == 400
+
+    # неизвестный навык — не падение, а статус
+    status, data = _json(port, "POST", "/api/selfdev/promote", {"skill": "nope"})
+    assert status == 200 and data["status"] == "unknown"
+
+    status, data = _json(port, "POST", "/api/selfdev/promote", {"skill": name})
+    assert status == 200 and data["status"] == "promoted", data
+
+    status, data = _json(port, "GET", "/api/selfdev/summary")
+    assert data["skills"]["states"]["active"] == 1
+
+    status, data = _json(port, "POST", "/api/selfdev/demote", {"skill": name, "reason": "тест"})
+    assert status == 200 and data["status"] == "deprecated"
+
+    status, data = _json(port, "GET", "/api/selfdev/summary")
+    assert data["skills"]["states"]["active"] == 0
+    assert data["skills"]["states"]["deprecated"] == 1
+
+
+def test_selfdev_promote_endpoint_keeps_server_side_gates(running, tmp_path):
+    app, port = running
+    from pulsenet.workspace import Workspace
+    app.workspace = Workspace(str(tmp_path / "ws"))
+    app._selfdev.clear()
+    _store, ledger = app.selfdev_for("local_user")
+    name = ledger.observe({"title": "Deploy nginx check", "trigger": "deploy nginx check procedure",
+                           "body": "1. docker ps"})["name"]
+    # только самооценка модели — не пройти ворота, даже через API
+    for _ in range(5):
+        ledger.signal(name, True, "model")
+    status, data = _json(port, "POST", "/api/selfdev/promote", {"skill": name})
+    assert status == 200 and data["status"] == "blocked"
+    assert "strong_success" in data["failed"]

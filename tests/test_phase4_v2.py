@@ -223,6 +223,38 @@ def test_budget_pruned_facts_become_open_questions(tmp_path):
     assert any(mem._fact_text(by_id[fid]) in th.open_questions for fid in ids.values())
 
 
+def test_open_question_fact_requires_source_and_confidence(tmp_path):
+    """Шум из шареной памяти не становится открытым вопросом."""
+    from dataclasses import replace
+    from pulsenet.triplex.activation import _open_question_fact
+
+    mem, ids, _ = _memory(tmp_path)
+    fact = mem.journal.facts[ids["Алиса работает в Lab"]]
+    assert _open_question_fact(fact, 0.7) is fact
+    assert _open_question_fact(replace(fact, source={}), 0.7) is None
+    assert _open_question_fact(replace(fact, source={"doc_id": ""}), 0.7) is None
+    assert _open_question_fact(replace(fact, confidence=0.69), 0.7) is None
+    assert _open_question_fact(replace(fact, retracted=True), 0.7) is None
+
+
+def test_recall_filters_unrelated_open_questions_and_respects_limit(tmp_path):
+    mem, _, doc_id = _memory(tmp_path)
+    src = {"doc_id": doc_id, "span": [0, 10]}
+    mem.assert_triple("Алиса", "знает", "секрет", source=src, confidence=0.5)
+    mem.assert_triple("Оральный Секс", "способ_увидеть", "мужчина беззащитным", source=src)
+
+    out = mem.recall("Алиса", activate=True, goal="работа",
+                     open_questions_limit=5, min_confidence=0.7)
+    questions = out["thought"]["open_questions"]
+    assert len(questions) <= 5
+    assert len(questions) == len({q.lower() for q in questions})
+    assert all("Оральный" not in q and "секрет" not in q for q in questions)
+
+    zero = mem.recall("Алиса", activate=True, goal="работа", open_questions_limit=0)
+    assert zero["thought"]["open_questions"] == []
+    assert mem.thoughts.get(zero["thought"]["thought_id"])["open_questions"] == []
+
+
 def test_impulses_distill_only_confirmed_paths_and_respect_scope(tmp_path):
     """Автономные мысли: повтор принятого пути становится кандидатом в скилл."""
     mem, ids, _ = _memory(tmp_path)

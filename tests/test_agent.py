@@ -143,6 +143,16 @@ def test_web_tools_absent_when_web_disabled():
     assert "web_search" in t.available(web=True, memory=False)
 
 
+def test_mcp_memory_tools_listed_right_after_local_memory():
+    t = ChatTools(recall=lambda q, k: {}, remember=lambda x: {},
+                  mcp_call=lambda *a: {}, mcp_specs={"triplex_search": {"parameters": {}},
+                                                       "activity_recent": {"parameters": {}}})
+    names = t.available(web=False, memory=True)
+    assert names[:2] == ["memory_search", "memory_remember"]
+    assert names[2] == "triplex_search"
+    assert "activity_recent" in names
+
+
 def test_web_search_numbers_sources_across_calls():
     web = FakeWeb()
     t = _tools(web=web)
@@ -174,15 +184,16 @@ def test_tool_errors_become_results_not_exceptions():
 
 def test_memory_search_formats_facts_for_model():
     t = _tools(recall=lambda q, k: {"status": "ok", "chunks": [], "facts": [
-        {"text": "Нел — разработчик", "confidence": 0.9}]})
+        {"fact_id": "f:abc123", "text": "Нел — разработчик", "confidence": 0.9}]})
     out = t.run("memory_search", {"query": "кто я"})
     assert out.ok and "Нел — разработчик" in out.text and "Факты:" in out.text
+    assert "f:abc123" in out.text                    # id нужен для memory_feedback
 
 
 def test_memory_search_gives_thought_path_to_model():
     t = _tools(recall=lambda q, k: {"status": "ok", "facts": [], "chunks": [],
-        "thought": {"status": "ok", "goal": "коврик", "path_length": 1, "path": [{
-            "text": "кот лежит на коврике", "relation": "лежит_на",
+        "thought": {"status": "ok", "goal": "коврик", "thought_id": "th42", "path_length": 1, "path": [{
+            "fact_id": "f:cat1", "text": "кот лежит на коврике", "relation": "лежит_на",
             "activation": 0.33, "source": {"doc_id": "d:7c1c"}}]}})
     out = t.run("memory_search", {"query": "кот"})
     assert out.ok
@@ -190,6 +201,24 @@ def test_memory_search_gives_thought_path_to_model():
     assert "кот лежит на коврике" in out.text
     assert "активация 0.33" in out.text
     assert "d:7c1c" in out.text
+    assert "f:cat1" in out.text and "thought_id: th42" in out.text
+
+
+def test_memory_feedback_falls_back_to_last_thought():
+    seen = {}
+
+    class Memory:
+        def feedback(self, **kw):
+            seen.update(kw)
+            return {"status": "ok"}
+
+    recall = lambda q, k: {"status": "ok", "facts": [], "chunks": [],
+        "thought": {"status": "ok", "thought_id": "th7", "path": [
+            {"fact_id": "f:a", "text": "a", "activation": 0.2}]}}
+    t = ChatTools(recall=recall, remember=lambda x: {}, memory=Memory())
+    t.run("memory_search", {"query": "a"})
+    out = t.run("memory_feedback", {"valence": -1})
+    assert out.ok and seen["thought_id"] == "th7" and seen["fact_ids"] == ["f:a"]
 
 
 # ---------- агентный цикл в App ----------

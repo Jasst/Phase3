@@ -318,7 +318,7 @@ def test_filter_hides_xml_style_call_for_any_chunking():
 
 def test_xml_style_call_runs_tool_and_hides_markup(tmp_path):
     app = _app(tmp_path, [["<memory_search>люблю</memory_search>"], ["Ответ по памяти."]])
-    app._tool_recall = lambda q, k: {"facts": [{"text": "любит чай", "confidence": 1}], "chunks": []}
+    app._tool_recall = lambda q, k, **kw: {"facts": [{"text": "любит чай", "confidence": 1}], "chunks": []}
     answer, trace = _run(app)
     assert answer == "Ответ по памяти."              # тег не попал в видимый ответ
     assert len(app.backend.seen) == 2                # лишнего раунда на «повтори формат» нет

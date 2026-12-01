@@ -32,7 +32,7 @@ from .docstore import DocStore
 from .encoder import HashEncoder
 from .index import LSHIndex, VectorIndex, rrf
 from .journal import ConflictError, Fact, FactJournal
-from .noise import is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
+from .noise import fact_gate_reason, is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
 from .thoughts import ThoughtLog, ThoughtState, plan_budget, split_goal
 
 LINK_HI = 0.85       # A2: cos ≥ 0.85 → link
@@ -72,9 +72,33 @@ def _tokens(text: str) -> List[str]:
 
 
 def _lex_overlap(a: str, b: str) -> float:
-    """Покрытие токенами меньшего из двух имён: страховка от ложного link по косинусу."""
+    """Покрытие токенами меньшего имени, но не путать фразу с её коротким токеном.
+
+    Знаменатель `min` сам по себе опасен: «работу …, triplex_check» имеет покрытие 1.0
+    относительно сущности «triplex_check» и линкуется к ней по mid-cosine, хотя это
+    упоминание сущности внутри фразы, а не то же имя. Если меньший набор — строгое
+    подмножество большего и больший более чем вдвое длиннее, считаем, что имён нет.
+    Точные алиасы этот путь не трогает — они связываются через `triplex_link`.
+    """
     ta, tb = set(_tokens(a)), set(_tokens(b))
-    return len(ta & tb) / min(len(ta), len(tb)) if ta and tb else 0.0
+    if not ta or not tb:
+        return 0.0
+    smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    if len(larger) > 2 * len(smaller) and smaller < larger:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
+
+
+def _question_relevant(text: str, query: str, goal: str = "") -> bool:
+    """Открытый вопрос обязан пересекаться с запросом или целью — иначе это шум."""
+    qtok = set(_tokens(query))
+    gtok = set(_tokens(goal))
+    ttok = set(_tokens(text))
+    if not ttok:
+        return False
+    if not qtok and not gtok:
+        return True
+    return bool(ttok & qtok) or bool(ttok & gtok)
 
 
 def _same_version(a: str, b: str) -> bool:
@@ -426,6 +450,13 @@ class TriplexMemory:
                     out["relations_proposed"].append(rel)
                 functional = self.relations[rel]["functional"]
                 conf = f["conf"] * CONF_PRIOR * min(s_cf, o_cf)
+                gate = fact_gate_reason(f["s"], rel, f["o"], conf)
+                if gate:
+                    out["dropped"].append({"reason": "gate:" + gate,
+                                           "fact": {"s": f["s"], "r": rel, "o": f["o"], "conf": round(conf, 4)}})
+                    out["facts"].append({"status": "rejected_gate", "reason": gate,
+                                         "fact": {"s": f["s"], "r": rel, "o": f["o"]}})
+                    continue
                 try:
                     fact = self.journal.assert_fact(s_id, rel, o_id, source={"doc_id": doc.doc_id, "span": span},
                                                     valid_from=valid_from, confidence=conf,
@@ -476,7 +507,8 @@ class TriplexMemory:
                budget_facts_chars: int = 3200, budget_chunks_chars: int = 1600,
                activate: bool = False, goal: str = "", steps: int = 3,
                scope: str = "", remember_thought: bool = True, adaptive: bool = True,
-               parent_thought_id: Optional[str] = None) -> dict:
+               parent_thought_id: Optional[str] = None,
+               open_questions_limit: int = 5, min_confidence: float = 0.7) -> dict:
         with self._lock:
             as_of = as_of or _now()
             t = _dt(as_of)
@@ -538,6 +570,7 @@ class TriplexMemory:
                     self, seeds, live, by_id, qv, cue_vecs,
                     t, query, goal=goal, steps=budget["steps"], top_k=budget["top_k"],
                     fanout=budget["fanout"], beam=budget["beam"],
+                    min_confidence=min_confidence,
                 )
                 path_w = dict(thought.activation)
                 candidates = list(dict.fromkeys(
@@ -548,6 +581,20 @@ class TriplexMemory:
                     thought, thought_id=tid, scope=scope,
                     parent_thought_id=parent_thought_id, subgoals=subs)
                 thought_meta = state.to_dict(self)
+                # Показываем только вопросы, привязанные к текущему запросу/цели.
+                # В activate=False мысль не строится — filtering нечего.
+                questions = thought_meta.get("open_questions") or []
+                seen_q, shown_q = set(), []
+                for q in questions:
+                    key = q.strip().lower()
+                    if not key or key in seen_q:
+                        continue
+                    if not _question_relevant(q, query, " ".join(subs)):
+                        continue
+                    seen_q.add(key)
+                    shown_q.append(q)
+                thought_meta["open_questions"] = shown_q[:max(0, int(open_questions_limit))]
+                state.open_questions = thought_meta["open_questions"]
                 if remember_thought:
                     self.thoughts.append(state)
                     self._thoughts[scope] = {"thought": thought_meta, "at": time.monotonic()}
@@ -763,7 +810,9 @@ class TriplexMemory:
                 if c not in conflicts:
                     conflicts.append(c)
             for q in (th.open_questions or []):
-                if q not in open_questions:
+                if not q or not _question_relevant(q, query, goal):
+                    continue
+                if q.lower() not in {x.lower() for x in open_questions}:
                     open_questions.append(q)
         # нормализуем и выбираем лучший путь
         merged_paths.sort(key=lambda p: (-float(p.get("score", 0.0)), len(p.get("ids") or [])))
@@ -812,7 +861,7 @@ class TriplexMemory:
             "mode": "orchestrated",
             "paths": uniq_paths[:6],
             "alternatives": uniq_paths[1:6],
-            "open_questions": open_questions[:10],
+            "open_questions": open_questions[:5],
             "conflicts": conflicts[:10],
             "path": [line(fid) for fid in primary],
             "facts": [line(fid) for fid, _ in ranked],
@@ -832,7 +881,7 @@ class TriplexMemory:
                                  query=query, goal=goal, subgoals=subgoals, mode="orchestrated",
                                  status=status, activation=dict(merged_act), path=list(primary),
                                  paths=uniq_paths[:6], alternatives=uniq_paths[1:6],
-                                 open_questions=open_questions[:10], conflicts=conflicts[:10],
+                                 open_questions=open_questions[:5], conflicts=conflicts[:10],
                                  steps=thought["steps"], streams=stream_meta)
             self.thoughts.append(state)
         except Exception:
@@ -1023,6 +1072,16 @@ class TriplexMemory:
             rel, how = self.normalize_relation(r)
             functional = self.relations[rel]["functional"] or functional
             conf = confidence * min(s_cf, o_cf)
+            gate = fact_gate_reason(s_name, rel, o_name, conf)
+            if gate:
+                return {"status": "rejected_gate", "reason": gate, "confidence": round(conf, 4),
+                        "message": "факт не прошёл ворота: " + {
+                            "low_confidence": "низкая уверенность",
+                            "overlong_subject": "субъект похож на предложение, назовите сущность",
+                            "overlong_object": "объект похож на предложение, сократите до сущности",
+                            "self_loop": "субъект и объект совпадают",
+                            "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
+                        }.get(gate, gate)}
             if valid_from is None and source.get("doc_id") in self.docs.docs:
                 valid_from = self.docs.docs[source["doc_id"]].recorded_at
             try:
@@ -1046,6 +1105,19 @@ class TriplexMemory:
     def _fact_cos(self, fid: str, qv) -> float:
         pos = self.fact_index.pos.get(fid)
         return float(self.fact_index.mat[pos] @ qv) if pos is not None else 0.0
+
+    def fact_is_live(self, fid: str, at: Optional[str] = None) -> bool:
+        """Факт действует сейчас: не отозван, не закрыт supersede и не истёк valid_to."""
+        f = self.journal.facts.get(fid)
+        if f is None or f.retracted or f.invalid_at is not None:
+            return False
+        now = _dt(at) if at else _dt(_now())
+        return f.valid_to is None or _dt(f.valid_to) > now
+
+    def fact_text(self, fid: str) -> str:
+        """Актуальный текст факта по id; для неизвестного id — сам id."""
+        f = self.journal.facts.get(fid)
+        return self._fact_text(f) if f is not None else fid
 
     def retract(self, fact_id: str, at: Optional[str] = None) -> Fact:
         with self._lock:

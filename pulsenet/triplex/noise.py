@@ -68,3 +68,37 @@ def noise_reason(name: str, extra_names: Optional[Iterable[str]] = None) -> str:
 def is_noise_entity(name: str, extra_names: Optional[Iterable[str]] = None) -> bool:
     """True для имён, которые не должны стать сущностями графа."""
     return bool(noise_reason(name, extra_names))
+
+
+# ---------- ворота факта ----------
+# Фильтр сущностей ловит «ты» и обрывки, но не ловит мусор целиком: факт с
+# уверенностью 0.2 или с субъектом-предложением раньше записывался в журнал.
+# Ворота стоят ПЕРЕД записью факта и проверяют то, что можно проверить без модели.
+
+MIN_FACT_CONFIDENCE = 0.35   # ниже — экстракция сама сомневается, в граф не пишем
+MAX_SUBJECT_CHARS = 60       # имя сущности, а не предложение
+MAX_OBJECT_CHARS = 100
+
+
+def fact_gate_reason(s: str, r: str, o: str, confidence: Optional[float], *,
+                     min_confidence: float = MIN_FACT_CONFIDENCE) -> str:
+    """Причина отказа в записи факта или '' (пропустить).
+
+    Коды: low_confidence | empty_relation | empty_entity | self_loop |
+    overlong_subject | overlong_object.
+    """
+    if confidence is not None and float(confidence) < float(min_confidence):
+        return "low_confidence"
+    if not (r or "").strip():
+        return "empty_relation"
+    s_n = " ".join((s or "").lower().split())
+    o_n = " ".join((o or "").lower().split())
+    if not s_n or not o_n:
+        return "empty_entity"
+    if s_n == o_n:
+        return "self_loop"
+    if len(s_n) > MAX_SUBJECT_CHARS:
+        return "overlong_subject"
+    if len(o_n) > MAX_OBJECT_CHARS:
+        return "overlong_object"
+    return ""

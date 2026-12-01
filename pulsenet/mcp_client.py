@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import time
 from typing import Any, Dict, List, Optional
@@ -97,12 +98,25 @@ class MCPClient:
         # таймаут каждый. В одном ходе агента таких вызовов бывает несколько.
         self.cooldown = max(0.0, float(cooldown))
         self._down_until = 0.0
+        # Один MCP-клиент, но ключ выбирается для каждого вызова и пользователя.
+        # ContextVar предотвращает утечку ключа между конкурентными потоками чата.
+        self._request_token = contextvars.ContextVar("mcp_request_token", default=None)
+
+    def set_token(self, token: str):
+        """Установить ключ текущего контекста; возвращает reset-токен."""
+        return self._request_token.set((token or "").strip())
+
+    def reset_token(self, reset) -> None:
+        self._request_token.reset(reset)
+
+    def _token(self) -> str:
+        return self._request_token.get() or self.token
 
     def _session(self):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
-        if not self.token:
-            raise MemoryUnavailable("не задан PULSENET_CHAT_MCP_TOKEN (см. .env.example)")
+        if not self._token():
+            raise MemoryUnavailable("не задан MCP-ключ пользователя/PULSENET_CHAT_MCP_TOKEN (см. .env.example)")
         return ClientSession, streamablehttp_client
 
     def _check_cooldown(self) -> None:
@@ -121,9 +135,11 @@ class MCPClient:
         ClientSession, streamablehttp_client = self._session()
         self._check_cooldown()
 
+        token = self._token()
+
         async def run():
             async with streamablehttp_client(self.url,
-                                             headers={"Authorization": f"Bearer {self.token}"}) as (r, w, _):
+                                             headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
                 async with ClientSession(r, w) as sess:
                     await sess.initialize()
                     res = await sess.list_tools()
@@ -144,9 +160,11 @@ class MCPClient:
         ClientSession, streamablehttp_client = self._session()
         self._check_cooldown()
 
+        token = self._token()
+
         async def run():
             async with streamablehttp_client(self.url,
-                                             headers={"Authorization": f"Bearer {self.token}"}) as (r, w, _):
+                                             headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
                 async with ClientSession(r, w) as sess:
                     await sess.initialize()
                     return await sess.call_tool(tool, args or {})

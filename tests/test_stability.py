@@ -65,6 +65,28 @@ def test_short_and_trivial_messages_are_not_queued(tmp_path):
     assert app._index_q.qsize() == 1                 # факт сохраняется, служебное — нет
 
 
+def test_mcp_key_is_selected_per_user_without_sharing_memory_scope(tmp_path):
+    app = _app(tmp_path, [], env={
+        "PULSENET_CHAT_MCP_TOKEN": "fallback-key",
+        "PULSENET_CHAT_MCP_TOKENS": "u1=key-one;u2=key-two",
+    })
+    assert app._mcp_token_for_uid("u1") == "key-one"
+    assert app._mcp_token_for_uid("u2") == "key-two"
+    assert app._mcp_token_for_uid("u3") == "fallback-key"
+    first = app._mcp.set_token(app._mcp_token_for_uid("u1"))
+    assert app._mcp._token() == "key-one"
+    app._mcp.reset_token(first)
+    assert app._mcp._token() == "fallback-key"
+
+
+def test_index_deduplication_is_per_user(tmp_path):
+    app = _app(tmp_path, [])
+    app.index_async("Я работаю над BiChat каждый день.", "c1", uid="u1")
+    app.index_async("Я работаю над BiChat каждый день.", "c1", uid="u1")
+    app.index_async("Я работаю над BiChat каждый день.", "c1", uid="u2")
+    assert app._index_q.qsize() == 2
+
+
 def test_duplicate_message_in_same_chat_is_skipped(tmp_path):
     app = _app(tmp_path, [])
     app.index_async("Я работаю над BiChat каждый день.", "c1")

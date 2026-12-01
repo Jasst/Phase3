@@ -173,6 +173,18 @@ class TokenStore:
             self._db.commit()
             return cur.rowcount
 
+    def revoke_token(self, user_id: str, fingerprint: str) -> int:
+        """Отозвать один ключ по fingerprint из list_tokens; owner-token из env не трогает."""
+        fp = (fingerprint or "").strip().lower()
+        if not fp:
+            return 0
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE tokens SET revoked=? WHERE user_id=? AND revoked IS NULL AND substr(hash,1,?)=?",
+                (time.time(), user_id, len(fp), fp))
+            self._db.commit()
+            return cur.rowcount
+
 
 class BearerAuthMiddleware:
     """ASGI-обёртка над /mcp: без валидного токена — 401, до MCP-кода запрос не доходит.

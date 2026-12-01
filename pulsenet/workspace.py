@@ -140,7 +140,9 @@ class Workspace:
         if not self.skills_write:
             raise WorkspaceError("запись навыков отключена (AGENT_SKILLS_WRITE=0).")
 
-    def skill_list(self) -> List[dict]:
+    def skill_list(self, include_inactive: bool = False) -> List[dict]:
+        """Список навыков. По умолчанию только active: deprecated не попадает ни в
+        каталог, ни в skill_match, но остаётся на диске для аудита и отката."""
         out = []
         if not os.path.isdir(self.skills_dir):
             return out
@@ -149,8 +151,11 @@ class Workspace:
             if not (SLUG_RE.match(name) and os.path.isfile(path)):
                 continue
             meta, _ = parse_front(_read(path))
+            status = str(meta.get("status") or "active")
+            if status != "active" and not include_inactive:
+                continue
             out.append({"name": name, "description": meta.get("description", ""),
-                        "updated": meta.get("updated", "")})
+                        "updated": meta.get("updated", ""), "status": status})
         return out
 
     def skill_read(self, name: str) -> dict:
@@ -159,7 +164,22 @@ class Workspace:
             raise WorkspaceError(f"навык «{name}» не найден. Сначала skill_list.")
         meta, body = parse_front(_read(path))
         return {"name": name, "description": meta.get("description", ""), "body": body,
-                "updated": meta.get("updated", "")}
+                "updated": meta.get("updated", ""),
+                "status": str(meta.get("status") or "active")}
+
+    def set_skill_status(self, name: str, status: str) -> dict:
+        """Пометить навык: active | deprecated | draft. Файл не удаляется."""
+        if status not in ("active", "draft", "deprecated"):
+            raise WorkspaceError("status: active | draft | deprecated")
+        path = self._skill_file(name)
+        if not os.path.isfile(path):
+            raise WorkspaceError(f"навык «{name}» не найден.")
+        with self._lock:
+            meta, body = parse_front(_read(path))
+            meta["status"] = status
+            meta["updated"] = _now()
+            _write(path, render_front(meta, body))
+        return {"status": status, "name": name}
 
     def skill_write(self, name: str, description: str, body: str) -> dict:
         """Создать или заменить навык целиком. Прежняя версия уходит в .history/."""
@@ -171,9 +191,13 @@ class Workspace:
         text = _check_body(body, self.max_skill, "тело навыка")
         with self._lock:
             created = not os.path.isfile(path)
+            meta = {"name": name, "description": desc, "updated": _now()}
             if not created:
                 self._snapshot(name, path)
-            _write(path, render_front({"name": name, "description": desc, "updated": _now()}, text))
+                prev = parse_front(_read(path))[0]
+                if prev.get("status"):
+                    meta["status"] = prev["status"]      # deprecated не воскресает от перезаписи
+            _write(path, render_front(meta, text))
         return {"status": "created" if created else "updated", "name": name}
 
     def skill_patch(self, name: str, old: str, new: str) -> dict:

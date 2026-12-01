@@ -126,14 +126,21 @@ def test_code_sandbox_blocks_traversal_and_secrets():
     outside = os.path.join(d, "outside.py")
     open(outside, "w").write("secret")
     ca = CodeAccess(parse_roots(f"proj={root}"), allowed_users={"owner"})
-    assert ca.read("alice", "proj", "src/a.py")["status"] == "error"  # не в списке
-    assert ca.read("owner", "proj", "src/a.py")["status"] == "ok"
-    assert ca.read("owner", "proj", "../outside.py")["status"] == "error"
-    assert ca.read("owner", "proj", ".env")["status"] == "error"
-    s = ca.search("owner", "proj", "print")
+    assert ca.glob_read("alice", "**/*")["status"] == "error"  # не в списке
+    ok = ca.glob_read("owner", "proj/src/*.py", content=True)
+    assert ok["status"] == "ok"
+    item = ok["files"][0]
+    assert item["path"].replace("\\", "/") == "src/a.py"
+    assert item["abs_path"].replace("\\", "/").endswith("src/a.py")
+    assert item["sha256"] and item["from"] == 1 and "print" in item["text"]
+    assert ca.glob_read("owner", "proj/../outside.py")["files"] == []
+    assert ca.glob_read("owner", "proj/.env")["files"] == []
+    assert ca.glob_read("owner", "/etc/passwd")["status"] == "error"
+    assert ca.glob_read("owner", "other/**/*")["files"] == []
+    s = ca.audit("owner", "print", glob="proj/**/*.py")
     assert s["hits"] and s["hits"][0]["path"].replace("\\", "/") == "src/a.py"
-    assert "доступны" in ca.read("owner", "other", "src/a.py")["message"]
-    assert "CODE_ROOTS" in CodeAccess({}, {"owner"}).read("owner", "proj", "x")["message"]
+    assert s["hits"][0]["sha256"] and s["audit"]["files_scanned"] == 1
+    assert "CODE_ROOTS" in CodeAccess({}, {"owner"}).glob_read("owner", "**/*")["message"]
 
 
 # ---------- SSRF ----------
@@ -200,13 +207,21 @@ def test_end_to_end_over_http():
         import httpx
         assert httpx.post(url, json={}, headers={"Content-Type": "application/json"}).status_code == 401
         names = asyncio.run(tools(alice_tok))
-        for expected in ("triplex_ingest", "triplex_search", "identity_propose", "core_get", "web_search"):
+        for expected in ("triplex_ingest", "triplex_search", "triplex_task_begin", "triplex_task_end",
+                         "identity_propose", "core_get", "web_search"):
             assert expected in names
         ing = asyncio.run(call("OWNERTOKEN", "triplex_ingest", {"text": "Проект использует Python 3.12"}))
         assert ing.get("doc_id")
         assert {"triplex_consolidate", "triplex_check"} <= names
         cons = asyncio.run(call("OWNERTOKEN", "triplex_consolidate", {}))
         assert cons.get("status") and "train-sleep" in cons.get("training", "")
+        # замкнутый цикл задачи: begin → end → check; без внешнего факта ничего не публикует
+        begun = asyncio.run(call("OWNERTOKEN", "triplex_task_begin", {"query": "какой python", "goal": "test"}))
+        assert begun["task_id"] and begun["status"] == "ok"
+        ended = asyncio.run(call("OWNERTOKEN", "triplex_task_end", {
+            "task_id": begun["task_id"], "thought_id": begun.get("thought_id"),
+            "outcome": "success", "signal": "test", "verified": True}))
+        assert ended["status"] == "ok" and ended["check"]["ok"] and ended["asserted"] == []
         # Алиса не видит память владельца
         found = asyncio.run(call(alice_tok, "triplex_search", {"query": "Python"}))
         assert found["facts"] == [] and found["chunks"] == []
@@ -217,7 +232,7 @@ def test_end_to_end_over_http():
         denied = asyncio.run(call(alice_tok, "core_propose", {"content": "Я стараюсь быть полезным и честным."}))
         assert denied["status"] == "error"
         # код закрыт по умолчанию
-        assert asyncio.run(call(alice_tok, "code_list", {"root": "x"}))["status"] == "error"
+        assert asyncio.run(call(alice_tok, "code_glob", {"pattern": "**/*"}))["status"] == "error"
     finally:
         srv.should_exit = True
 
