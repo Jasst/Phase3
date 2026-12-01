@@ -1,6 +1,6 @@
-# pulsenet-unified: 35 инструментов
+# pulsenet-unified: инструменты
 
-Источник — `pulsenet/unified_mcp/server.py` и живой `tools/list`. Если подпись здесь расходится с `tools/list`, доверяйте `tools/list`.
+Источник — `pulsenet/unified_mcp/server.py` и живой `tools/list`. Число инструментов не фиксируем: оно меняется. Если подпись здесь расходится с `tools/list`, доверяйте `tools/list`.
 
 ## Память (`triplex_*`)
 
@@ -26,6 +26,10 @@
 | `triplex_check` | без аргументов |
 | `triplex_consolidate` | сухой прогон отбора фактов; обучение отдельно: `python -m pulsenet train-sleep` |
 | `triplex_graph` | `max_edges=200` |
+| `triplex_impulses` | `limit=5` (1–20), `min_count=1` (1–10); кандидаты с `freshness` (доля живых строк), `stale_rows`, `path_texts` (текущие тексты фактов пути), `score` (затухание 7 дней), `kind` (`skill_candidate` только при `freshness == 1.0`) |
+| `triplex_distill` | перенос в глобальную память; `dry_run=true` по умолчанию |
+
+Ворота фактов: `triplex_ingest` и `triplex_assert` возвращают `rejected_gate` с `reason` (`low_confidence`, `overlong_subject`, `overlong_object`, `self_loop`, `empty_relation`, `empty_entity`) при отказе.
 
 `span` — всегда два целых числа: позиция начала и конца подстроки в тексте, сохранённом `triplex_ingest`. Объект `{source: ...}` передавать нельзя.
 

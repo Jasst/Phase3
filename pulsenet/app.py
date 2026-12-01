@@ -580,7 +580,9 @@ class App:
                     return list(res.get("candidates") or [])
                 return list(res or [])
             if hasattr(mem, "thoughts"):              # локальный режим
-                return list(mem.thoughts.impulse_candidates(limit, min_count=2))
+                return list(mem.thoughts.impulse_candidates(
+                    limit, min_count=2, is_live=getattr(mem, "fact_is_live", None),
+                    describe=getattr(mem, "fact_text", None)))
         except Exception as exc:                      # noqa: BLE001 — импульсы не должны ломать ход
             self.log_error("импульсы", exc)
         return []
@@ -617,6 +619,8 @@ class App:
                 self._impulse_next = time.monotonic() + 120.0
                 for impulse in self._memory_impulses(3):
                     ledger.observe(impulse, episode_id)
+                # Виток самоулучшения: продвигает только то, что прошло ворота на реальных применениях.
+                ledger.cycle([])
             return episode_id
         except Exception as exc:                      # noqa: BLE001 — журнал не должен ломать ответ
             self.log_error("эпизод", exc)

@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 from .episodes import SOURCE_WEIGHT
 
@@ -95,6 +95,8 @@ class SkillRecord:
     thoughts: List[str] = field(default_factory=list)
     open_questions: List[str] = field(default_factory=list)
     reason: str = ""
+    lessons: List[str] = field(default_factory=list)   # причины неудач из signal(ok=False)
+    pending: Optional[dict] = None                     # предложенная новая версия тела
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -228,6 +230,8 @@ class SkillLedger:
                 rec.failure += weight
                 rec.streak_fail += 1
             rec.reason = str(note)[:300] if not ok else ""
+            if not ok and str(note).strip():
+                rec.lessons = list(dict.fromkeys(rec.lessons + [str(note).strip()[:200]]))[-10:]
             skills[name] = rec
             self._save(skills)
         return {"status": "recorded", "name": name, "runs": rec.runs,
@@ -326,6 +330,142 @@ class SkillLedger:
                 out.append(self.demote(rec.name, "регрессия на eval"))
         return out
 
+    # ---------- пересмотр и самоулучшение ----------
+
+    def revise(self, name: str, body: str, description: str = "", reason: str = "") -> dict:
+        """Предложить новую версию тела. Текущая версия продолжает работать.
+
+        Новая версия проверяется только на применениях, которые пришли ПОСЛЕ пересмотра
+        (счётчики запоминаются в ``pending.base``), и продвигается теми же воротами.
+        """
+        body = str(body or "").strip()[:12000]
+        if len(body) < 20:
+            return {"status": "rejected", "name": name, "reason": "body_too_short"}
+        with self._lock:
+            skills = self._load()
+            rec = skills.get(name)
+            if rec is None:
+                return {"status": "unknown", "name": name}
+            if rec.state == "deprecated":
+                return {"status": "blocked", "name": name, "reason": "deprecated"}
+            rec.pending = {
+                "body": body,
+                "description": (str(description).strip() or rec.description)[:300],
+                "reason": str(reason or "").strip()[:300],
+                "created": _now(),
+                "lessons_seen": list(rec.lessons),
+                "base": {"runs": rec.runs, "success": rec.success, "failure": rec.failure,
+                         "strong_success": rec.strong_success},
+            }
+            rec.updated = _now()
+            skills[name] = rec
+            self._save(skills)
+        return {"status": "revision_pending", "name": name, "since": rec.pending["created"],
+                "lessons": len(rec.lessons)}
+
+    def discard_pending(self, name: str) -> dict:
+        with self._lock:
+            skills = self._load()
+            rec = skills.get(name)
+            if rec is None:
+                return {"status": "unknown", "name": name}
+            rec.pending = None
+            rec.updated = _now()
+            skills[name] = rec
+            self._save(skills)
+        return {"status": "discarded", "name": name}
+
+    @staticmethod
+    def _pending_view(rec: SkillRecord) -> SkillRecord:
+        """Счётчики только по применениям после пересмотра: ворота смотрят на новую версию."""
+        base = dict((rec.pending or {}).get("base") or {})
+        return SkillRecord(
+            name=rec.name,
+            runs=rec.runs - int(base.get("runs", 0)),
+            success=rec.success - float(base.get("success", 0.0)),
+            failure=rec.failure - float(base.get("failure", 0.0)),
+            strong_success=rec.strong_success - float(base.get("strong_success", 0.0)),
+            streak_fail=rec.streak_fail,
+        )
+
+    def promote_pending(self, name: str, eval_fn: Optional[Callable[[SkillRecord], dict]] = None) -> dict:
+        """Продвинуть предложенную версию. До прохождения ворот активная версия не меняется."""
+        with self._lock:
+            skills = self._load()
+            rec = skills.get(name)
+            if rec is None:
+                return {"status": "unknown", "name": name}
+            if not rec.pending:
+                return {"status": "no_pending", "name": name}
+            if rec.state == "deprecated":
+                return {"status": "blocked", "name": name, "reason": "deprecated"}
+            view = self._pending_view(rec)
+            checks = self.gates(view)
+            blocked = [k for k, v in checks.items() if not v["ok"]]
+            if blocked:
+                return {"status": "waiting", "name": name, "failed": blocked, "gates": checks}
+            try:
+                ev = (eval_fn or history_eval)(view)
+            except Exception as exc:                     # noqa: BLE001 — гейт не роняет цикл
+                return {"status": "blocked", "name": name, "reason": f"eval_error: {exc}"}
+            margin = float(ev.get("margin") or 0.0)
+            regressions = int(ev.get("regressions") or 0)
+            if margin < float(self.cfg["min_margin"]) or regressions > 0:
+                return {"status": "blocked", "name": name,
+                        "reason": f"eval: margin={margin}, regressions={regressions}",
+                        "eval": {"margin": margin, "regressions": regressions}}
+            new_body = rec.pending["body"]
+            new_desc = rec.pending["description"]
+            if self.workspace is not None:
+                try:
+                    self.workspace.skill_write(name, new_desc, new_body)
+                    set_status = getattr(self.workspace, "set_skill_status", None)
+                    if callable(set_status):
+                        set_status(name, "active")
+                except Exception as exc:                 # noqa: BLE001 — ошибка записи = не продвигаем
+                    return {"status": "blocked", "name": name, "reason": f"workspace: {exc}"}
+            rec.body = new_body
+            rec.description = new_desc
+            rec.state = "active"
+            rec.version += 1
+            rec.eval_margin = round(margin, 4)
+            rec.eval_source = str(ev.get("source") or "custom")
+            rec.eval_runs += 1
+            rec.pending = None
+            rec.reason = ""
+            rec.updated = _now()
+            skills[name] = rec
+            self._save(skills)
+            return {"status": "promoted_revision", "name": name, "version": rec.version,
+                    "eval": {"margin": margin, "regressions": regressions, "source": rec.eval_source}}
+
+    def cycle(self, impulses: Iterable[dict] = (), eval_fn: Optional[Callable[[SkillRecord], dict]] = None) -> dict:
+        """Один виток самоулучшения. Каждый шаг идёт через те же ворота, модель сама себя не подтверждает:
+
+        1. импульсы → кандидаты (только свежие `skill_candidate`);
+        2. кандидаты с пройденными воротами → active;
+        3. предложенные версии с пройденными воротами → active;
+        4. активные навыки с двумя провалами подряд → deprecated.
+        Виток ничего не публикует сверх того, что уже прошло ворота.
+        """
+        report = {"observed": [], "promoted": [], "revisions": [], "waiting": [], "demoted": []}
+        for imp in impulses:
+            if isinstance(imp, dict) and imp.get("kind") == "skill_candidate":
+                report["observed"].append(self.observe(imp))
+        for rec in list(self._load().values()):
+            if rec.state == "candidate" and not rec.pending:
+                res = self.promote(rec.name, eval_fn)
+                if res.get("status") == "promoted":
+                    report["promoted"].append(rec.name)
+            if rec.pending:
+                res = self.promote_pending(rec.name, eval_fn)
+                if res.get("status") == "promoted_revision":
+                    report["revisions"].append(rec.name)
+                elif res.get("status") == "waiting":
+                    report["waiting"].append(rec.name)
+        report["demoted"] = [r for r in self.auto_review() if r.get("status") == "deprecated"]
+        return report
+
     # ---------- сводка ----------
 
     def list(self, state: Optional[str] = None) -> List[dict]:
@@ -342,7 +482,8 @@ class SkillLedger:
             "total": len(items),
             "states": {s: sum(1 for r in items.values() if r.state == s) for s in SKILL_STATES},
             "active": [{"name": r.name, "version": r.version, "uses": r.uses,
-                        "success_rate": _rate(r), "eval": r.eval_margin}
+                        "success_rate": _rate(r), "eval": r.eval_margin,
+                        "pending_revision": bool(r.pending), "lessons": len(r.lessons)}
                        for r in items.values() if r.state == "active"],
             "candidates": [{"name": r.name, "runs": r.runs, "strong": r.strong_success,
                             "success_rate": _rate(r), "gates": self.gates(r)}

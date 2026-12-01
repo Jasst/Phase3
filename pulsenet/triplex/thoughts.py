@@ -23,7 +23,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 _GOAL_SPLIT = re.compile(r"\s+(?:и|но|а также|чтобы|затем|далее|;)\s+", re.UNICODE)
@@ -73,6 +73,36 @@ def plan_budget(live_count: int, goal: str = "", k_facts: int = 8, steps: int = 
         "beam": 3 if subs else 1,
         "subgoals": subs,
     }
+
+
+def _safe_live(is_live: Callable[[str], bool], fid: str) -> bool:
+    """Ошибка проверки = факт считается не живым: лучше пропустить импульс, чем протечь."""
+    try:
+        return bool(is_live(fid))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _safe_describe(describe: Callable[[str], str], fid: str) -> str:
+    try:
+        return str(describe(fid))
+    except Exception:  # noqa: BLE001
+        return fid
+
+
+def _recency_weight(row: dict, now: datetime, half_life_days: float) -> float:
+    """Вес подтверждения: 0.5 ** (возраст / полупериод). Нечитаемая дата → 1.0."""
+    if not half_life_days or half_life_days <= 0:
+        return 1.0
+    raw = str(row.get("updated_at") or row.get("created_at") or "")
+    try:
+        when = datetime.fromisoformat(raw)
+    except ValueError:
+        return 1.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    age_days = max(0.0, (now - when).total_seconds() / 86400.0)
+    return 0.5 ** (age_days / float(half_life_days))
 
 
 @dataclass
@@ -292,12 +322,27 @@ class ThoughtLog:
                     or any(needle in g.lower() for g in (r.get("subgoals") or []))]
         return [dict(r) for r in rows[:max(1, min(int(limit), 200))]]
 
-    def impulse_candidates(self, limit: int = 5, scope: str = "", min_count: int = 1) -> List[dict]:
+    def impulse_candidates(self, limit: int = 5, scope: str = "", min_count: int = 1, *,
+                           is_live: Optional[Callable[[str], bool]] = None,
+                           describe: Optional[Callable[[str], str]] = None,
+                           half_life_days: float = 7.0,
+                           now: Optional[datetime] = None) -> List[dict]:
         """Дистиллят импульсов: кандидаты в заметки/скиллы из журнала мыслей.
 
-        Детерминированная группировка по (цель, путь), без LLM и без фоновых записей.
-        Журнал — источник, агент сам решает, что публиковать; отсев по scope обязателен.
+        Группировка по (цель, путь), без LLM. Три свойства, которых раньше не было:
+
+        * актуальность — путь, в котором есть отозванный или закрытый факт
+          (``is_live`` → False), не даёт очков и подтверждений. Раньше такой
+          импульс продолжал тянуть удалённые факты: это и была «протечка»;
+        * свежесть веса — подтверждение теряет половину веса каждые
+          ``half_life_days``, чтобы старые рецепты не вытесняли свежие;
+        * актуальные данные — ``describe`` даёт текущий текст каждого факта пути,
+          а не снимок id на момент мысли (``path_texts``).
+
+        Скилл-кандидат требует полной актуальности пути (freshness == 1.0).
+        Журнал — источник, агент решает, что публиковать; отсев по scope обязателен.
         """
+        ref = now or datetime.now(timezone.utc)
         with self._lock:
             rows = [self._rows[tid] for tid in self._order if tid in self._rows]
         if scope:
@@ -320,38 +365,49 @@ class ThoughtLog:
                 "trigger": goal[:300],
                 "kind": "note",
                 "count": 0,
+                "stale_rows": 0,
                 "score": 0.0,
                 "path_ids": path[:12],
                 "open_questions": [],
                 "conflicts": [],
                 "thought_ids": [],
                 "outcomes": [],
+                "updated_at": "",
             })
+            if is_live is not None and not all(_safe_live(is_live, fid) for fid in path):
+                g["stale_rows"] += 1          # путь устарел: строка не считается подтверждением
+                continue
+            weight = _recency_weight(row, ref, half_life_days)
+            base = 1.0 if status == "accepted" else (0.4 if status in {"partial", "needs_source"} else 0.15)
             g["count"] += 1
+            g["score"] += base * weight
             g["thought_ids"].append(str(row.get("thought_id") or ""))
-            if status == "accepted":
-                g["score"] += 1.0
-            elif status in {"partial", "needs_source"}:
-                g["score"] += 0.4
-            else:
-                g["score"] += 0.15
             g["outcomes"].append(status or "unrated")
-            for field in ("open_questions", "conflicts"):
-                for text in (row.get(field) or [])[:4]:
-                    if text not in g[field] and len(g[field]) < 5:
-                        g[field].append(text)
+            ts = str(row.get("updated_at") or row.get("created_at") or "")
+            if ts > g["updated_at"]:
+                g["updated_at"] = ts
+            for field_name in ("open_questions", "conflicts"):
+                for text_ in (row.get(field_name) or [])[:4]:
+                    if text_ not in g[field_name] and len(g[field_name]) < 5:
+                        g[field_name].append(text_)
         out = []
         for g in groups.values():
             if g["count"] < max(1, int(min_count)):
                 continue
             g["thought_ids"] = list(dict.fromkeys(t for t in g["thought_ids"] if t))[:10]
-            # Повтор принятого пути — уже рецепт, кандидат в скилл. Одиночный
-            # дистиллят остаётся заметкой: правило без подтверждения не заводим.
-            g["kind"] = "skill_candidate" if g["count"] >= 2 and g["score"] >= 1.4 else "note"
+            total = g["count"] + g["stale_rows"]
+            g["freshness"] = round(g["count"] / total, 3) if total else 0.0
+            # Повтор принятого пути — кандидат в скилл; только на полностью актуальном пути.
+            g["kind"] = ("skill_candidate"
+                         if g["count"] >= 2 and g["score"] >= 1.4 and g["freshness"] == 1.0 else "note")
             g["score"] = round(g["score"], 3)
+            if describe is not None:
+                g["path_texts"] = [_safe_describe(describe, fid) for fid in g["path_ids"][:6]]
             g["body"] = "\n".join([
                 f"Цель: {g['trigger']}",
-                f"Путь: {' → '.join(g['path_ids'][:6])} (подтверждений: {g['count']})",
+                f"Путь: {' → '.join(g['path_ids'][:6])} (подтверждений: {g['count']}, "
+                f"устаревших строк: {g['stale_rows']})",
+                *([f"Текст: {t}" for t in g.get("path_texts", [])[:4]]),
                 f"Исходы: {', '.join(list(dict.fromkeys(g['outcomes']))[:4])}",
                 *([f"Открытый вопрос: {g['open_questions'][0]}"] if g["open_questions"] else []),
                 *([f"Конфликт: {g['conflicts'][0]}"] if g["conflicts"] else []),

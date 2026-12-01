@@ -715,7 +715,9 @@ class ChatTools:
                     return Outcome(False, _clip(str(result.get("message")), 180), label="Автономные мысли")
                 rows = result.get("candidates", []) if isinstance(result, dict) else result
             elif hasattr(mem, "thoughts"):        # локальный режим: тот же дистиллят из журнала
-                rows = mem.thoughts.impulse_candidates(limit, min_count=min_count)
+                rows = mem.thoughts.impulse_candidates(limit, min_count=min_count,
+                                                   is_live=getattr(mem, "fact_is_live", None),
+                                                   describe=getattr(mem, "fact_text", None))
             else:
                 return Outcome(False, "Журнал мыслей недоступен.", label="Автономные мысли")
         except Exception as exc:                  # noqa: BLE001 — ошибка памяти не роняет ход

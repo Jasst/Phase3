@@ -32,7 +32,7 @@ from .docstore import DocStore
 from .encoder import HashEncoder
 from .index import LSHIndex, VectorIndex, rrf
 from .journal import ConflictError, Fact, FactJournal
-from .noise import is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
+from .noise import fact_gate_reason, is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
 from .thoughts import ThoughtLog, ThoughtState, plan_budget, split_goal
 
 LINK_HI = 0.85       # A2: cos ≥ 0.85 → link
@@ -450,6 +450,13 @@ class TriplexMemory:
                     out["relations_proposed"].append(rel)
                 functional = self.relations[rel]["functional"]
                 conf = f["conf"] * CONF_PRIOR * min(s_cf, o_cf)
+                gate = fact_gate_reason(f["s"], rel, f["o"], conf)
+                if gate:
+                    out["dropped"].append({"reason": "gate:" + gate,
+                                           "fact": {"s": f["s"], "r": rel, "o": f["o"], "conf": round(conf, 4)}})
+                    out["facts"].append({"status": "rejected_gate", "reason": gate,
+                                         "fact": {"s": f["s"], "r": rel, "o": f["o"]}})
+                    continue
                 try:
                     fact = self.journal.assert_fact(s_id, rel, o_id, source={"doc_id": doc.doc_id, "span": span},
                                                     valid_from=valid_from, confidence=conf,
@@ -1065,6 +1072,16 @@ class TriplexMemory:
             rel, how = self.normalize_relation(r)
             functional = self.relations[rel]["functional"] or functional
             conf = confidence * min(s_cf, o_cf)
+            gate = fact_gate_reason(s_name, rel, o_name, conf)
+            if gate:
+                return {"status": "rejected_gate", "reason": gate, "confidence": round(conf, 4),
+                        "message": "факт не прошёл ворота: " + {
+                            "low_confidence": "низкая уверенность",
+                            "overlong_subject": "субъект похож на предложение, назовите сущность",
+                            "overlong_object": "объект похож на предложение, сократите до сущности",
+                            "self_loop": "субъект и объект совпадают",
+                            "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
+                        }.get(gate, gate)}
             if valid_from is None and source.get("doc_id") in self.docs.docs:
                 valid_from = self.docs.docs[source["doc_id"]].recorded_at
             try:
@@ -1088,6 +1105,19 @@ class TriplexMemory:
     def _fact_cos(self, fid: str, qv) -> float:
         pos = self.fact_index.pos.get(fid)
         return float(self.fact_index.mat[pos] @ qv) if pos is not None else 0.0
+
+    def fact_is_live(self, fid: str, at: Optional[str] = None) -> bool:
+        """Факт действует сейчас: не отозван, не закрыт supersede и не истёк valid_to."""
+        f = self.journal.facts.get(fid)
+        if f is None or f.retracted or f.invalid_at is not None:
+            return False
+        now = _dt(at) if at else _dt(_now())
+        return f.valid_to is None or _dt(f.valid_to) > now
+
+    def fact_text(self, fid: str) -> str:
+        """Актуальный текст факта по id; для неизвестного id — сам id."""
+        f = self.journal.facts.get(fid)
+        return self._fact_text(f) if f is not None else fid
 
     def retract(self, fact_id: str, at: Optional[str] = None) -> Fact:
         with self._lock:

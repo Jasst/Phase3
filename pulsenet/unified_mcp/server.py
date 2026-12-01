@@ -1014,7 +1014,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         uid, mem, e = mem_of(ctx)
         if e:
             return e
-        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count)
+        rows = mem.thoughts.impulse_candidates(limit, scope="mcp:" + uid, min_count=min_count,
+                                               is_live=mem.fact_is_live, describe=mem.fact_text)
         return {"user": uid, "count": len(rows), "candidates": rows,
                 "note": "кандидаты не являются фактами; для факта нужны triplex_ingest + triplex_assert"}
 
