@@ -16,7 +16,7 @@ def test_documented_tool_count_matches_registered_tools():
     assert heading, "в docs/MCP.md нет заголовка «Инструменты (N)»"
     assert int(heading.group(1)) == registered
 
-    check = re.search(r"должен вернуть (\d+) инструмента", docs)
+    check = re.search(r"должен вернуть (\d+) инструмент(?:а|ов)", docs)
     assert check, "в docs/MCP.md нет инструкции проверки tools/list"
     assert int(check.group(1)) == registered
 

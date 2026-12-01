@@ -100,14 +100,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 33 инструмента:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 35 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (33)
+## Инструменты (35)
 
 **Память (`triplex_*`)**
 
@@ -117,9 +117,11 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context` |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
+| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives` |
+| `triplex_task_end` | завершить задачу: `task_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`; `triplex_feedback` + `triplex_assert`/`triplex_supersede`/`triplex_retract` + `triplex_check`; самооценка модели не публикует факты/навыки; I1 `doc_id+span` обязателен |
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
-| `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам |
+| `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; `note_write`/`skill_write` в этом MCP не выставлены |
 | `triplex_query` | действующие факты на момент `as_of` |
 | `triplex_facts` | список действующих фактов с полем `agent` (кто записал) |
 | `triplex_graph` | узлы и связи памяти (карта); при живом следе мысли — `path`, `paths`, `alternatives`, `subgoals`, `open_fact_ids`, `conflicts` |

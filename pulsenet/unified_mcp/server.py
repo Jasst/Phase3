@@ -20,6 +20,7 @@ import functools
 import inspect
 import logging
 import os
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -41,10 +42,14 @@ from .code import CodeAccess, parse_roots
 from .store import IDENTITY_KINDS, IdentityStore, SharedCore, UserMemories
 
 SERVER_NAME = "pulsenet-unified"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "2.1.0"
 
 # Явно «не извлекать факты»: отличается от None («использовать экстрактор по умолчанию»).
 _NO_EXTRACT = lambda _text: {"entities": [], "facts": []}
+
+# Для triplex_task_end: обучаем память только на внешнем сигнале, не на самооценке модели.
+_EXTERNAL_SIGNALS = {"user", "test", "eval", "tool_result", "document"}
+_TASK_OUTCOMES = {"success", "partial", "failed"}
 
 
 @dataclass
@@ -101,7 +106,17 @@ def _uid(ctx) -> tuple:
 
 
 def _err(msg: str, **extra) -> Dict[str, Any]:
-    return {"status": "error", "message": msg, **extra}
+    """Стабильная ошибка инструмента: логика не ломает транспорт, агент видит code/retryable."""
+    code = extra.pop("code", "error")
+    retryable = extra.pop("retryable", False)
+    conflict = extra.pop("conflict", False)
+    details = extra.pop("details", None)
+    out = {"status": "error", "message": msg, "code": code, "retryable": bool(retryable),
+           "conflict": bool(conflict)}
+    if details is not None:
+        out["details"] = details
+    out.update(extra)
+    return out
 
 
 def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
@@ -367,6 +382,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return mem.confirm(fact_id, yes)
 
     @mcp.tool()
+    @audit("triplex_define_relation", lambda k: k.get("canonical", ""))
     def triplex_define_relation(canonical: str = Field(...),
                                 aliases: List[str] = Field(default_factory=list),
                                 functional: bool = Field(False),
@@ -401,6 +417,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"ok": not v, "violations": v}
 
     @mcp.tool()
+    @audit("triplex_consolidate", lambda k: "")
     def triplex_consolidate(ctx: Context = None) -> Dict[str, Any]:
         """«Сон», сухой прогон: отбор фактов для закрепления в весах. Обучение не запускается —
         оно делается командой python -m pulsenet train-sleep (нужен GPU)."""
@@ -613,14 +630,185 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"user": uid, "count": len(rows), "thoughts": rows}
 
     @mcp.tool()
+    @audit("triplex_task_begin", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
+    def triplex_task_begin(query: str = Field(..., description="Формулировка задачи"),
+                           goal: str = Field("", description="Активная цель агента"),
+                           k: int = Field(8, ge=1, le=50),
+                           as_of: Optional[str] = Field(None, description="ISO 8601, по умолчанию сейчас"),
+                           include_archived: bool = Field(False),
+                           remember_thought: bool = Field(True),
+                           ctx: Context = None) -> Dict[str, Any]:
+        """Начать автономную задачу: получить task_id, thought_id, контекст, открытые вопросы и конфликты.
+
+        Обёртка над triplex_search/triplex_think. Ничего не публикует и не подтверждает факты;
+        завершение — triplex_task_end с внешним signal."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        result = mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
+                            activate=True, goal=goal, scope="mcp:" + uid,
+                            remember_thought=remember_thought, open_questions_limit=5, min_confidence=0.7)
+        thought = result.get("thought") or {}
+        task_id = "task:" + uuid.uuid4().hex[:16]
+        return {
+            "status": "ok",
+            "task_id": task_id,
+            "query": query,
+            "goal": goal,
+            "thought_id": thought.get("thought_id"),
+            "context": result.get("context"),
+            "facts": result.get("facts", []),
+            "chunks": result.get("chunks", []),
+            "open_questions": thought.get("open_questions") or [],
+            "conflicts": thought.get("conflicts") or [],
+            "alternatives": thought.get("alternatives") or [],
+            "recall": result,
+        }
+
+    @mcp.tool()
+    @audit("triplex_task_end", lambda k: f"{k.get('task_id', '')} {k.get('outcome', '')} {k.get('signal', '')}")
+    def triplex_task_end(task_id: str = Field(..., description="task_id из triplex_task_begin"),
+                         thought_id: Optional[str] = Field(None, description="thought_id из triplex_task_begin"),
+                         outcome: str = Field(..., description="success | partial | failed"),
+                         signal: str = Field("tool_result",
+                                             description="user | test | eval | tool_result | document | model"),
+                         verified: bool = Field(False, description="есть внешняя проверка; без неё факты/навыки не пишем"),
+                         facts: Optional[List[dict]] = Field(
+                             None, description="[{s,r,o,doc_id,span,confidence?,functional?}] — только с источником"),
+                         verdicts: Optional[List[dict]] = Field(
+                             None, description="[{fact_id,valence,reason}] из thought.path"),
+                         overall_valence: Optional[float] = Field(None, ge=-1, le=1),
+                         supersede: Optional[List[dict]] = Field(
+                             None, description="[{old_fact_id,s,r,o,valid_from,doc_id,span,confidence?,functional?}]"),
+                         retract: Optional[List[str]] = Field(None, description="fact_id для отзыва"),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Завершить задачу: feedback по мысли + проверяемые факты + supersede/retract + triplex_check.
+
+        Самообучение запрещено: feedback/facts/supersede/retract выполняются только при внешнем
+        signal, а facts/supersede/retract требуют verified=true. signal=model не считается подтверждением.
+        Факты всё равно требуют doc_id + span из triplex_ingest (инвариант I1); ничего не публикуется автоматически."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        if outcome not in _TASK_OUTCOMES:
+            return _err("outcome должен быть success|partial|failed", code="invalid_outcome", retryable=False)
+        signal = (signal or "").strip()
+        if not signal:
+            return _err("нужен внешний signal", code="missing_signal", retryable=False)
+        feedback_allowed = signal in _EXTERNAL_SIGNALS
+        writes_allowed = bool(verified) and feedback_allowed
+        warnings: List[str] = []
+        if not feedback_allowed:
+            warnings.append("signal=model или неизвестный signal: пропущены feedback/facts/supersede/retract")
+        elif not verified:
+            warnings.append("verified=false: пропущены facts/supersede/retract; feedback по пути разрешён при внешнем signal")
+
+        mem_outcome = {"success": "accepted", "failed": "rejected", "partial": "partial"}.get(outcome, outcome)
+        feedback_result: Optional[Dict[str, Any]] = None
+        asserted: List[Dict[str, Any]] = []
+        superseded: List[Dict[str, Any]] = []
+        retracted: List[str] = []
+        scope = "mcp:" + uid
+
+        with mem._lock:
+            if verdicts and feedback_allowed:
+                try:
+                    feedback_result = mem.feedback(None, None, thought_id=thought_id, scope=scope,
+                                                   verdicts=verdicts, overall_valence=overall_valence,
+                                                   outcome=mem_outcome)
+                    if feedback_result.get("status") == "rejected":
+                        warnings.append(feedback_result.get("message", "feedback rejected"))
+                except (ValueError, KeyError) as exc:
+                    warnings.append(f"feedback error: {exc}")
+                    feedback_result = _err(str(exc), code="feedback_error", retryable=False)
+
+            if writes_allowed:
+                for fact in facts or []:
+                    try:
+                        s = str(fact.get("s", "")).strip()
+                        r = str(fact.get("r", "")).strip()
+                        o = str(fact.get("o", "")).strip()
+                        doc_id = str(fact.get("doc_id", "")).strip()
+                        span = fact.get("span")
+                        if not s or not r or not o or not doc_id:
+                            warnings.append(f"fact skipped: need s/r/o/doc_id: {fact}")
+                            continue
+                        if (not isinstance(span, list) or len(span) != 2
+                                or not all(isinstance(x, int) for x in span)):
+                            warnings.append(f"fact skipped: span must be [start,end] ints: {fact}")
+                            continue
+                        out = mem.assert_triple(s, r, o, source={"doc_id": doc_id, "span": span, "agent": uid},
+                                                confidence=float(fact.get("confidence", 0.8)),
+                                                functional=bool(fact.get("functional", False)))
+                        asserted.append(out)
+                        if out.get("status") != "ok":
+                            warnings.append(out.get("message", f"fact not written: {out.get('status')}"))
+                    except (InvariantError, ValueError, KeyError, TypeError) as exc:
+                        warnings.append(f"fact error: {exc}")
+
+                for item in supersede or []:
+                    try:
+                        old_fact_id = str(item.get("old_fact_id", "")).strip()
+                        s = str(item.get("s", "")).strip()
+                        r = str(item.get("r", "")).strip()
+                        o = str(item.get("o", "")).strip()
+                        valid_from = str(item.get("valid_from", "")).strip()
+                        doc_id = str(item.get("doc_id", "")).strip()
+                        span = item.get("span")
+                        if not old_fact_id or not s or not r or not o or not valid_from or not doc_id:
+                            warnings.append(f"supersede skipped: missing fields: {item}")
+                            continue
+                        if (not isinstance(span, list) or len(span) != 2
+                                or not all(isinstance(x, int) for x in span)):
+                            warnings.append(f"supersede skipped: span must be [start,end] ints: {item}")
+                            continue
+                        out = mem.supersede(old_fact_id, s, r, o, valid_from=valid_from,
+                                            source={"doc_id": doc_id, "span": span, "agent": uid},
+                                            confidence=float(item.get("confidence", 0.8)),
+                                            functional=bool(item.get("functional", False)))
+                        superseded.append(out)
+                    except (InvariantError, ValueError, KeyError, TypeError) as exc:
+                        warnings.append(f"supersede error: {exc}")
+
+                for fact_id in retract or []:
+                    try:
+                        fact_id = str(fact_id)
+                        if fact_id not in mem.journal.facts:
+                            warnings.append(f"retract skipped: fact {fact_id!r} not found")
+                            continue
+                        mem.retract(fact_id)
+                        retracted.append(fact_id)
+                    except (KeyError, ValueError) as exc:
+                        warnings.append(f"retract error: {exc}")
+
+            violations = mem.journal.check_invariants()
+
+        return {
+            "status": "ok" if not violations else "error",
+            "task_id": task_id,
+            "thought_id": thought_id,
+            "outcome": outcome,
+            "signal": signal,
+            "verified": bool(verified),
+            "feedback": feedback_result,
+            "asserted": asserted,
+            "superseded": superseded,
+            "retracted": retracted,
+            "check": {"ok": not violations, "violations": violations},
+            "warnings": warnings,
+        }
+
+    @mcp.tool()
     @audit("triplex_impulses", lambda k: f"limit={k.get('limit')} min_count={k.get('min_count')}")
     def triplex_impulses(limit: int = Field(5, ge=1, le=20),
                          min_count: int = Field(1, ge=1, le=10),
                          ctx: Context = None) -> Dict[str, Any]:
         """Автономные мысли: дистиллят импульсов из журнала — кандидаты в заметку или скилл.
 
-        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник,
-        затем реши note_write(kind=self) или skill_write. Отклонённые мысли не попадают.
+        Только кандидаты: сервер ничего не публикует сам. Проверь путь и источник;
+        для проверенного факта — triplex_ingest + triplex_assert, для исхода задачи — triplex_task_end.
+        note_write(kind=self)/skill_write в этом MCP-сервере не выставлены; запись навыков/заметок —
+        в чат-агенте или отдельном workspace. Отклонённые мысли не попадают.
         """
         uid, mem, e = mem_of(ctx)
         if e:
@@ -677,6 +865,9 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                         "документов; ответы без источника не записываются."),
             "workflow": [
                 "Перед нетривиальной задачей: triplex_search с формулировкой задачи.",
+                "Автономная задача: triplex_task_begin(query, goal) → task_id/thought_id/context; "
+                "triplex_task_end(task_id, outcome, signal, verified, verdicts, facts, supersede, retract). "
+                "Факты/supersede/retract только с внешним signal и verified=true; I1 doc_id+span обязательны.",
                 "Фаза 4+: triplex_think(query, goal) — пустить импульс и получить мысль: path, paths, "
                 "alternatives, open_questions и thought_id;",
                 "если мысль подтвердилась/опровергнулась — triplex_feedback(fact_ids из thought.path, "
@@ -684,8 +875,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "с outcome; чужие id не принимаются.",
                 "История мыслей живёт после перезапуска: triplex_thoughts(limit, goal), "
                 "triplex_reflect(thought_id) — разбор путей и обратной связи.",
-                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты "
-                "на note_write(kind=self) или skill_write; публикует агент, а не сервер.",
+                "Автономные мысли: triplex_impulses — дистиллят принятых импульсов в кандидаты; "
+                "публикует агент, а не сервер; note_write/skill_write в этом MCP не выставлены.",
                 "После решения: triplex_ingest (получить doc_id), затем triplex_assert с doc_id и span=[start,end].",
                 "Устаревший факт: triplex_supersede(old_fact_id, ..., valid_from, doc_id, span) или triplex_retract.",
                 "Свежие факты, документация, сравнения: web_search, затем web_fetch для полного текста.",

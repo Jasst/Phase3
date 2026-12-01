@@ -419,8 +419,9 @@ class App:
 
     def _index_loop(self) -> None:
         """Индексация пакетами. Сообщения копятся, пока пользователь пишет (debounce), и записываются
-        только когда модель свободна — то есть нет активного хода чата. Один ingest на чат вместо
-        одного LLM-вызова экстракции на каждое сообщение. Недоступный MCP — повторы, не потеря."""
+        только когда модель свободна — то есть нет активного хода чата. Один ingest на чат/роль вместо
+        одного LLM-вызова экстракции на каждое сообщение; границы реплик сохраняются внутри документа.
+        Недоступный MCP — повторы, не потеря."""
         cfg = self.index_cfg
         while True:
             first = self._index_q.get()
@@ -445,13 +446,18 @@ class App:
                 self._busy_cv.wait(timeout=1.0)
 
     def _flush_batch(self, batch: list) -> None:
-        # Индексируем по сообщениям, а не одним склеенным документом: так сохраняются
-        # границы реплик и экстракция меньше теряет факты на длинном тексте.
+        # Один ingest на чат/роль вместо одного LLM-вызова экстракции на каждое сообщение.
+        # Границы реплик сохраняем внутри одного документа явным разделителем, а не теряем
+        # их при склейке; это совместимо с тестом test_messages_are_batched_into_one_ingest_per_chat.
+        grouped: dict = {}
         for text, chat_id, role in batch:
-            key = chat_id or "default"
+            key = (chat_id or "default", role or "user")
+            grouped.setdefault(key, []).append(text)
+        for (key, role), texts in grouped.items():
+            combined = "\n\n---\n\n".join(texts)
             for attempt in range(MEMORY_RETRIES):
                 try:
-                    self.ingest(text, session_id=key, role=role)
+                    self.ingest(combined, session_id=key, role=role)
                     break
                 except MemoryUnavailable as exc:
                     if attempt == MEMORY_RETRIES - 1:

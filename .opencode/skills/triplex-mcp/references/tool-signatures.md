@@ -1,4 +1,4 @@
-# pulsenet-unified: 33 инструмента
+# pulsenet-unified: 35 инструментов
 
 Источник — `pulsenet/unified_mcp/server.py` и живой `tools/list`. Если подпись здесь расходится с `tools/list`, доверяйте `tools/list`.
 
@@ -10,6 +10,8 @@
 | `triplex_search` | `query` (обязательно); `k=8` (1–50), `as_of=null`, `include_archived=false`, `goal=""`, `activate=true`, `remember_thought=true`, `open_questions_limit=5` (0–10), `min_confidence=0.7` (0–1) |
 | `triplex_think` | `query` (обязательно); `goal=""`, `k=8`, `steps=3` (1–8), `as_of=null`, `parent_thought_id=null`, `adaptive=true`; возвращает `path`, `paths`, `alternatives`, `open_questions`, `thought_id` |
 | `triplex_feedback` | старый вызов: `fact_ids` (fact_id из `thought.path`), `valence` (-1…1), `thought_id`; Phase4+: `verdicts=[{fact_id, valence, reason}]`, `overall_valence`, `outcome`. `reason`: good / irrelevant / outdated / wrong_relation / missing_link / contradiction |
+| `triplex_task_begin` | `query`; `goal`, `k=8`, `as_of`, `include_archived=false`, `remember_thought=true`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives` |
+| `triplex_task_end` | `task_id`, `thought_id`, `outcome=success\|partial\|failed`, `signal=user\|test\|eval\|tool_result\|document\|model`, `verified=false`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`; факты/supersede/retract только `verified=true` + внешний `signal`; I1 `doc_id+span`; запускает `triplex_check` |
 | `triplex_thoughts` | `limit=20` (1–200), `goal=""` — история мыслей текущего пользователя (переживает перезапуск) |
 | `triplex_reflect` | `thought_id` — разбор мыслей: все пути, альтернативы, открытые вопросы, события обратной связи |
 | `triplex_query` | `s`, `r`, `o`, `as_of` — все необязательны |
@@ -17,7 +19,7 @@
 | `triplex_supersede` | `old_fact_id`, `s`, `r`, `o`, `valid_from` (ISO 8601), `doc_id`, `span`; `confidence=0.8`, `functional=false` |
 | `triplex_facts` | `limit=50` |
 | `triplex_link` | `entity_id`, `alias` |
-| `triplex_retract` | `fact_id`; `at` по желанию |
+| `triplex_retract` | `fact_id`; запись остаётся в журнале для аудита |
 | `triplex_confirm` | `fact_id`, `yes` (+0.15 или ×0.5 к confidence) |
 | `triplex_define_relation` | `canonical`, `aliases`, `functional`, `tau_days` |
 | `triplex_stats` | без аргументов |

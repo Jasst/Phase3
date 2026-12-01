@@ -1,5 +1,20 @@
 # Изменения
 
+## Автономность агента и MCP
+
+- `pulsenet-unified` version `1.0.0` → `2.1.0`, синхронно с `code.TOOL_VERSION`.
+- Добавлены `triplex_task_begin` / `triplex_task_end`: `task_id`, `thought_id`, `context`, `open_questions`,
+  `conflicts`, `alternatives`; завершение с `outcome`, `signal`, `verified`, `verdicts`, `facts`, `supersede`,
+  `retract`, `triplex_check`. Самообучение только по внешнему `signal`; facts/supersede/retract требуют
+  `verified=true`; I1 `doc_id+span` сохранён; `signal=model` не публикует.
+- `_err` теперь возвращает `code`, `retryable`, `conflict`, `details`.
+- `@audit` добавлен к `triplex_define_relation` и `triplex_consolidate`.
+- `triplex_impulses` больше не ссылается на `note_write`/`skill_write`, которых нет в `pulsenet-unified`.
+- `ActivityLog` редактирует секреты (`Bearer`, `sk-`, `password`, `token`, `api_key`, `secret`, `mcp_token.key`).
+- Индексация чата: один ingest на чат/роль вместо одного ingest на сообщение; границы реплик сохраняются
+  разделителем `---`; исправлен `test_stability::test_messages_are_batched_into_one_ingest_per_chat`.
+- docs/MCP.md и `.opencode/skills/triplex-mcp/references/tool-signatures.md` синхронизированы: 35 инструментов.
+
 ## Инструменты чтения кода MCP
 
 - Вместо `code_list`, `code_read`, `code_search` осталось два инструмента: `code_glob` и `code_audit`.

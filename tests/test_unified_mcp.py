@@ -207,13 +207,21 @@ def test_end_to_end_over_http():
         import httpx
         assert httpx.post(url, json={}, headers={"Content-Type": "application/json"}).status_code == 401
         names = asyncio.run(tools(alice_tok))
-        for expected in ("triplex_ingest", "triplex_search", "identity_propose", "core_get", "web_search"):
+        for expected in ("triplex_ingest", "triplex_search", "triplex_task_begin", "triplex_task_end",
+                         "identity_propose", "core_get", "web_search"):
             assert expected in names
         ing = asyncio.run(call("OWNERTOKEN", "triplex_ingest", {"text": "Проект использует Python 3.12"}))
         assert ing.get("doc_id")
         assert {"triplex_consolidate", "triplex_check"} <= names
         cons = asyncio.run(call("OWNERTOKEN", "triplex_consolidate", {}))
         assert cons.get("status") and "train-sleep" in cons.get("training", "")
+        # замкнутый цикл задачи: begin → end → check; без внешнего факта ничего не публикует
+        begun = asyncio.run(call("OWNERTOKEN", "triplex_task_begin", {"query": "какой python", "goal": "test"}))
+        assert begun["task_id"] and begun["status"] == "ok"
+        ended = asyncio.run(call("OWNERTOKEN", "triplex_task_end", {
+            "task_id": begun["task_id"], "thought_id": begun.get("thought_id"),
+            "outcome": "success", "signal": "test", "verified": True}))
+        assert ended["status"] == "ok" and ended["check"]["ok"] and ended["asserted"] == []
         # Алиса не видит память владельца
         found = asyncio.run(call(alice_tok, "triplex_search", {"query": "Python"}))
         assert found["facts"] == [] and found["chunks"] == []
