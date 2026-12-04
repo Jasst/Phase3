@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
@@ -281,7 +282,9 @@ class ChatTools:
                  workspace: Optional[Workspace] = None,
                  on_event: Optional[Callable[[str, Any], None]] = None,
                  subagent: Optional[Callable[[str, List[str]], "Outcome"]] = None,
-                 memory: Any = None):
+                 memory: Any = None,
+                 plan_load: Optional[Callable[[], List[dict]]] = None,
+                 plan_save: Optional[Callable[[List[dict]], None]] = None):
         self._recall = recall
         self._remember = remember
         self.memory = memory
@@ -294,7 +297,13 @@ class ChatTools:
         # веб-инструменты трогают общий счётчик источников: при параллельном запуске — по очереди
         self._web_lock = threading.Lock()
         self.last_image: Optional[str] = None      # URL последней картинки хода — для note_write
+        self._plan_save = plan_save
         self.todos: List[dict] = []
+        if plan_load is not None:                  # durable-план прошлого хода/процесса
+            try:
+                self.todos = [dict(i) for i in (plan_load() or []) if isinstance(i, dict)]
+            except Exception:                      # noqa: BLE001 — план не обязателен
+                self.todos = []
         self.thought_id: str = ""                  # последняя мысль memory_search/think этого хода
         self.thought_path: List[str] = []
         self.gaps: List[dict] = []                 # сигналы нехватки знаний
@@ -511,6 +520,11 @@ class ChatTools:
             if text:
                 items.append({"text": text, "status": status})
         self.todos = items
+        if self._plan_save is not None:
+            try:
+                self._plan_save(items)
+            except Exception:                      # noqa: BLE001 — план уже обновлён в памяти хода
+                pass
         if self._on_event is not None:
             self._on_event("todo", items)
         done = sum(1 for i in items if i["status"] == "done")
@@ -823,6 +837,64 @@ def instructions(names: List[str], specs: Optional[Dict[str, dict]] = None,
         props = ", ".join((spec.get("parameters") or {}).get("properties", {}).keys())
         lines.append(f"- {n}({props}) — {spec.get('description', '')}")
     return "\n".join(lines)
+
+
+CORE_TOOLS = (
+    "memory_search", "memory_remember", "memory_think", "memory_feedback",
+    "todo_write", "skill_list", "skill_read", "note_write",
+    "web_search", "web_fetch", "subagent", "image_generate",
+    "triplex_search", "triplex_think", "triplex_feedback",
+)
+
+# Стемы возможностей: дешёвая подсказка для выбора схем под задачу. Это не
+# классификатор, а ускоритель: точный лексический оверлап ниже всё равно работает.
+_TOOL_STEMS = {
+    "image_generate": ("картин", "изображ", "нарису", "рисун", "иллюстрац", "фото", "image", "draw"),
+    "web_search": ("найди", "поиск", "новост", "интернет", "погод", "курс", "свеж", "search"),
+    "web_fetch": ("страниц", "ссылк", "сайт", "url", "fetch", "прочит"),
+    "triplex_search": ("памят", "вспомн", "факт", "знани", "граф", "memory"),
+    "triplex_think": ("мысл", "гипотез", "связ", "рассужд", "проверь", "think"),
+    "triplex_feedback": ("подтверд", "опроверг", "оцен", "feedback"),
+    "triplex_ingest": ("запомн", "сохран", "запиши", "ingest"),
+    "code_audit": ("код", "функци", "класс", "файл", "баг", "ошибк", "code"),
+    "code_glob": ("файл", "папк", "структур", "glob"),
+    "activity_recent": ("активност", "делал", "истори", "activity"),
+    "whoami": ("кто я", "профил", "пользовател", "whoami"),
+    "note_write": ("заметк", "запиши", "note"),
+    "skill_read": ("навык", "skill"),
+}
+
+
+def select_tools(message: str, names: List[str], specs: Optional[Dict[str, dict]] = None,
+                 limit: int = 24, usage: Optional[Dict[str, int]] = None) -> List[str]:
+    """Выбрать релевантные схемы инструментов под задачу.
+
+    Раньше native-режим либо отправлял все 40+ схем, либо брал первые N по
+    алфавиту. Здесь ядро агентности остаётся всегда, а остальные места занимают
+    инструменты с совпадением по возможностям/описанию и прошлым успешным вызовам.
+    Порядок исходного каталога сохраняется, чтобы промпт был детерминирован.
+    """
+    ordered = list(dict.fromkeys(names or []))
+    if limit <= 0 or len(ordered) <= limit:
+        return ordered
+    text = (message or "").lower()
+    tokens = set(re.findall(r"\w+", text, re.UNICODE))
+    core = set(CORE_TOOLS) & set(ordered)
+    scored = []
+    for idx, name in enumerate(ordered):
+        spec = (specs or {}).get(name) or {}
+        desc = (name + " " + str(spec.get("description") or "")).lower()
+        dtokens = set(re.findall(r"\w+", desc, re.UNICODE))
+        lex = len(tokens & dtokens) / max(1, len(tokens))
+        stems = _TOOL_STEMS.get(name, ())
+        hint = 1.0 if any(s in text for s in stems) else 0.0
+        score = (3.0 if name in core else 0.0) + 2.0 * hint + lex
+        if usage:
+            score += min(0.6, 0.08 * max(0, int(usage.get(name, 0))))
+        scored.append((score, -idx, name))
+    scored.sort(reverse=True)
+    keep = {name for _, _, name in scored[:max(1, int(limit))]} | core
+    return [name for name in ordered if name in keep]
 
 
 def catalog() -> dict:

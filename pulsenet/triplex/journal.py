@@ -21,7 +21,7 @@ import hashlib
 import json
 import os
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 
@@ -100,6 +100,10 @@ class FactJournal:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.facts: Dict[str, Fact] = {}
         self._by_sr: Dict[Tuple[str, str], Set[str]] = {}
+        # Открытые факты (не retract, без invalid_at/valid_to). query(as_of=now)
+        # идёт по этому множеству, а не по всей истории: на 100k записей это
+        # разница между линейным сканом и выборкой живого слоя.
+        self._active: Set[str] = set()
         self.generation = 0            # растёт при изменении состава фактов; кэши графа сверяются с ним
         if path and os.path.exists(path):
             self._replay_file()
@@ -148,6 +152,7 @@ class FactJournal:
             f.retracted = True
             if f.invalid_at is None:
                 f.invalid_at = rec["at"]
+            self._active.discard(f.fact_id)
         elif op == "adjust":                      # I9: confirm/deny меняют только confidence
             f = self.facts[rec["fact_id"]]
             f.confidence = rec["confidence"]
@@ -176,6 +181,7 @@ class FactJournal:
             if new.fact_id in self.facts:  # I7: повтор после replay
                 return
             self.facts[rec["old"]].invalid_at = new.valid_from  # I4
+            self._active.discard(rec["old"])
             self._insert(new)
         else:
             raise InvariantError(f"неизвестная операция журнала: {op!r}")
@@ -183,6 +189,21 @@ class FactJournal:
     def _insert(self, fact: Fact) -> None:
         self.facts[fact.fact_id] = fact
         self._by_sr.setdefault((fact.s, fact.r), set()).add(fact.fact_id)
+        if self._is_open(fact):
+            self._active.add(fact.fact_id)
+
+    @staticmethod
+    def _is_open(fact: Fact) -> bool:
+        """Факт ещё не закрыт: retract/supersede не выставляли invalid_at.
+
+        ``valid_to`` может быть в будущем — такой факт действует сейчас, поэтому
+        в активный слой он входит; истечение срока проверяет сам ``query``.
+        """
+        return not fact.retracted and fact.invalid_at is None
+
+    @property
+    def active_count(self) -> int:
+        return len(self._active)
 
     # ---------- операции ----------
 
@@ -323,8 +344,18 @@ class FactJournal:
     def query(self, s=None, r=None, o=None, as_of: Optional[str] = None) -> List[Fact]:
         """Действующие факты на момент as_of (ось valid-time). Retract-нутые не возвращаются."""
         t = _dt(as_of or now_iso())
+        # Свежий срез (в т.ч. as_of=now из recall/think/graph) читает только
+        # открытые факты. Исторический as_of по-прежнему требует полной истории:
+        # факт, закрытый позже, на прошлый момент мог быть действующим.
+        try:
+            fresh = t >= datetime.now(timezone.utc) - timedelta(seconds=5)
+        except TypeError:                       # naive datetime из внешнего API
+            fresh = as_of is None
         if s is not None and r is not None:
-            cands = [self.facts[i] for i in self._by_sr.get((s, r), ())]
+            cands = [self.facts[i] for i in self._by_sr.get((s, r), ())
+                     if not fresh or i in self._active]
+        elif fresh:
+            cands = [self.facts[i] for i in self._active]
         else:
             cands = list(self.facts.values())
         out = []

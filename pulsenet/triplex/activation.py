@@ -168,6 +168,22 @@ def edge_weight(mem, f: Fact, t, fact_cos: float = 0.0) -> float:
     return max(0.0, min(1.0, w))
 
 
+def prewarm_relation_vectors(mem) -> None:
+    """Посчитать векторы имён отношений до входа в глобальный lock памяти.
+
+    ``_relation_vectors`` кодирует каждое имя отношения по одному; с дисковым
+    кэшем это дёшево, но первый прогон после старта — сетевые вызовы. Прогрев
+    одним батчем снимает их с критической секции recall/think.
+    """
+    names = [str(n) for n in getattr(mem, "relations", {}) if n]
+    if not names:
+        return
+    try:
+        mem.encoder.embed(names)
+    except Exception:                                  # noqa: BLE001 — прогрев не обязателен
+        pass
+
+
 def _relation_vectors(mem, cue_vec) -> Dict[str, float]:
     """Косинус отношения с намерением; несколько подцелей дают максимум, а не среднее.
 

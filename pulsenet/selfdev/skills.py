@@ -60,6 +60,37 @@ def _rate(rec: "SkillRecord") -> float:
     return round(rec.success / denom, 3) if denom > 0 else 0.0
 
 
+_STEP_LINE = re.compile(r"(?m)^\s*(?:\d+[.)]|[-*])\s+\S")
+_STEP_HEAD = re.compile(r"(?mi)^#{1,4}\s*(?:шаг|steps|порядок|процедура|workflow|как)\b")
+_ACTION_WORD = re.compile(
+    r"\b(?:сначала|затем|потом|вызови|используй|проверь|сохрани|запусти|открой|"
+    r"сравни|подтверди|запиши|прочитай|найди|получи|перечисли|отметь|передай)\w*",
+    re.IGNORECASE)
+
+
+def skill_quality_reason(title: str, description: str, body: str) -> str:
+    """Почему импульс не годится в навык. Пустая строка — качество приемлемо.
+
+    Авто-навык должен быть процедурой, а не сырым пользовательским запросом.
+    Три «impuls-*» навыка в рабочем каталоге были именно запросами («попробуй
+    найди…», «ты осознаёшь…?») с завышенным strong_success. Такой текст нельзя
+    применять повторно, поэтому кандидат отсекается ещё на входе.
+    """
+    text = str(body or "").strip()
+    if len(text) < 24:
+        return "body_too_short"
+    steps = len(_STEP_LINE.findall(text))
+    actions = len(_ACTION_WORD.findall(text))
+    has_head = bool(_STEP_HEAD.search(text))
+    if steps < 2 and actions < 3 and not (has_head and actions >= 1):
+        return "no_procedure"
+    low = (str(title or "") + "\n" + str(description or "") + "\n" + text).lower()
+    # Вопросы без шагов — это запрос к ассистенту, а не воспроизводимый навык.
+    if "?" in low and steps < 2 and actions < 2:
+        return "looks_like_question"
+    return ""
+
+
 def history_eval(rec: "SkillRecord") -> dict:
     """Слабая проверка по истории, когда внешнего eval-набора ещё нет.
 
@@ -190,6 +221,10 @@ class SkillLedger:
                 thoughts=[str(t) for t in (impulse.get("thought_ids") or [])][-20:],
                 open_questions=[str(q) for q in (impulse.get("open_questions") or [])][-10:],
             )
+            # Сырой запрос/вопрос не становится навыком: только воспроизводимая процедура.
+            quality = skill_quality_reason(title, description, body)
+            if quality:
+                return {"status": "skipped", "reason": "low_quality:" + quality, "name": name}
             skills[name] = rec
             self._save(skills)
         return {"status": "candidate", "name": name}
@@ -241,12 +276,14 @@ class SkillLedger:
 
     def gates(self, rec: SkillRecord) -> dict:
         rate = _rate(rec)
+        quality = skill_quality_reason(rec.title, rec.description, rec.body)
         checks = {
             "runs": (rec.runs >= int(self.cfg["min_runs"]), rec.runs, int(self.cfg["min_runs"])),
             "strong_success": (rec.strong_success >= float(self.cfg["min_strong"]),
                                rec.strong_success, float(self.cfg["min_strong"])),
             "success_rate": (rate >= float(self.cfg["min_rate"]), rate, float(self.cfg["min_rate"])),
             "fail_streak": (rec.streak_fail < 2, rec.streak_fail, "< 2"),
+            "procedure": (not quality, quality or "ok", "воспроизводимые шаги"),
         }
         return {k: {"ok": bool(v[0]), "value": v[1], "need": v[2]} for k, v in checks.items()}
 
@@ -379,8 +416,12 @@ class SkillLedger:
     def _pending_view(rec: SkillRecord) -> SkillRecord:
         """Счётчики только по применениям после пересмотра: ворота смотрят на новую версию."""
         base = dict((rec.pending or {}).get("base") or {})
+        pending = rec.pending or {}
         return SkillRecord(
             name=rec.name,
+            title=rec.title,
+            description=pending.get("description") or rec.description,
+            body=pending.get("body") or rec.body,
             runs=rec.runs - int(base.get("runs", 0)),
             success=rec.success - float(base.get("success", 0.0)),
             failure=rec.failure - float(base.get("failure", 0.0)),

@@ -418,6 +418,19 @@ def test_selfdev_summary_endpoint(running):
     assert set(data["skills"]["states"]) == {"candidate", "active", "deprecated"}
 
 
+def test_tasks_endpoint_lists_active_durable_tasks(running):
+    app, port = running
+    uid = app._task_key(None, "")[0]
+    app.tasks.save(uid, "c1", goal="проверить деплой",
+                   plan=[{"text": "проверь nginx", "status": "in_progress"}])
+    status, data = _json(port, "GET", "/api/tasks")
+    assert status == 200 and isinstance(data.get("tasks"), list)
+    assert any(t["goal"] == "проверить деплой" for t in data["tasks"])
+
+    status, one = _json(port, "GET", "/api/tasks?chat_id=c1")
+    assert status == 200 and len(one["tasks"]) == 1 and one["tasks"][0]["goal"] == "проверить деплой"
+
+
 def test_selfdev_signal_endpoint_rejects_model_self_reinforcement(running):
     app, port = running
     status, data = _json(port, "POST", "/api/selfdev/signal",
@@ -451,7 +464,7 @@ def test_selfdev_promote_and_demote_endpoints(running, tmp_path):
     app._selfdev.clear()
     _store, ledger = app.selfdev_for("local_user")
     name = ledger.observe({"title": "Deploy nginx check", "trigger": "deploy nginx check procedure",
-                           "body": "1. docker ps"})["name"]
+                           "body": "1. docker ps\n2. docker logs nginx"})["name"]
     for source in ("user", "tests", "tools"):
         ledger.signal(name, True, source)
 
@@ -484,7 +497,7 @@ def test_selfdev_promote_endpoint_keeps_server_side_gates(running, tmp_path):
     app._selfdev.clear()
     _store, ledger = app.selfdev_for("local_user")
     name = ledger.observe({"title": "Deploy nginx check", "trigger": "deploy nginx check procedure",
-                           "body": "1. docker ps"})["name"]
+                           "body": "1. docker ps\n2. docker logs nginx"})["name"]
     # только самооценка модели — не пройти ворота, даже через API
     for _ in range(5):
         ledger.signal(name, True, "model")

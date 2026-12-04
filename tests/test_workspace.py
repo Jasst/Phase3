@@ -118,6 +118,33 @@ def test_skill_match_selects_relevant_only(tmp_path):
     assert ws.skill_match("привет") == []
 
 
+def test_skill_match_uses_triggers_with_double_weight(tmp_path):
+    ws = _ws(tmp_path)
+    folder = os.path.join(str(tmp_path / "ws"), "skills", "deploy-check")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "SKILL.md"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("---\nname: deploy-check\ndescription: Проверка после выката\n"
+                 "triggers: деплой, nginx, выкат\n---\n\n1. Проверь контейнеры.\n2. Сверь логи.\n")
+    assert ws.skill_list()[0]["triggers"] == "деплой, nginx, выкат"
+    hits = ws.skill_match("задеплой nginx на прод")
+    assert [h["name"] for h in hits] == ["deploy-check"]
+    # одного курируемого триггера достаточно; по общему описанию нужно два слова
+    assert [h["name"] for h in ws.skill_match("nginx")] == ["deploy-check"]
+    assert ws.skill_match("проверка") == []
+
+
+def test_agent_context_marks_activated_skills_as_used(tmp_path):
+    app = _app(tmp_path, [])
+    app.workspace.skill_write("deploy-check", "Проверка деплоя nginx после выката",
+                              "1. Проверь контейнеры.\n2. Сверь логи nginx.")
+    tools = ChatTools(recall=lambda q, k: {}, remember=lambda t: {},
+                      web=False, workspace=app.workspace)
+    ctx = app._agent_context("проверь деплой nginx на проде",
+                             ["skill_list", "skill_read"], tools=tools)
+    assert "deploy-check" in ctx
+    assert tools.skills_used == ["deploy-check"]
+
+
 # ---------- заметки и картинки ----------
 
 def test_note_with_image_and_append(tmp_path):

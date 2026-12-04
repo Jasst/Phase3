@@ -35,7 +35,9 @@ from .selfdev.consensus import as_system_block
 from .toolcalls import (COMMANDS, MAX_CALLS_PER_STEP, ToolCallFilter, agent_limits, find_bare_call,
                          find_bare_call_span, compact_model_text, parse_calls, parse_command,
                          strip_native_calls, tool_result_block)
-from .tools import SEQUENTIAL_TOOLS, SUBAGENT_DENY, ChatTools, Outcome, catalog, instructions
+from .tools import (SEQUENTIAL_TOOLS, SUBAGENT_DENY, ChatTools, Outcome, catalog,
+                    instructions, select_tools)
+from .task_store import TaskStore
 from .unified_mcp.store import IdentityStore
 from .tts import make_tts
 from .workspace import Workspace
@@ -214,8 +216,17 @@ class App:
         os.makedirs(data_dir, exist_ok=True)
         self.backend = llm.make_backend(self.env, data_dir=data_dir)
         self.backend_lock = threading.Lock()
-        self.history: Dict[str, List[dict]] = {}
+        self.history: Dict[str, deque] = {}
+        # Быстрый контекст последних ходов. Полная история живёт в ChatStore;
+        # RAM-копия не должна расти вместе со всей перепиской пользователя.
+        self.history_max = int(_env_num(self.env, "AGENT_HISTORY_TURNS", 40, 4, 5000))
         self.history_lock = threading.Lock()
+        # Подключается сервером (make_server): источник полной истории для гидратации
+        # RAM-контекста после перезапуска процесса.
+        self.chat_store = None
+        # История успешных вызовов: подсказывает выбор native-схем под задачу.
+        self._tool_usage: Dict[str, int] = {}
+        self._tool_usage_lock = threading.Lock()
         self.errors: deque = deque(maxlen=ERROR_LOG_SIZE)
         self.stop_flag = False
         # Счётчик остановок: stop_flag остаётся true для совместимости с /api/status и
@@ -234,6 +245,12 @@ class App:
                    or os.path.join(os.path.dirname(os.path.abspath(data_dir)), "data_unified"))
         self.workspace = Workspace(ws_root,
                                    skills_write=self.env.get("AGENT_SKILLS_WRITE", "1") == "1")
+        # Durable-план агента: todo_write переживает ход и перезапуск процесса.
+        try:
+            self.tasks = TaskStore(os.path.join(data_dir, "tasks.db"))
+        except Exception as exc:                  # noqa: BLE001 — без плана чат должен работать
+            self.tasks = None
+            self.log_error("план задачи: хранилище", exc)
         # S-слой: эпизоды опыта и реестр навыков с воротами. Живут рядом с workspace,
         # чтобы совпадать с IdentityStore и не разъезжаться по разным каталогам.
         self.selfdev_enabled = self.env.get("PULSENET_SELFDEV", "1") != "0"
@@ -285,11 +302,13 @@ class App:
             "batch_max": int(_env_num(self.env, "INDEX_BATCH_MAX", 8, 1, 100)),
         }
         self._index_recent: "deque[int]" = deque(maxlen=200)
+        self._index_dropped = 0
         # Озвучка ответов (Silero): модель грузится лениво, при первом запросе озвучки
         # Модель лежит рядом с данными агента: data_unified/tts/v4_ru.pt (не в data/)
         self.tts = make_tts(self.env, self.workspace.root)
         self._mcp_cool_until = 0.0
-        self._index_q: "queue.Queue[tuple]" = queue.Queue()
+        self._index_q: "queue.Queue[tuple]" = queue.Queue(
+            maxsize=int(_env_num(self.env, "INDEX_QUEUE_MAX", 512, 16, 100000)))
         self._worker = threading.Thread(target=self._index_loop, daemon=True, name="triplex-index")
         self._worker.start()
 
@@ -425,7 +444,8 @@ class App:
             n = t["name"]
             if n not in local and n not in ordered and n != "image_generate":
                 ordered.append(n)
-        # TOOL_NATIVE_MAX=0 — без ограничения (как и при отправке схем в модель).
+        # TOOL_NATIVE_MAX=0 — без ограничения обнаружения (все MCP-схемы в specs);
+        # сколько схем УХОДИТ в модель, решает отдельный бюджет TOOL_SELECT_MAX.
         # Раньше 0 давал room=0 и отключал MCP-инструменты полностью.
         cap = self.limits["native_max"]
         room = len(ordered) if not cap else max(0, cap - len(specs))
@@ -545,7 +565,20 @@ class App:
             if key in self._index_recent:
                 return
             self._index_recent.append(key)
-        self._index_q.put((clean, chat_id, role, user))
+        item = (clean, chat_id, role, user)
+        # Очередь ограничена: при переполнении жертвуем самым старым ожидающим
+        # сообщением, а не блокируем чат и не растим RAM без предела.
+        while True:
+            try:
+                self._index_q.put_nowait(item)
+                break
+            except queue.Full:
+                try:
+                    self._index_q.get_nowait()
+                except queue.Empty:
+                    continue
+                self._index_q.task_done()
+                self._index_dropped += 1
 
     def index_pending(self) -> int:
         return self._index_q.qsize()
@@ -945,7 +978,13 @@ class App:
         stream_kwargs = ({"max_tokens": lim["agent_max_tokens"]}
                          if has_kwargs or "max_tokens" in sp else {})
         specs = tools.specs(allowed)
-        native_names = allowed[:lim["native_max"]] if lim["native_max"] else allowed
+        if lim["native_max"]:
+            native_names = allowed[:lim["native_max"]]
+        else:
+            # 0 — не «все схемы»: у субагента узкая задача, лишние 40+ функций
+            # вытесняют её из контекста. Выбираем ядро + релевантные задаче.
+            budget = int(_env_num(self.env, "TOOL_SELECT_MAX", 24, 4, 60))
+            native_names = select_tools(task, allowed, specs, limit=budget)
         native_tools = None
         if self.env.get("TOOL_NATIVE", "0") == "1" and native_names and (has_kwargs or "tools" in sp):
             native_tools = [{"type": "function", "function": {
@@ -1098,13 +1137,26 @@ class App:
         return Outcome(True, final or "Субагент не дал ответа.", label=f"Субагент: «{_preview(task, 60)}»",
                        detail=f"вызовов: {calls}")
 
-    def _agent_context(self, message: str, names: List[str], budget: Optional[int] = None) -> str:
+    def _agent_context(self, message: str, names: List[str], budget: Optional[int] = None,
+                       plan: Optional[dict] = None, tools=None) -> str:
         """Правила (AGENTS.md), каталог навыков, самонаблюдения и план активных скилов.
         Всё необязательно: при ошибке чтения агент работает без этого блока."""
         parts: List[str] = []
         ws_on = any(n in names for n in WORKSPACE_TOOLS_NAMES)
         if ws_on:
             parts.append(WORKFLOW_HINT)
+        if plan and plan.get("status") == "active":
+            items = [i for i in (plan.get("plan") or []) if isinstance(i, dict)]
+            if items:
+                marks = {"done": "[x]", "in_progress": "[>]", "blocked": "[!]", "pending": "[ ]"}
+                lines = [f"{marks.get(str(i.get('status') or 'pending'), '[ ]')} "
+                         f"{_preview(str(i.get('text') or ''), 160)}" for i in items]
+                goal = str(plan.get("goal") or "").strip()
+                head = "Незавершённый план задачи"
+                if goal:
+                    head += f" (цель: {_preview(goal, 200)})"
+                parts.append(head + ". Продолжай с первого невыполненного шага, если пользователь "
+                             "не сменил задачу; не начинай план заново:\n" + "\n".join(lines))
         if PLAN_TOOL_NAME in names and looks_multistep(message):
             parts.append("Задача похоже из нескольких шагов: сначала вызови todo_write с планом, "
                          "потом выполняй шаги и отмечай прогресс.")
@@ -1120,6 +1172,12 @@ class App:
                 parts.append(notes)
             matched = self.workspace.skill_match(message, k=3)
             if matched:
+                # Автоактивированные навыки тоже попадают в эпизод: иначе главный
+                # путь применения скилов не виден кредит-ассайнменту и аудиту.
+                if tools is not None:
+                    for skill in matched:
+                        if skill["name"] not in tools.skills_used:
+                            tools.skills_used.append(skill["name"])
                 plan = [f"- {s['name']}: {_preview(s.get('description',''), 120)}" for s in matched]
                 parts.append("Активированные скилы (применяй по релевантности, не перечисляй пользователю без запроса):\n" + "\n".join(plan))
                 for i, skill in enumerate(matched[:2], 1):
@@ -1127,7 +1185,7 @@ class App:
                     parts.append(f"Скил {i} «{skill['name']}»:\n{body}")
         except Exception as exc:                  # noqa: BLE001
             self.log_error("рабочее пространство агента", exc)
-            return ""
+            return "\n\n".join(parts)
         # Бюджет именно этого блока: общая обрезка system_max режет хвост вместе с
         # протоколом инструментов, а здесь можно пожертвовать только скилами/заметками.
         kept: List[str] = []
@@ -1208,16 +1266,124 @@ class App:
     def describe_tools(self) -> dict:
         return catalog()
 
+    def _tool_usage_snapshot(self) -> Dict[str, int]:
+        with self._tool_usage_lock:
+            return dict(self._tool_usage)
+
     # ---------- чат ----------
 
-    def _history(self, chat_id: str) -> List[dict]:
+    # ---------- durable-план ----------
+
+    @staticmethod
+    def _task_key(uid: Optional[str], chat_id: str):
+        return ((uid or "").strip() or "local_user",
+                (chat_id or "").strip() or "default")
+
+    def _task_get(self, uid: Optional[str], chat_id: str) -> Optional[dict]:
+        if self.tasks is None:
+            return None
+        key_uid, key_chat = self._task_key(uid, chat_id)
+        try:
+            return self.tasks.get(key_uid, key_chat)
+        except Exception as exc:                  # noqa: BLE001 — план не должен ронять чат
+            self.log_error("план задачи: чтение", exc)
+            return None
+
+    def list_tasks(self, uid: Optional[str], chat_id: Optional[str] = None,
+                   limit: int = 20) -> List[dict]:
+        """Незавершённые durable-задачи пользователя; с chat_id — конкретная задача."""
+        if self.tasks is None:
+            return []
+        key_uid, key_chat = self._task_key(uid, chat_id or "")
+        try:
+            if chat_id is not None:
+                rec = self.tasks.get(key_uid, key_chat)
+                return [rec] if rec else []
+            return self.tasks.active(key_uid, max(1, int(limit)))
+        except Exception as exc:                  # noqa: BLE001 — список задач не роняет ответ
+            self.log_error("задачи: чтение", exc)
+            return []
+
+    def _task_saver(self, uid: Optional[str], chat_id: str, goal: str,
+                    current: Optional[dict]) -> Callable[[List[dict]], None]:
+        """Замкнуть todo_write на TaskStore: каждый вызов плана сразу durable."""
+        key_uid, key_chat = self._task_key(uid, chat_id)
+        state = {"rec": current}
+
+        def save(items: List[dict]) -> None:
+            if self.tasks is None:
+                return
+            done = bool(items) and all(str(i.get("status") or "") == "done" for i in items)
+            rec = state["rec"] or {}
+            # Продолжение активной задачи не переписывает её цель словом «продолжай».
+            new_goal = (rec.get("goal") or "") if rec.get("status") == "active" and not done \
+                else (goal or rec.get("goal") or "")
+            try:
+                state["rec"] = self.tasks.save(key_uid, key_chat, goal=new_goal, plan=items,
+                                               status="done" if done else "active")
+            except Exception as exc:              # noqa: BLE001 — in-memory план остаётся рабочим
+                self.log_error("план задачи: запись", exc)
+
+        return save
+
+    def _task_add_step(self, uid: Optional[str], chat_id: str, step: dict) -> None:
+        if self.tasks is None:
+            return
+        rec = self._task_get(uid, chat_id)
+        if not rec or rec.get("status") != "active":
+            return
+        key_uid, key_chat = self._task_key(uid, chat_id)
+        try:
+            self.tasks.add_step(key_uid, key_chat, step)
+        except Exception as exc:                  # noqa: BLE001
+            self.log_error("план задачи: шаг", exc)
+
+    def _hydrate_history(self, chat_id: str, uid: Optional[str]) -> List[dict]:
+        """Поднять последние реплики из ChatStore, если RAM-кэш пуст после рестарта."""
+        store = getattr(self, "chat_store", None)
+        if store is None or not uid:
+            return []
+        raw = chat_id or "default"
+        prefix = f"{uid}:"
+        if raw.startswith(prefix):                 # серверный scope → исходный id чата
+            raw = raw[len(prefix):]
+        try:
+            items = store.chat_messages(uid, raw)
+        except Exception as exc:                   # noqa: BLE001 — без истории чат работает
+            self.log_error("история чата: чтение", exc)
+            return []
+        turns: List[dict] = []
+        for m in items[-self.history_max:]:
+            if not isinstance(m, dict) or m.get("pending"):
+                continue
+            role, text = m.get("role") or "", str(m.get("text") or "")
+            if role not in ("user", "assistant") or not text.strip():
+                continue
+            turns.append({"role": role, "content": text})
+        return turns
+
+    def _history(self, chat_id: str, uid: Optional[str] = None) -> List[dict]:
+        key = chat_id or "default"
         with self.history_lock:
-            turns = self.history.get(chat_id or "default", [])[-CONTEXT_TURNS * 2:]
-            return [{"role": t["role"], "content": t["content"]} for t in turns]
+            turns = list(self.history.get(key, ()))
+        if not turns:
+            hydrated = self._hydrate_history(key, uid)
+            if hydrated:
+                with self.history_lock:
+                    if not self.history.get(key):
+                        self.history[key] = deque(hydrated[-self.history_max:],
+                                                  maxlen=self.history_max)
+                    turns = list(self.history.get(key, ()))
+        turns = turns[-CONTEXT_TURNS * 2:]
+        return [{"role": t["role"], "content": t["content"]} for t in turns]
 
     def _append_history(self, chat_id: str, role: str, content: str) -> None:
+        key = chat_id or "default"
         with self.history_lock:
-            self.history.setdefault(chat_id or "default", []).append({"role": role, "content": content})
+            buf = self.history.get(key)
+            if buf is None:
+                buf = self.history[key] = deque(maxlen=self.history_max)
+            buf.append({"role": role, "content": content})
 
     def _call_tool(self, tools: ChatTools, name: str, args: dict, on_delta, step: int = 0) -> Outcome:
         """Исполняет инструмент и сообщает интерфейсу о ходе: running → done/error, источники.
@@ -1228,6 +1394,9 @@ class App:
         on_delta("tool", {"id": cid, "name": name, "status": "running", "step": step,
                           "label": tools.describe(name, args)})
         out = tools.run(name, args)
+        if out.ok:
+            with self._tool_usage_lock:
+                self._tool_usage[name] = self._tool_usage.get(name, 0) + 1
         on_delta("tool", {"id": cid, "name": name, "status": "done" if out.ok else "error",
                           "step": step, "label": out.label, "detail": out.detail,
                           "ms": int((time.monotonic() - started) * 1000),
@@ -1352,13 +1521,20 @@ class App:
         # Инструменты: локальные + динамический каталог MCP (image_generate, triplex_*, ...).
         mcp_specs = self._mcp_tool_specs()
         memory_scope = f"chat:{uid or 'anon'}:{chat_id or 'default'}"
+        # Durable-план: незавершённая задача прошлого хода поднимается и в tools.todos,
+        # и в системный контекст, чтобы модель продолжала, а не начинала заново.
+        plan_rec = self._task_get(uid, chat_id)
+        resume_plan = plan_rec if plan_rec and plan_rec.get("status") == "active" else None
+        plan_save = self._task_saver(uid, chat_id, message, plan_rec)
         tools = ChatTools(recall=lambda q, k: self._tool_recall(q, k, scope=memory_scope, remember_thought=True),
                           remember=lambda text: self._tool_remember(text, chat_id, uid=uid),
                           mcp_call=self._mcp_tool_call if self.mcp_tools_enabled else None,
                           mcp_specs=mcp_specs,
                           workspace=self.workspace,
                           on_event=lambda kind, payload: on_delta(kind, payload),
-                          memory=self.memory if self.memory_enabled else None)
+                          memory=self.memory if self.memory_enabled else None,
+                          plan_load=lambda: list((resume_plan or {}).get("plan") or []),
+                          plan_save=plan_save)
         # Субагент получает инструменты текущего хода (без записи и без рекурсии).
         # Подключаем до available(): иначе инструмент subagent не попадёт в каталог.
         names = tools.available(web=web, memory=self.memory_enabled)
@@ -1366,6 +1542,8 @@ class App:
             task, tools, names, requested, on_delta, is_cancelled, origin=message))
         names = tools.available(web=web, memory=self.memory_enabled)
         specs = tools.specs(names)
+        if resume_plan and tools.todos:           # интерфейс сразу видит восстановленный план
+            on_delta("todo", tools.todos)
         # Основной аргумент для теговых вызовов вида <tool>значение</tool>:
         # берём первый обязательный параметр схемы (у MCP-инструментов — query).
         primary: Dict[str, str] = {}
@@ -1377,10 +1555,23 @@ class App:
             elif "query" in (_params.get("properties") or {}):
                 primary[_name] = "query"
         # Схемы нужны и для системной инструкции, и для запроса к модели.
-        # TOOL_NATIVE_MAX=0 — отправляем все доступные схемы.
+        # TOOL_NATIVE_MAX=N — первые N схем; 0 — автоподбор под задачу (TOOL_SELECT_MAX),
+        # а не «все схемы»: 40+ функций вытесняют результаты инструментов.
         native_tools = None
         if self.env.get("TOOL_NATIVE", "0") == "1" and names:
-            native_names = names[:lim["native_max"]] if lim["native_max"] else names
+            if lim["native_max"]:
+                native_names = names[:lim["native_max"]]
+            else:
+                # 0 = не «все схемы», а автоподбор под задачу: 40+ функций в
+                # контексте локальной модели вытесняют результаты инструментов.
+                budget = int(_env_num(self.env, "TOOL_SELECT_MAX", 24, 4, 60))
+                plan_text = ""
+                if resume_plan:
+                    plan_text = " ".join([str(resume_plan.get("goal") or "")] + [
+                        str(i.get("text") or "") for i in resume_plan.get("plan") or []
+                        if isinstance(i, dict)])
+                native_names = select_tools(message + " " + plan_text, names, specs,
+                                            limit=budget, usage=self._tool_usage_snapshot())
             native_tools = [{"type": "function", "function": {
                 "name": n,
                 "description": (specs.get(n) or {}).get("description", ""),
@@ -1421,7 +1612,8 @@ class App:
             system.append(ident)
         # Оставляем место персоне, инструкциям инструментов и протоколу оркестрации.
         rules = self._agent_context(user_text, names,
-                                    budget=lim["system_max"] - 2600)
+                                    budget=lim["system_max"] - 2600, plan=resume_plan,
+                                    tools=tools)
         if rules:
             system.append(rules)
         mem = self.memory_context(user_text)
@@ -1446,7 +1638,7 @@ class App:
             system_text = _fit_text(system_text, system_cap)
             fit_notes.append(f"системный контекст сокращён: {before} → {len(system_text)} симв.")
         messages: List[dict] = [{"role": "system", "content": system_text}] if system_text else []
-        messages += self._history(chat_id)
+        messages += self._history(chat_id, uid=uid)
         content = user_text + ("\n\n" + note if note else "")
         messages.append({"role": "user", "content": content})
         # История — самое дешёвое, что можно убрать без потери текущего вопроса.
@@ -2001,6 +2193,10 @@ class App:
         # использованные навыки и внешние сигналы (ошибки инструментов, обрыв).
         self._record_episode(uid=uid, chat_id=chat_id, message=message, answer=answer,
                              stop_reason=stop_reason, failures=failures, trace=trace, tools=tools)
+        self._task_add_step(uid, chat_id, {
+            "at": time.time(), "message": _preview(message, 200), "stop": stop_reason,
+            "tools": list(trace[:12]), "failures": int(failures or 0),
+            "answer_chars": len(answer or "")})
         if answer:
             # Компактный след кладём в реплику пользователя: следующий ход знает,
             # что уже сделано, и в истории не появляется два ассистента подряд.

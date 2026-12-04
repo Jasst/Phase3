@@ -155,6 +155,7 @@ class Workspace:
             if status != "active" and not include_inactive:
                 continue
             out.append({"name": name, "description": meta.get("description", ""),
+                        "triggers": meta.get("triggers", ""),
                         "updated": meta.get("updated", ""), "status": status})
         return out
 
@@ -229,15 +230,21 @@ class Workspace:
             os.remove(os.path.join(hist, old))
 
     def skill_match(self, text: str, k: int = 2, min_score: int = 2) -> List[dict]:
-        """Навыки, релевантные запросу: совпадения токенов в имени, описании и triggers.
+        """Навыки, релевантные запросу: токены имени, описания и triggers.
+
+        Имя и триггеры весят вдвое: это курируемые условия применения, а описание —
+        общий текст. Один точный триггер уже достаточен (score=2), тогда как по
+        описанию нужно два общих слова. Раньше triggers вообще не читались.
         Пустой список, если совпадений мало — чтобы не засорять контекст."""
         q = set(_tokens(text))
         if not q:
             return []
         scored = []
         for item in self.skill_list():
-            hay = set(_tokens(item["name"].replace("-", " ") + " " + item["description"]))
-            score = len(q & hay)
+            name_t = set(_tokens(item["name"].replace("-", " ")))
+            trigger_t = set(_tokens(item.get("triggers") or ""))
+            desc_t = set(_tokens(item["description"]))
+            score = 2 * len(q & (name_t | trigger_t)) + len(q & desc_t)
             if score >= min_score:
                 scored.append((score, item["name"]))
         scored.sort(key=lambda x: (-x[0], x[1]))

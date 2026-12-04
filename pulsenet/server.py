@@ -87,6 +87,8 @@ class ChatJob:
                  assistant_msg_id: str = ""):
         self.chat_id = chat_id
         self.message = message
+        self.created = time.time()
+        self.finished = None
         self.web = web
         self.model = model
         # Для синхронизации чатов между устройствами: сервер сам дописывает
@@ -123,12 +125,14 @@ class ChatJob:
             self.answer = answer
             self.index_pending = index_pending
             self.status = status
+            self.finished = time.time()
 
     def fail(self, error, index_pending):
         with self._lock:
             self.error = str(error)
             self.index_pending = index_pending
             self.status = "error"
+            self.finished = time.time()
 
     def snapshot(self):
         with self._lock:
@@ -178,11 +182,43 @@ class ChatJobs:
         self.notifier = notifier
         self._lock = threading.Lock()
         self._jobs = {}
+        env = getattr(app, "env", {}) or {}
+        try:
+            self.ttl = max(60.0, float(env.get("PULSENET_JOB_TTL", 3600)))
+        except (TypeError, ValueError):
+            self.ttl = 3600.0
+        try:
+            self.max_jobs = max(16, int(float(env.get("PULSENET_JOB_MAX", 500))))
+        except (TypeError, ValueError):
+            self.max_jobs = 500
+
+    def _evict_locked(self) -> None:
+        """Убрать завершённые задания по TTL и не дать словарю расти без предела."""
+        now = time.time()
+        stuck = max(self.ttl * 6, 6 * 3600.0)   # зависшая генерация не должна жить вечно
+        for cid, job in list(self._jobs.items()):
+            if job.snapshot()["status"] == "running":
+                if now - job.created > stuck:
+                    self._jobs.pop(cid, None)
+            elif now - (job.finished or job.created) > self.ttl:
+                self._jobs.pop(cid, None)
+        if len(self._jobs) <= self.max_jobs:
+            return
+
+        def rank(kv):
+            job = kv[1]
+            return (job.snapshot()["status"] == "running", job.finished or job.created)
+
+        for cid, _ in sorted(self._jobs.items(), key=rank):
+            if len(self._jobs) <= self.max_jobs:
+                break
+            self._jobs.pop(cid, None)
 
     def start(self, chat_id: str, message: str, web: bool = False, model: str = "",
               uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
               assistant_msg_id: str = ""):
         with self._lock:
+            self._evict_locked()
             current = self._jobs.get(chat_id)
             if current is not None and current.snapshot()["status"] == "running":
                 return current, False
@@ -255,6 +291,7 @@ class ChatJobs:
 
     def get(self, chat_id: str):
         with self._lock:
+            self._evict_locked()
             return self._jobs.get(chat_id)
 
     def stop(self, chat_id: str) -> bool:
@@ -984,6 +1021,22 @@ def _tts_speak(h, b, _q):
     h.send_bytes(data, "audio/wav")
 
 
+def _tasks(h, _b, q):
+    """Незавершённые durable-задачи; ?chat_id=... — конкретный чат, ?limit=N."""
+    handler = getattr(h.app, "list_tasks", None)
+    if not callable(handler):
+        return h.send_json({"tasks": []})
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    params = q if isinstance(q, dict) else {}
+    raw_chat = (params.get("chat_id") or [None])[0]
+    chat_id = None if raw_chat is None else _scope_id(h, str(raw_chat))
+    try:
+        limit = max(1, min(100, int((params.get("limit") or [20])[0])))
+    except (TypeError, ValueError):
+        limit = 20
+    return h.send_json({"tasks": handler(uid, chat_id=chat_id, limit=limit)})
+
+
 def _selfdev_summary(h, _b, _q):
     """Сводка S-слоя: эпизоды, калибровка, навыки и их ворота."""
     handler = getattr(h.app, "selfdev_summary", None)
@@ -1078,6 +1131,7 @@ ROUTES = {
     ("POST", "/api/memory/recombine"): _recombine,
     ("POST", "/api/memory/edit"): _edit_fact,
     ("POST", "/api/memory/forget"): _forget,
+    ("GET", "/api/tasks"): _tasks,
     ("GET", "/api/selfdev/summary"): _selfdev_summary,
     ("POST", "/api/selfdev/signal"): _selfdev_signal,
     ("POST", "/api/selfdev/promote"): _selfdev_promote,
@@ -1111,6 +1165,7 @@ def make_server(app, host="127.0.0.1", port=8000, web_dir=WEB_DIR_DEFAULT, auth=
     _H.settings_store = settings_store
     _H.token_store = token_store
     app.token_store = token_store
+    app.chat_store = chat_store
     _H.chat_notifier = notifier
     _H.jobs = ChatJobs(app, store=chat_store, notifier=notifier)
 

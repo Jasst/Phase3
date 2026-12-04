@@ -64,7 +64,8 @@ def agent_limits(env: Optional[dict] = None) -> dict:
         # Потолки системного промпта и всего запроса, чтобы локальная модель не обрезалась
         "system_max": _env_int(env, "AGENT_SYSTEM_MAX_CHARS", 6000, 1000, 30000),
         "context_max": _env_int(env, "AGENT_CONTEXT_MAX_CHARS", 20000, 4000, 60000),
-        # 0 — отправлять все доступные схемы, а не только первые N.
+        # 0 — не жёсткий лимит: основной ход автовыбирает TOOL_SELECT_MAX схем
+        # (ядро + релевантные задаче), обнаружение MCP не ограничивается; N>0 — первые N.
         "native_max": _env_int0(env, "TOOL_NATIVE_MAX", 10, 30),
         "image_timeout": _env_int(env, "MCP_TOOL_TIMEOUT_IMAGE", 300, 30, 900),
         # параллельные вызовы в одном шаге: сколько принимаем и сколько выполняем одновременно

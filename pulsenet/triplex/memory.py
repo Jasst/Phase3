@@ -384,28 +384,53 @@ class TriplexMemory:
                extractor: Optional[Callable[[str], Dict[str, List[dict]]]] = None) -> dict:
         """extractor — разовый экстрактор для этого документа (например, под выбранную в чате модель).
         Без него используется экстрактор памяти по умолчанию."""
+        # 1) Документ и чанки фиксируются быстро; сетевые эмбеддинги и LLM-экстрактор
+        #    идут вне глобального lock. Иначе один ingest на 30 секунд останавливал
+        #    recall/think всех пользователей.
         with self._lock:
             doc = self.docs.add(text, session_id=session_id, role=role, recorded_at=recorded_at, agent=agent)
             for c in doc.chunks:
                 self._chunk_by_id[c.chunk_id] = c
-            if doc.chunks and not all(c.chunk_id in self.chunk_index.pos for c in doc.chunks):
-                vecs = self.encoder.embed([c.text for c in doc.chunks])
-                for c, v in zip(doc.chunks, vecs):
-                    self.chunk_index.add(c.chunk_id, v)
-                    self.chunk_lsh.add(c.chunk_id, v)
-            out = {"doc_id": doc.doc_id, "status": "ok", "facts": [],
-                   "needs_confirmation": [], "relations_proposed": [], "dropped": []}
-            use_extractor = extractor or self.extractor
-            if use_extractor is None:
-                out["status"] = "no_extractor"
-                return out
-            try:
-                extracted = use_extractor(doc.text)
-            except Exception as exc:                          # I8: документ сохранён, фактов нет
-                out["status"] = "extraction_failed"
-                out["error"] = str(exc)
-                return out
+            need_chunks = [c for c in doc.chunks if c.chunk_id not in self.chunk_index.pos]
+        out = {"doc_id": doc.doc_id, "status": "ok", "facts": [],
+               "needs_confirmation": [], "relations_proposed": [], "dropped": []}
+        chunk_vecs = self.encoder.embed([c.text for c in need_chunks]) if need_chunks else None
+        if need_chunks:                       # документ ищется сразу, ещё до экстракции
+            with self._lock:
+                self._add_chunk_vectors(need_chunks, chunk_vecs)
+        use_extractor = extractor or self.extractor
+        if use_extractor is None:
+            out["status"] = "no_extractor"
+            return out
+        try:
+            extracted = use_extractor(doc.text)
+        except Exception as exc:                          # I8: документ сохранён, фактов нет
+            out["status"] = "extraction_failed"
+            out["error"] = str(exc)
+            return out
 
+        # 2) Прогреваем кэш эмбеддингов для сущностей/отношений одним батчем:
+        #    link_entity/normalize_relation внутри lock тогда работают с кэшем.
+        fact_rows = [f for f in (extracted.get("facts") or []) if isinstance(f, dict)
+                     and f.get("s") and f.get("r") and f.get("o")]
+        names = []
+        rels = []
+        for f in fact_rows:
+            names.extend([str(f["s"]), str(f["o"])])
+            rels.append(str(f["r"]))
+        if names:
+            self.encoder.embed(list(dict.fromkeys(names)))
+        if rels:
+            self.encoder.embed(list(dict.fromkeys(rels)))
+        # Векторы фактов считаем по сырой триаде до lock; это дешевле, чем
+        # сетевой вызов на каждый новый факт уже под глобальным lock.
+        fact_vecs: Dict[Tuple[str, str, str], object] = {}
+        if fact_rows:
+            keys = list(dict.fromkeys((str(f["s"]), str(f["r"]), str(f["o"])) for f in fact_rows))
+            vecs = self.encoder.embed([f"{s} {r} {o}" for s, r, o in keys])
+            fact_vecs = dict(zip(keys, vecs))
+
+        with self._lock:
             types = {e["name"].lower(): e["type"] for e in extracted.get("entities", [])
                      if not is_noise_entity(e["name"])}
             valid_from = doc.recorded_at
@@ -466,12 +491,21 @@ class TriplexMemory:
                                          "old_fact_id": exc.old_fact_id})
                     continue
                 if fact.fact_id not in self.fact_index.pos:
-                    v = self.encoder.embed([self._fact_text(fact)])[0]
+                    v = fact_vecs.get((str(f["s"]), str(f["r"]), str(f["o"])))
+                    if v is None:
+                        v = self.encoder.embed([self._fact_text(fact)])[0]
                     self.fact_index.add(fact.fact_id, v)
                     self.fact_lsh.add(fact.fact_id, v)
                 out["facts"].append({"status": "ok", "fact_id": fact.fact_id,
                                      "text": self._fact_text(fact), "confidence": round(conf, 4)})
             return out
+
+    def _add_chunk_vectors(self, chunks, vecs) -> None:
+        if vecs is None:
+            return
+        for c, v in zip(chunks, vecs):
+            self.chunk_index.add(c.chunk_id, v)
+            self.chunk_lsh.add(c.chunk_id, v)
 
     # ---------- decay / archive (A5) ----------
 
@@ -509,10 +543,18 @@ class TriplexMemory:
                scope: str = "", remember_thought: bool = True, adaptive: bool = True,
                parent_thought_id: Optional[str] = None,
                open_questions_limit: int = 5, min_confidence: float = 0.7) -> dict:
+        # Эмбеддинги запроса и подцелей — вне lock: сетевой эмбеддер не должен
+        # блокировать чтения памяти других чатов.
+        as_of = as_of or _now()
+        t = _dt(as_of)
+        qv = self.encoder.embed_query([query])[0]     # запрос: у nomic/e5 свой префикс
+        subs = split_goal(goal) if adaptive and activate else []
+        if subs:
+            cue_vecs = [self.encoder.embed_query([s])[0] for s in subs]
+        else:
+            cue_vecs = [qv]
+        activation_layer.prewarm_relation_vectors(self)
         with self._lock:
-            as_of = as_of or _now()
-            t = _dt(as_of)
-            qv = self.encoder.embed_query([query])[0]     # запрос: у nomic/e5 свой префикс
             live = self.journal.query(as_of=as_of)
             if not include_archived:
                 live = [f for f in live if not self.is_archived(f, t)]
@@ -520,16 +562,9 @@ class TriplexMemory:
             allowed = set(by_id)
 
             # Phase4+: цель разлагается на подцели и участвует уже в отборе seeds.
-            subs = split_goal(goal) if adaptive and activate else []
             budget = plan_budget(len(live), goal, k_facts, steps) if adaptive and activate else {
                 "steps": steps, "top_k": max(coarse, k_facts * 2), "fanout": 4,
                 "beam": 1, "subgoals": []}
-            if subs:
-                # Чистые кью подцелей: если смешать их с query, цель перестаёт
-                # различать факты, одинаково близкие к самому вопросу.
-                cue_vecs = [self.encoder.embed_query([s])[0] for s in subs]
-            else:
-                cue_vecs = [qv]
 
             # Stage 1: coarse
             seeds: List[str] = []
@@ -730,20 +765,26 @@ class TriplexMemory:
                            k: int = 8, steps: int = 3, scope: str = "",
                            parent_thought_id: Optional[str] = None, adaptive: bool = True) -> dict:
         """Координированный multi-stream think: несколько потоков активации + синтез."""
+        # Векторы всех потоков считаются до lock: один embed_query на подцель
+        # больше не держит глобальную память на время сетевого вызова.
+        as_of = as_of or _now()
+        t = _dt(as_of)
+        qv = self.encoder.embed_query([query])[0]
+        specs = self._thought_stream_specs(query, goal)
+        stream_cues = []
+        for spec in specs:
+            subs = split_goal(spec["goal"]) if adaptive else [spec["goal"]]
+            cue_vecs = [self.encoder.embed_query([s])[0] for s in subs] if subs else [qv]
+            stream_cues.append((subs, cue_vecs))
+        activation_layer.prewarm_relation_vectors(self)
         with self._lock:
-            as_of = as_of or _now()
-            t = _dt(as_of)
             live = self.journal.query(as_of=as_of)
             live = [f for f in live if not self.is_archived(f, t)]
             by_id = {f.fact_id: f for f in live}
             allowed = set(by_id)
-            qv = self.encoder.embed_query([query])[0]
-            specs = self._thought_stream_specs(query, goal)
             streams = []
-            for spec in specs:
+            for spec, (subs, cue_vecs) in zip(specs, stream_cues):
                 subgoal = spec["goal"]
-                subs = split_goal(subgoal) if adaptive else [subgoal]
-                cue_vecs = [self.encoder.embed_query([s])[0] for s in subs] if subs else [qv]
                 budget = plan_budget(len(live), subgoal, k, steps) if adaptive else {
                     "steps": steps, "top_k": max(12, k * 2), "fanout": 4, "beam": 2, "subgoals": subs}
                 # seed selection

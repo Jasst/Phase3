@@ -127,7 +127,7 @@ class CachedEncoder:
 
     Тег включает имя модели, размерность, пулинг и префиксы: смена любого из них даёт новый кэш.
     """
-    def __init__(self, inner, path: str, tag: str):
+    def __init__(self, inner, path: str, tag: str, max_entries: Optional[int] = None):
         self.inner = inner
         self.path = path
         self.tag = tag
@@ -138,6 +138,12 @@ class CachedEncoder:
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        self.evictions = 0
+        try:
+            self.max_entries = max(0, int(max_entries if max_entries is not None
+                                          else os.environ.get("TRIPLEX_EMBED_CACHE_MAX", "12000")))
+        except (TypeError, ValueError):
+            self.max_entries = 12000
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
@@ -151,6 +157,33 @@ class CachedEncoder:
                             self._mem[rec["k"]] = vec.copy()
                     except (ValueError, KeyError):
                         continue          # битая строка кэша — просто пересчитаем
+            self._trim(keep=set())
+            # Файл мог накопить в разы больше живых записей: переписываем при старте.
+            try:
+                if os.path.getsize(path) > max(2 * 1024 * 1024,
+                                                self.max_entries * (self.dim * 6 + 120)):
+                    self._rewrite()
+            except OSError:
+                pass
+
+    def _trim(self, keep: set) -> None:
+        """LRU-подобное ограничение: вытесняем самые старые, кроме текущего батча."""
+        if self.max_entries <= 0:
+            return
+        while len(self._mem) > self.max_entries:
+            oldest = next(iter(self._mem))
+            if oldest in keep:
+                break
+            self._mem.pop(oldest, None)
+            self.evictions += 1
+
+    def _rewrite(self) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            for key, vec in self._mem.items():
+                f.write(json.dumps({"k": key, "v": base64.b64encode(
+                    vec.astype(np.float32).tobytes()).decode("ascii")}) + "\n")
+        os.replace(tmp, self.path)
 
     def _key(self, kind: str, text: str) -> str:
         return hashlib.sha1(f"{self.tag}\0{kind}\0{text}".encode("utf-8")).hexdigest()
@@ -172,8 +205,10 @@ class CachedEncoder:
                     v32 = vec.astype(np.float32)
                     self._mem[k] = v32
                     f.write(json.dumps({"k": k, "v": base64.b64encode(v32.tobytes()).decode("ascii")}) + "\n")
+                # Кэш восстановим: fsync на каждый батч только тормозил индексацию.
                 f.flush()
-                os.fsync(f.fileno())
+                self._trim(keep=set(keys))
+                return np.stack([self._mem[k] for k in keys])
         with self._lock:
             return np.stack([self._mem[k] for k in keys])
 

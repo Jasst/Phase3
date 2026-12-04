@@ -54,7 +54,7 @@ def test_episode_index_is_per_uid(tmp_path):
 
 def _impulse(title="Импульс: проверка деплоя", trigger="проверка деплоя"):
     return {"title": title, "trigger": trigger,
-            "body": "Цель: проверка деплоя\nПуть: f1 → f2\nИсходы: accepted",
+            "body": "Цель: проверка деплоя\n1. Проверь контейнеры.\n2. Сверь порт и логи.",
             "thought_ids": ["t-1"], "open_questions": ["какой порт?"]}
 
 
@@ -62,7 +62,6 @@ def test_self_signal_cannot_promote_skill(tmp_path):
     ws = Workspace(str(tmp_path))
     ledger = SkillLedger(str(tmp_path), "u1", ws, {"min_runs": 3, "min_rate": 0.8})
     name = ledger.observe(_impulse())["name"]
-
     for _ in range(5):
         out = ledger.signal(name, True, "model")
         assert out["status"] == "ignored_self_signal"
@@ -269,3 +268,20 @@ def test_debate_uses_three_roles_and_records_episode(tmp_path):
     assert out["chosen_index"] == 2
     assert out["system_block"]
     assert EpisodeStore(str(tmp_path / "ws"), "u1").stats()["episodes"] == 1
+
+
+def test_raw_impulse_request_is_not_saved_as_skill(tmp_path):
+    from pulsenet.selfdev.skills import skill_quality_reason
+    raw = {"title": "Ты осознаёшь себя через инструменты?",
+           "trigger": "вызови memory_impulses и кратко перечисли выводы о себе",
+           "body": "Вызови memory_impulses и кратко перечисли, какие выводы о себе ты видишь?"}
+    assert skill_quality_reason(raw["title"], raw["trigger"], raw["body"]) == "no_procedure"
+    ledger = SkillLedger(str(tmp_path), "u1", Workspace(str(tmp_path)))
+    out = ledger.observe(raw)
+    assert out["status"] == "skipped" and out["reason"].startswith("low_quality:")
+    assert ledger._load() == {}
+
+    good = {"title": "Проверка деплоя", "trigger": "проверить деплой после выката",
+            "body": "## Шаги\n1. Проверь контейнеры.\n2. Сверь порт и логи."}
+    assert ledger.observe(good)["status"] == "candidate"
+    assert "procedure" in ledger.gates(ledger._load()[next(iter(ledger._load()))])
