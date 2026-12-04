@@ -37,6 +37,8 @@
   POST /api/memory/ingest      сохранить текст (синхронно, с экстракцией)
   POST /api/memory/search      поиск (recall)
   POST /api/memory/think       фаза 4: импульс по графу (query + goal) → мысль
+  POST /api/memory/speak       голос графа: мысль → проверенная речь + фразы для TTS
+  POST /api/memory/chain       диалогичная цепочка мысли: шаг → уточнение → продолжение
   POST /api/memory/confirm     подтвердить / опровергнуть факт
   POST /api/memory/retract     отозвать факт
   POST /api/memory/link        привязать написание к сущности
@@ -781,6 +783,41 @@ def _think(h, b, _q):
     h.send_json(result)
 
 
+def _speak(h, b, _q):
+    """Голос графа: мысль → проверенный текст и фразы для последующей озвучки."""
+    query = (b.get("query") or "").strip()
+    if not query:
+        raise ValueError("пустой запрос")
+    handler = getattr(h.app, "speak_thought", None)
+    if not callable(handler):
+        return h.send_json({"error": "voice недоступен"}, 503)
+    h.send_json(handler(
+        query,
+        goal=str(b.get("goal") or ""),
+        model=str(b.get("model") or ""),
+        scope="web:" + (getattr(h, "uid", None) or ""),
+        k=int(b.get("k", 8)),
+        steps=int(b.get("steps", 3)),
+        min_confirmed=int(b.get("min_confirmed", 0)),
+    ))
+
+
+def _chain(h, b, _q):
+    """Цепочка мысли: action=start|next|status, шаг за шагом с уточнениями."""
+    action = str(b.get("action") or "").strip().lower()
+    uid = getattr(h, "uid", None) or ""
+    model = str(b.get("model") or "")
+    if action == "status":
+        return h.send_json(h.app.chain_status(uid))
+    if action == "next" or (not str(b.get("query") or "").strip()
+                            and str(b.get("reply") or "").strip()):
+        out = h.app.chain_next(uid=uid, reply=str(b.get("reply") or ""), model=model)
+    else:
+        out = h.app.chain_start(str(b.get("query") or ""), goal=str(b.get("goal") or ""),
+                                uid=uid, model=model)
+    h.send_json(out)
+
+
 def _confirm(h, b, _q):
     h.send_json(h.app.memory.confirm(str(b.get("fact_id", "")), bool(b.get("yes"))))
 
@@ -1029,6 +1066,8 @@ ROUTES = {
     ("POST", "/api/memory/ingest"): _ingest,
     ("POST", "/api/memory/search"): _search,
     ("POST", "/api/memory/think"): _think,
+    ("POST", "/api/memory/speak"): _speak,
+    ("POST", "/api/memory/chain"): _chain,
     ("POST", "/api/memory/confirm"): _confirm,
     ("POST", "/api/memory/retract"): _retract,
     ("POST", "/api/memory/link"): _link,
