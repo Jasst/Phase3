@@ -1114,6 +1114,30 @@ class TriplexMemory:
         now = _dt(at) if at else _dt(_now())
         return f.valid_to is None or _dt(f.valid_to) > now
 
+    def associations(self, fact_ids, limit: int = 8) -> List[dict]:
+        """Соседи сущностей фокуса в графе: контекст для голоса, не доказательство.
+
+        Вес — уверенность соседнего факта. Факты самого фокуса и фактов с ещё
+        не живыми концами не возвращаются.
+        """
+        seeds = {str(x) for x in (fact_ids or []) if str(x) in self.journal.facts}
+        if not seeds:
+            return []
+        seed_entities = set()
+        for fid in seeds:
+            f = self.journal.facts[fid]
+            seed_entities |= {f.s, f.o}
+        live = [f for f in self.journal.facts.values() if self.fact_is_live(f.fact_id)]
+        adj = self._adjacency(live)
+        best: dict = {}
+        for ent in seed_entities:
+            for f in adj.get(ent, []):
+                if f.fact_id in seeds or not self.fact_is_live(f.fact_id):
+                    continue
+                best[f.fact_id] = max(best.get(f.fact_id, 0.0), float(f.confidence))
+        ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:max(0, int(limit))]
+        return [{"fact_id": fid, "text": self.fact_text(fid), "weight": round(w, 3)} for fid, w in ranked]
+
     def fact_text(self, fid: str) -> str:
         """Актуальный текст факта по id; для неизвестного id — сам id."""
         f = self.journal.facts.get(fid)

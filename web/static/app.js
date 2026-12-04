@@ -71,6 +71,10 @@
     ingestText: $('ingestText'), ingestBtn: $('ingestBtn'), ingestOut: $('ingestOut'),
     graphReload: $('graphReload'), graphLive: $('graphLive'), graphStats: $('graphStats'),
     graphPaths: $('graphPaths'), graphTrace: $('graphTrace'), graphNotes: $('graphNotes'),
+    graphVoice: $('graphVoice'), graphSpeakBtn: $('graphSpeakBtn'),
+    chainStartBtn: $('chainStartBtn'), chainNextBtn: $('chainNextBtn'),
+    chainReply: $('chainReply'), chainBar: $('chainBar'),
+    chainView: $('chainView'), chainStatus: $('chainStatus'),
     graphRelayout: $('graphRelayout'),
     graphThinkForm: $('graphThinkForm'), graphThinkQuery: $('graphThinkQuery'),
     graphThinkGoal: $('graphThinkGoal'),
@@ -2700,9 +2704,9 @@
     box.hidden = false;
     box.appendChild(el('span', 'trace-title', 'Пути мысли:'));
     graph.paths.forEach((p, i) => {
-      const reason = p.reason === 'primary' ? 'основной'
-        : p.reason === 'top_end' ? 'другой конец'
-        : p.reason === 'alternate_parent' ? 'другой родитель' : p.reason;
+      const reason = p.reason === 'primary' ? 'основной путь'
+        : p.reason === 'top_end' ? 'другой финал'
+        : p.reason === 'alternate_parent' ? 'обход через другое звено' : p.reason;
       const chip = el('button', 'path-chip' + (i === graph.pathIndex ? ' on' : ''),
         '#' + (i + 1) + ' ' + reason + ' · ' + p.score.toFixed(3));
       chip.type = 'button';
@@ -2784,7 +2788,7 @@
     const thought = data.thought || null;
     const pathLen = (thought && thought.path_length) || 0;
     const subgoals = (thought && thought.subgoals) || [];
-    els.graphStats.textContent = 'нейронов: ' + nodes.length + ' · связей: ' + edges.length +
+    els.graphStats.textContent = 'Карта — нейронов: ' + nodes.length + ' · связей: ' + edges.length +
       ' · всего фактов: ' + (totals.facts ?? 0) + ' · новых за сессию: ' + fresh +
       (active ? ' · под током: ' + active : '') +
       (pathLen ? ' · путь мысли: ' + pathLen + '/' + graph.paths.length : '') +
@@ -3582,6 +3586,170 @@
       els.graphStats.textContent = 'Ошибка импульса: ' + (err.message || err);
     } finally {
       if (btn) btn.disabled = false;
+    }
+  }
+
+  // Видимый прогресс ожидания LLM: пользователь видит, что сервер думает, а не висит.
+  function waitProgress(node, base) {
+    if (!node) return () => {};
+    const t0 = Date.now();
+    node.textContent = base + ' · 0 с';
+    const timer = setInterval(() => {
+      node.textContent = base + ' · ' + Math.round((Date.now() - t0) / 1000) + ' с';
+    }, 1000);
+    return () => clearInterval(timer);
+  }
+
+  // Голос графа: сервер собирает мысль и проверяет каждую цитату; здесь только показ и TTS.
+  let graphVoiceToken = 0;
+  let graphVoiceAudio = null;
+  let graphVoiceUrl = '';
+  function stopGraphAudio() {
+    if (graphVoiceAudio) {
+      graphVoiceAudio.pause();
+      graphVoiceAudio.onended = null;
+      graphVoiceAudio.onerror = null;
+    }
+    graphVoiceAudio = null;
+    if (graphVoiceUrl) URL.revokeObjectURL(graphVoiceUrl);
+    graphVoiceUrl = '';
+  }
+  async function runGraphSpeak() {
+    const query = (els.graphThinkQuery.value || '').trim();
+    const goal = (els.graphThinkGoal.value || '').trim();
+    if (!query) {
+      els.graphStats.textContent = 'Введите вопрос для озвучивания';
+      return;
+    }
+    const token = ++graphVoiceToken;
+    stopGraphAudio();
+    const btn = els.graphSpeakBtn;
+    if (btn) btn.disabled = true;
+    const stopProgress = waitProgress(els.graphStats, 'Граф думает над ответом (LLM)');
+    if (els.graphVoice) { els.graphVoice.hidden = true; els.graphVoice.textContent = ''; }
+    let spoken = '';
+    try {
+      const r = await api('POST', '/api/memory/speak', { query, goal });
+      if (token !== graphVoiceToken) return;
+      if (r.status === 'insufficient' || !r.text) {
+        els.graphStats.textContent = 'Голос графа: недостаточно данных — ' + (r.reason || 'нет фактов с источником');
+        return;
+      }
+      spoken = r.text;
+      const tone = r.tone && r.tone.style ? ' · тон: ' + r.tone.style : '';
+      els.graphStats.textContent = `Голос графа: ${r.status || 'template'} · `
+        + `${(r.fact_ids || []).length} проверенных ссылок`
+        + (r.readiness && r.readiness.conflicted ? ' · есть противоречие' : '') + tone;
+      if (els.graphVoice) {
+        els.graphVoice.textContent = r.text;
+        els.graphVoice.hidden = false;
+      }
+      const voice = currentVoice();
+      const segments = Array.isArray(r.segments) ? r.segments : [];
+      for (const seg of segments) {
+        if (token !== graphVoiceToken) return;
+        const url = await fetchTtsSegment(seg, voice);
+        if (token !== graphVoiceToken) { URL.revokeObjectURL(url); return; }
+        graphVoiceUrl = url;
+        await new Promise((resolve) => {
+          const audio = new Audio(url);
+          graphVoiceAudio = audio;
+          const done = () => {
+            if (graphVoiceAudio === audio) graphVoiceAudio = null;
+            if (graphVoiceUrl === url) { URL.revokeObjectURL(url); graphVoiceUrl = ''; }
+            resolve();
+          };
+          audio.onended = done;
+          audio.onerror = done;
+          audio.play().catch(done);
+        });
+      }
+    } catch (err) {
+      if (token === graphVoiceToken) {
+        const why = (err && err.message) ? ': ' + String(err.message).slice(0, 120) : '';
+        els.graphStats.textContent = 'Озвучка сервера недоступна' + why + '. Использую голос браузера';
+        if (spoken) legacySpeak(spoken, btn);
+      }
+    } finally {
+      stopProgress();
+      if (token === graphVoiceToken && btn) btn.disabled = false;
+    }
+  }
+
+  // Цепочка мысли: шаг за шагом, с уточняющими вопросами и TTS каждого шага.
+  let chainToken = 0;
+  function renderChain(out) {
+    const steps = Array.isArray(out.steps) ? out.steps : [];
+    if (els.chainView) {
+      els.chainView.hidden = !steps.length;
+      els.chainView.innerHTML = steps.map((s) => '<div class="chain-step"><b>' + Number(s.no || 0)
+        + '.</b> ' + escapeHtml(s.text || '') + '</div>').join('');
+      els.chainView.scrollTop = els.chainView.scrollHeight;
+    }
+    const awaiting = out.status === 'awaiting';
+    if (els.chainBar) els.chainBar.hidden = !(awaiting || out.status === 'open');
+    if (els.chainReply) {
+      els.chainReply.placeholder = awaiting
+        ? (out.question || 'Ответ на уточнение графа…')
+        : 'Ответ для следующего шага (необязательно)…';
+      if (awaiting) els.chainReply.focus();
+    }
+    if (els.chainStatus) {
+      els.chainStatus.hidden = false;
+      const tone = out.tone && out.tone.style ? ' · тон: ' + out.tone.style : '';
+      const status = awaiting ? 'граф ждёт уточнения: ' + (out.question || '')
+        : out.status === 'done' ? 'цепочка завершена'
+          : out.status === 'stuck' ? 'цепочка обрывается: нет новых звеньев'
+            : 'сделан шаг ' + steps.length + ' — можно продолжить';
+      els.chainStatus.textContent = 'Цепочка: ' + status
+        + (out.fact_ids && out.fact_ids.length ? ' · ссылок: ' + out.fact_ids.length : '') + tone;
+    }
+  }
+
+  async function speakChainStep(out, btn) {
+    const text = out.speech || '';
+    if (!text) return;
+    try {
+      const url = await fetchTtsSegment(text, currentVoice());
+      await new Promise((resolve) => {
+        const a = new Audio(url);
+        const done = () => { URL.revokeObjectURL(url); resolve(); };
+        a.onended = done;
+        a.onerror = done;
+        a.play().catch(done);
+      });
+    } catch (e) {
+      legacySpeak(text, btn);
+    }
+  }
+
+  async function runChain(action) {
+    const btn = action === 'start' ? els.chainStartBtn : els.chainNextBtn;
+    if (btn) btn.disabled = true;
+    const token = ++chainToken;
+    const reply = (els.chainReply && els.chainReply.value || '').trim();
+    const body = action === 'start'
+      ? { action: 'start', query: (els.graphThinkQuery.value || '').trim(),
+          goal: (els.graphThinkGoal.value || '').trim() }
+      : { action: 'next', reply };
+    // Поле очищается сразу после отправки, чтобы не отправить тот же ответ дважды.
+    if (els.chainReply) els.chainReply.value = '';
+    const stopProgress = waitProgress(els.chainStatus, 'Жду ответ LLM для шага цепочки');
+    try {
+      const out = await api('POST', '/api/memory/chain', body);
+      if (token !== chainToken) return;
+      renderChain(out);
+      await speakChainStep(out, btn);
+    } catch (err) {
+      if (token === chainToken) {
+        if (action === 'next' && els.chainReply) els.chainReply.value = reply;  // вернуть при ошибке
+        if (els.chainStatus) {
+          els.chainStatus.textContent = 'Цепочка недоступна: ' + ((err && err.message) || err);
+        }
+      }
+    } finally {
+      stopProgress();
+      if (token === chainToken && btn) btn.disabled = false;
     }
   }
 
@@ -4681,6 +4849,12 @@
       runGraphThink();
     });
   }
+  if (els.graphSpeakBtn) els.graphSpeakBtn.addEventListener('click', runGraphSpeak);
+  if (els.chainStartBtn) els.chainStartBtn.addEventListener('click', () => runChain('start'));
+  if (els.chainNextBtn) els.chainNextBtn.addEventListener('click', () => runChain('next'));
+  if (els.chainReply) els.chainReply.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); runChain('next'); }
+  });
   if (els.graphRelayout) els.graphRelayout.addEventListener('click', relayoutGraph);
   els.graphZoomIn.addEventListener('click', () => zoomAt(graph.W / 2, graph.H / 2, 1.2));
   els.graphZoomOut.addEventListener('click', () => zoomAt(graph.W / 2, graph.H / 2, 1 / 1.2));

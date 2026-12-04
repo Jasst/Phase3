@@ -114,14 +114,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 40 инструментов:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 41 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (40)
+## Инструменты (41)
 
 **Память (`triplex_*`)**
 
@@ -136,6 +136,7 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
 | `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; `note_write`/`skill_write` в этом MCP не выставлены |
+| `triplex_speak` | голос графа: `query`, `goal`, `model`, `limit`, `include_impulses`, `min_confirmed` (сколько импульсов с ≥2 подтверждениями требовать); мысль + импульсы → `text` со ссылками на `fact_id`, структура `narrative`, `evidence`, `readiness`. Цитаты проверяются по пакету; при нехватке данных — `status=insufficient`, при отказе LLM — `template`. Ничего не публикует: показ и TTS решает клиент |
 | `triplex_query` | действующие факты на момент `as_of`; `memory=personal|global` |
 | `triplex_facts` | список действующих фактов с полем `agent` (кто записал); `memory=personal|global` |
 | `triplex_graph` | узлы и связи памяти (карта); при живом следе мысли — `path`, `paths`, `alternatives`, `subgoals`, `open_fact_ids`, `conflicts` |

@@ -63,6 +63,7 @@ description: Работа с памятью ТРИПЛЕКСИЯ (triplex_search
 | `triplex_think` | `query`; `goal`, `k=8`, `steps=3` (1–8), `as_of`, `parent_thought_id`, `adaptive=true` |
 | `triplex_feedback` | `fact_ids` (из `thought.path`), `valence` от -1 до 1, `thought_id`; либо `verdicts`, `overall_valence`, `outcome` |
 | `triplex_impulses` | `limit` 1–20, `min_count` 1–10; возвращает кандидатов с `freshness`, `path_texts`, `kind` |
+| `triplex_speak` | `query`, `goal`, `model`, `limit`, `include_impulses`, `min_confirmed`; голос графа: `text`, `narrative`, `evidence`, `readiness`, `fact_ids`; `insufficient` при нехватке данных, `template` при отказе LLM; ничего не публикует |
 | `triplex_thoughts`, `triplex_reflect` | `limit=20`, `goal` / `thought_id` |
 | `triplex_ingest` | `text`; `session_id`, `role=user`, `model`, `recorded_at` |
 | `triplex_assert` | `s`, `r`, `o`, `doc_id`, `span: [start, end]`; `confidence=0.8`, `functional=false` |

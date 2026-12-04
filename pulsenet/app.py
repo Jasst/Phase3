@@ -25,6 +25,11 @@ from .mcp_client import MCPClient, MemoryUnavailable, RemoteMemory
 from .memory_service import build_encoder
 from .triplex import TriplexMemory, make_extractor, openai_chat_caller
 from .triplex import sleep
+from .triplex import focus as graph_focus
+from .triplex.limbic import LimbicStore
+from .triplex import voice as graph_voice
+from .triplex import chain as graph_chain
+from .triplex.chain import ChainState, ChainStore
 from .selfdev import Episode, EpisodeStore, SkillLedger, run_debate
 from .selfdev.consensus import as_system_block
 from .toolcalls import (COMMANDS, MAX_CALLS_PER_STEP, ToolCallFilter, agent_limits, find_bare_call,
@@ -239,6 +244,9 @@ class App:
             "min_margin": _env_num(self.env, "PULSENET_SKILL_MIN_MARGIN", 0.0, -1.0, 1.0),
         }
         self._selfdev: Dict[str, tuple] = {}
+        self._limbic = LimbicStore(self.workspace.root,
+                                   half_life_min=float(self.env.get("LIMBIC_HALF_LIFE_MIN", "30") or 30))
+        self._chains = ChainStore(self.workspace.root)
         self._selfdev_lock = threading.Lock()
         self._impulse_next = 0.0        # дистиллят мыслей — не чаще раза в 2 минуты
         # Корневой AGENTS.md описывает инструменты для внешних клиентов (opencode). В чат его
@@ -557,6 +565,21 @@ class App:
         return ("Твоя личная цепочка идентичности (подтверждённые самоформулировки; держись их и не "
                 "пересказывай вслух):\n" + "\n".join(lines)[:1200])
 
+    def limbic_for(self, uid: Optional[str] = None):
+        """Лимбическое состояние пользователя (аффект). Ошибки не должны ломать ход."""
+        return self._limbic.for_uid(uid)
+
+    def _limbic_user(self, uid: Optional[str], message: str) -> None:
+        """Реакция на сообщение пользователя: тон, вопросы, восклицания."""
+        if self.env.get("PULSENET_LIMBIC", "1") == "0":
+            return
+        try:
+            state = self.limbic_for(uid)
+            state.observe_user(message)
+            self._limbic.save(uid)
+        except Exception as exc:                       # noqa: BLE001 — аффект не ломает чат
+            self.log_error("лимбика: сообщение", exc)
+
     def selfdev_for(self, uid: Optional[str] = None):
         """Пара (журнал эпизодов, реестр навыков) для uid. Кэшируется на процесс."""
         key = (uid or "").strip() or "shared"
@@ -709,6 +732,189 @@ class App:
         out["model"] = model_name
         out["system_block"] = as_system_block(decision)
         return out
+
+    def speak_thought(self, query: str, goal: str = "", model: str = "", scope: str = "",
+                      k: int = 8, steps: int = 3, min_confirmed: int = 0) -> dict:
+        """Голос графа: мысль → проверенная речь со ссылками на fact_id.
+
+        Ничего не публикует сам: текст и фразы отдаются вызывающему (чат, UI),
+        который решает, когда и кому их показать. При ``PULSENET_VOICE_LLM=0``
+        используется детерминированный шаблон без LLM.
+        """
+        text = (query or "").strip()
+        if not text:
+            raise ValueError("нужен вопрос для голоса графа")
+        if not self.memory_enabled:
+            return {"status": "disabled", "text": "", "segments": [],
+                    "message": "память недоступна"}
+        try:
+            thought = self.memory.think(text, goal=(goal or "").strip(), scope=scope or "",
+                                        k=max(1, min(int(k), 20)), steps=max(1, min(int(steps), 8)))
+        except Exception as exc:                      # noqa: BLE001 — голос не ломает ход
+            self.log_error("голос графа: мысль", exc)
+            return {"status": "error", "text": "", "segments": [],
+                    "message": f"не удалось пустить мысль: {_clip(str(exc), 160)}"}
+        impulses = self._memory_impulses(5)
+        if isinstance(impulses, dict):
+            impulses = list(impulses.get("candidates") or [])
+        limbic_on = self.env.get("PULSENET_LIMBIC", "1") != "0"
+        affect = self.limbic_for(scope.split(":", 1)[-1] if ":" in scope else "") if limbic_on else None
+        tone = affect.tone() if affect is not None else {}
+        fo = graph_focus.select(graph_focus.items_from(thought, impulses), affect.current() if affect else None,
+                                breadth=float(tone.get("breadth", 0.5)) if tone else 0.5)
+        focus_ids = [fid for row in fo.get("focus", []) for fid in row.get("ids", [])]
+        try:
+            associations = self.memory.associations(focus_ids, limit=8)
+        except Exception as exc:                      # noqa: BLE001 — ассоциации необязательны
+            self.log_error("лимбика: ассоциации", exc)
+            associations = []
+        llm_call = None
+        if self.env.get("PULSENET_VOICE_LLM", "1") != "0":
+            try:
+                target = self.resolve_model(model)
+                # По умолчанию ждём ответ LLM: качество речи важнее времени.
+                # Таймаут можно уменьшить в .env, если нужен быстрый шаблон.
+                try:
+                    voice_timeout = float(self.env.get("PULSENET_VOICE_LLM_TIMEOUT", "120") or 120)
+                except ValueError:
+                    voice_timeout = 120.0
+                from .memory_service import _extraction_extra_body
+                llm_call = openai_chat_caller(self.backend.base_url, target, max_tokens=700,
+                                              timeout=max(1.0, voice_timeout),
+                                              extra_body=_extraction_extra_body(self.env))
+            except Exception as exc:                  # noqa: BLE001 — откат на шаблон
+                self.log_error("голос графа: LLM", exc)
+        out = graph_voice.speak(thought, impulses=impulses, llm_call=llm_call,
+                                query=text, goal=goal or "",
+                                is_live=getattr(self.memory, "fact_is_live", None),
+                                min_confirmed=max(0, min(int(min_confirmed), 10)),
+                                tone=tone, associations=associations)
+        out["focus"] = fo
+        if affect is not None:
+            if out.get("status") == "insufficient":
+                affect.observe_outcome("gap")          # пробел в памяти: интерес вырос
+            elif out.get("ready"):
+                affect.observe_outcome("confirmed", 0.5)   # есть проверяемые звенья: доверие чуть растёт
+            if out.get("readiness", {}).get("conflicted"):
+                affect.observe_outcome("conflict")         # в памяти противоречие: возбуждение растёт
+            self._limbic.save(scope.split(":", 1)[-1] if ":" in scope else "")
+            out["affect"] = affect.current().__dict__
+        from .tts import split_segments
+        out["segments"] = split_segments(out["text"]) if out.get("text") else []
+        try:
+            uid = scope.split(":", 1)[-1] if ":" in scope else ""
+            store, _ = self.selfdev_for(uid)
+            store.append(Episode(
+                uid=uid, chat_id="voice", task=text[:500],
+                answer_chars=len(out.get("text") or ""),
+                thought_id=str(out.get("thought_id") or ""),
+                fact_ids=list(out.get("fact_ids") or [])[:20],
+                policy={"mode": "voice", "model": self.model_id(), "source": out.get("mode", "")},
+                outcome="unknown"))
+        except Exception as exc:                      # noqa: BLE001 — журнал не ломает голос
+            self.log_error("эпизод голоса", exc)
+        return out
+
+    # ---- интерактивная цепочка мысли ----
+
+    def _chain_llm(self, model: str = ""):
+        """Выбор следующего звена делается той же моделью, что и голос графа."""
+        if self.env.get("PULSENET_CHAIN_LLM", self.env.get("PULSENET_VOICE_LLM", "1")) == "0":
+            return None
+        try:
+            try:
+                timeout = float(self.env.get("PULSENET_CHAIN_LLM_TIMEOUT", "120") or 120)
+            except ValueError:
+                timeout = 120.0
+            from .memory_service import _extraction_extra_body
+            return openai_chat_caller(self.backend.base_url, self.resolve_model(model),
+                                      max_tokens=500, timeout=max(1.0, timeout),
+                                      extra_body=_extraction_extra_body(self.env))
+        except Exception as exc:                       # noqa: BLE001 — откат на шаблон
+            self.log_error("цепочка: LLM", exc)
+            return None
+
+    def _chain_finish(self, state: ChainState, thought: dict, uid: str, model: str) -> dict:
+        key = (uid or "").strip() or "shared"
+        limbic_on = self.env.get("PULSENET_LIMBIC", "1") != "0"
+        affect = self.limbic_for(key) if limbic_on else None
+        tone = affect.tone() if affect is not None else {}
+        try:
+            max_steps = int(self.env.get("PULSENET_CHAIN_MAX_STEPS", "5") or 5)
+        except ValueError:
+            max_steps = graph_chain.DEFAULT_MAX_STEPS
+        out = graph_chain.advance(state, thought, self._chain_llm(model),
+                                  max_steps=max(2, min(max_steps, 12)), tone=tone)
+        if affect is not None:
+            if out.get("question"):
+                affect.observe_outcome("gap", 0.5)     # пробел → любопытство
+            elif out.get("status") == "done":
+                affect.observe_outcome("confirmed", 0.5)
+            self._limbic.save(key)
+            out["affect"] = affect.current().__dict__
+        out["tone"] = tone
+        out["chain"] = state.to_dict()
+        from .tts import split_segments
+        out["segments"] = split_segments(out.get("speech") or "")
+        self._chains.save(key)
+        return out
+
+    def chain_start(self, query: str, goal: str = "", uid: str = "", model: str = "") -> dict:
+        """Начать цепочку: первый шаг по живому подграфу + уточнение при нехватке данных."""
+        if self.env.get("PULSENET_CHAIN", "1") == "0":
+            return {"status": "disabled", "text": "", "segments": [],
+                    "message": "цепочка отключена (PULSENET_CHAIN=0)"}
+        text = (query or "").strip()
+        if not text:
+            raise ValueError("нужен вопрос для цепочки")
+        if not self.memory_enabled:
+            return {"status": "disabled", "text": "", "segments": [],
+                    "message": "память недоступна"}
+        key = (uid or "").strip() or "shared"
+        try:
+            thought = self.memory.think(text, goal=(goal or "").strip(), k=8, steps=3,
+                                        scope="chain:" + key)
+        except Exception as exc:                      # noqa: BLE001 — цепочка не ломает ход
+            self.log_error("цепочка: мысль", exc)
+            return {"status": "error", "text": "", "segments": [],
+                    "message": f"не удалось пустить мысль: {_clip(str(exc), 160)}"}
+        state = ChainState(query=text, goal=(goal or "").strip(), uid=key, turn=0,
+                           thought_id=str(thought.get("thought_id") or ""), updated=time.time())
+        self._chains.put(state)
+        return self._chain_finish(state, thought, key, model)
+
+    def chain_next(self, uid: str = "", reply: str = "", model: str = "") -> dict:
+        """Продолжить цепочку: ответ пользователя уточняет вопрос, граф пускает мысль заново."""
+        key = (uid or "").strip() or "shared"
+        if self.env.get("PULSENET_CHAIN", "1") == "0":
+            return {"status": "disabled", "text": "", "segments": []}
+        state = self._chains.for_uid(key)
+        if not state.query:
+            return {"status": "empty", "text": "", "segments": [],
+                    "message": "цепочка не начата"}
+        if state.status in ("done", "stuck"):
+            return {"status": state.status, "text": "Цепочка завершена.", "segments": [],
+                    "question": "", "steps": state.steps, "chain": state.to_dict()}
+        answer = (reply or "").strip()
+        if state.status == "awaiting" and not answer:
+            return {"status": "awaiting", "text": "", "segments": [],
+                    "question": state.asked, "message": "нужен ответ на уточнение"}
+        state.reply = answer
+        state.asked = ""
+        query = state.query + (f" | уточнение: {answer}" if answer else "")
+        goal = (state.goal + " продолжить цепочку").strip()
+        try:
+            thought = self.memory.think(query, goal=goal, k=8, steps=3, scope="chain:" + key,
+                                        parent_thought_id=state.thought_id or None)
+        except Exception as exc:                      # noqa: BLE001
+            self.log_error("цепочка: мысль", exc)
+            return {"status": "error", "text": "", "segments": [],
+                    "message": f"не удалось продолжить: {_clip(str(exc), 160)}"}
+        return self._chain_finish(state, thought, key, model)
+
+    def chain_status(self, uid: str = "") -> dict:
+        key = (uid or "").strip() or "shared"
+        return self._chains.for_uid(key).to_dict()
 
     def _run_subagent(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
                       on_delta, cancelled, origin: str = "") -> Outcome:
@@ -1059,6 +1265,7 @@ class App:
              cancelled: Optional[Callable[[], bool]] = None, web: bool = False, model: str = "",
              uid: Optional[str] = None) -> str:
         """Ход чата. Пока он идёт, индексация ждёт: модель занята ответом."""
+        self._limbic_user(uid, message)
         with self._busy_cv:
             self._chat_busy += 1
             stop_epoch = self.stop_epoch

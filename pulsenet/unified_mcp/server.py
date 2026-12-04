@@ -5,7 +5,8 @@
   память ТРИПЛЕКСИИ : triplex_ingest, triplex_search, triplex_query, triplex_assert,
                       triplex_supersede, triplex_retract, triplex_confirm,
                       triplex_define_relation, triplex_stats, triplex_check
-  фаза 4            : triplex_think (импульс/мысль), triplex_feedback (валентность), triplex_thoughts, triplex_reflect
+  фаза 4            : triplex_think (импульс/мысль), triplex_feedback (валентность), triplex_thoughts, triplex_reflect,
+                      triplex_impulses (кандидаты), triplex_speak (голос графа)
   память (сервис)   : triplex_graph (карта нейронов), activity_recent (журнал действий)
   личность          : identity_propose, identity_commit, identity_chain
   общее ядро        : core_get; core_propose / core_commit — только администратор
@@ -34,6 +35,8 @@ from pydantic import Field
 from starlette.applications import Starlette
 
 from ..triplex.journal import ConflictError, InvariantError, fact_to_dict
+from ..triplex import voice as graph_voice
+from ..memory_service import _extraction_extra_body, loaded_chat_model
 from . import web
 from .activity import ActivityLog
 from .image import ImageConfig, ImageGenerator
@@ -1018,6 +1021,55 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                                                is_live=mem.fact_is_live, describe=mem.fact_text)
         return {"user": uid, "count": len(rows), "candidates": rows,
                 "note": "кандидаты не являются фактами; для факта нужны triplex_ingest + triplex_assert"}
+
+    @mcp.tool()
+    @audit("triplex_speak", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
+    def triplex_speak(query: str = Field(..., description="Вопрос или тема для голоса графа"),
+                      goal: str = Field("", description="Цель: направление мысли"),
+                      model: str = Field("", description="Модель вербализации; пусто — уже загруженная"),
+                      limit: int = Field(5, ge=1, le=20),
+                      include_impulses: bool = Field(True),
+                      min_confirmed: int = Field(0, ge=0, le=10,
+                                                 description="Минимум импульсов с ≥2 подтверждениями; 0 — гейт не требует"),
+                      ctx: Context = None) -> Dict[str, Any]:
+        """Голос графа: мысль + импульсы → текст со ссылками на fact_id.
+
+        Каждая цитата проверяется по пакету доказательств; при нехватке данных
+        или сбое LLM возвращается status=insufficient/template. Ничего не
+        публикует: показывать и озвучивать результат решает вызывающий агент.
+        """
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        text = (query or "").strip()
+        if not text:
+            return _err("пустой запрос")
+        try:
+            thought = mem.think(text, goal=(goal or "").strip(), k=8, steps=3, scope="mcp:" + uid)
+        except Exception as exc:                      # noqa: BLE001
+            return _err(f"не удалось пустить мысль: {str(exc)[:160]}")
+        impulses: List[dict] = []
+        if include_impulses:
+            try:
+                impulses = list(mem.thoughts.impulse_candidates(
+                    limit, scope="mcp:" + uid, min_count=1,
+                    is_live=mem.fact_is_live, describe=mem.fact_text) or [])
+            except Exception as exc:                  # noqa: BLE001 — импульсы необязательны
+                logging.getLogger("pulsenet.unified").warning("импульсы для голоса: %s", exc)
+        llm_call = None
+        url = (cfg.env.get("TRIPLEX_LLM_URL") or "").strip()
+        chosen = ((model or "").strip() or loaded_chat_model(cfg.env)
+                  or (cfg.env.get("TRIPLEX_LLM_MODEL") or "").strip())
+        if url and chosen and (cfg.env.get("TRIPLEX_VOICE_LLM") or "1") != "0":
+            try:
+                from ..triplex import openai_chat_caller
+                llm_call = openai_chat_caller(url, chosen, max_tokens=700,
+                                              extra_body=_extraction_extra_body(cfg.env))
+            except Exception as exc:                  # noqa: BLE001 — откат на шаблон
+                logging.getLogger("pulsenet.unified").warning("голос графа: LLM: %s", exc)
+        return graph_voice.speak(thought, impulses=impulses, llm_call=llm_call,
+                                 query=text, goal=goal or "", is_live=mem.fact_is_live,
+                                 min_confirmed=min_confirmed)
 
     @mcp.tool()
     @audit("triplex_reflect", lambda k: f"thought_id={k.get('thought_id')}")

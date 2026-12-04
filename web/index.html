@@ -206,36 +206,62 @@
     </section>
 
     <section class="pane" id="pane-graph" role="tabpanel">
+      <p class="muted graph-intro">Точки на карте — сущности из памяти, стрелки — факты между ними. Цвет точки указан в легенде ниже, цифра у стрелки — сила активации.</p>
+
+      <h3 class="pane-title">Вопрос к графу</h3>
       <form class="inline-form" id="graphThinkForm">
-        <input id="graphThinkQuery" placeholder="Вопрос к графу" autocomplete="off" aria-label="Вопрос для импульса">
-        <input id="graphThinkGoal" placeholder="Цель (направление мысли)" autocomplete="off" aria-label="Цель импульса">
-        <button class="btn-primary" type="submit">Пустить импульс</button>
+        <input id="graphThinkQuery" placeholder="Например: где работает Алиса?" autocomplete="off" aria-label="Вопрос для импульса">
+        <input id="graphThinkGoal" placeholder="Цель (необязательно)" autocomplete="off" aria-label="Цель мысли">
+        <button class="btn-primary" type="submit" title="Пустить мысль по графу и подсветить активированные связи">Пустить импульс</button>
       </form>
-      <div class="pane-bar">
-        <button class="btn-ghost" id="graphReload" type="button">Обновить</button>
-        <button class="btn-ghost" id="graphRelayout" type="button" title="Плавно переложить узлы заново">Разложить</button>
-        <label class="check"><input type="checkbox" id="graphLive" checked> обновлять каждые 4 с</label>
+      <div class="graph-actions">
+        <button class="btn-ghost" id="graphSpeakBtn" type="button" title="Связно проговорить мысль только по проверенным фактам">
+          <span>Озвучить мысль</span><small>один ответ со ссылками на факты</small>
+        </button>
+        <button class="btn-ghost" id="chainStartBtn" type="button" title="Вести цепочку мысли шаг за шагом, с уточняющими вопросами">
+          <span>Вести цепочку</span><small>шаг → вопрос → продолжение</small>
+        </button>
       </div>
+      <p class="muted graph-help">«Пустить импульс» — подсветить путь на карте. «Озвучить мысль» — короткий ответ вслух. «Вести цепочку» — диалог: граф сам спросит, если данных мало.</p>
+
+      <div class="pane-bar graph-chain-bar" id="chainBar" hidden>
+        <label class="check" for="chainReply">Ваш ответ:</label>
+        <input id="chainReply" placeholder="Ответ на уточнение графа…" autocomplete="off" aria-label="Ответ для продолжения цепочки">
+        <button class="btn-primary" id="chainNextBtn" type="button">Следующий шаг →</button>
+      </div>
+      <div class="graph-stats" id="chainStatus" hidden></div>
+      <div class="graph-voice" id="chainView" hidden></div>
+
+      <h3 class="pane-title">Карта: обновление и вид</h3>
+      <div class="pane-bar graph-tools">
+        <button class="btn-ghost" id="graphReload" type="button" title="Перечитать граф из памяти">Обновить граф</button>
+        <button class="btn-ghost" id="graphRelayout" type="button" title="Плавно переложить узлы заново">Разложить заново</button>
+        <label class="check"><input type="checkbox" id="graphLive" checked> автообновление каждые 4 с</label>
+      </div>
+
+      <h3 class="pane-title">Результат</h3>
       <div class="graph-stats" id="graphStats"></div>
+      <div class="graph-voice" id="graphVoice" hidden></div>
       <div class="graph-paths" id="graphPaths" hidden></div>
       <div class="graph-trace" id="graphTrace" hidden></div>
       <div class="graph-notes" id="graphNotes" hidden></div>
       <div class="graph-stage" id="graphStage">
         <canvas id="graphCanvas" aria-label="Карта нейронов памяти" role="img"></canvas>
         <div class="graph-controls" aria-label="Управление картой">
-          <button class="icon-btn" id="graphZoomIn" type="button" title="Приблизить">+</button>
-          <button class="icon-btn" id="graphZoomOut" type="button" title="Отдалить">−</button>
-          <button class="icon-btn" id="graphZoomReset" type="button" title="Сбросить масштаб">⌖</button>
-          <button class="icon-btn" id="graphFullscreen" type="button" title="На весь экран">⛶</button>
+          <button class="icon-btn" id="graphZoomIn" type="button" title="Приблизить" aria-label="Приблизить">+ Ближе</button>
+          <button class="icon-btn" id="graphZoomOut" type="button" title="Отдалить" aria-label="Отдалить">− Дальше</button>
+          <button class="icon-btn" id="graphZoomReset" type="button" title="Сбросить масштаб" aria-label="Сбросить масштаб">Сброс</button>
+          <button class="icon-btn" id="graphFullscreen" type="button" title="На весь экран" aria-label="На весь экран">⛶ На весь экран</button>
         </div>
-        <div class="graph-hint">клик — выбрать · Ctrl/⌘+клик — выделить несколько · перетащить узел — закрепить · тянуть фон — перемещать карту · колесо/щипок — масштаб · стрелка — направление связи · правый клик/долгое нажатие — меню</div>
+        <div class="graph-hint">клик по точке — подробности · Ctrl/⌘+клик — несколько · перетащить узел — закрепить · тянуть фон — двигать карту · колесо — масштаб · стрелка — направление связи · правый клик — меню узла</div>
         <div class="graph-empty" id="graphEmpty" hidden>Нейронов пока нет. Они появятся, когда в памяти появятся факты.</div>
       </div>
       <div class="graph-legend" id="graphLegend"></div>
+
       <h3 class="pane-title">Рост памяти</h3>
       <div class="growth" id="graphGrowth" aria-label="Рост памяти по дням"></div>
-      <h3 class="pane-title">Выбранный нейрон</h3>
-      <div class="cards" id="graphDetail"><div class="empty">Нажмите на узел на карте.</div></div>
+      <h3 class="pane-title">Выбранный нейрон (кликните по точке)</h3>
+      <div class="cards" id="graphDetail"><div class="empty">Нажмите на узел на карте, чтобы увидеть его факты.</div></div>
     </section>
 
     <section class="pane" id="pane-selfdev" role="tabpanel">
