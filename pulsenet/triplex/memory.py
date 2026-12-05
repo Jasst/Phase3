@@ -1016,18 +1016,35 @@ class TriplexMemory:
             old = float(rel.get("penalty") or 0.0)
             self._write_meta({"op": "relation_penalty", "relation": name,
                               "value": round(min(0.6, old + 0.05), 4)})
-            self._apply_meta({"op": "relation_penalty", "relation": name,
-                              "value": round(min(0.6, old + 0.05), 4)})
         elif reason == "outdated":
             doc_id = f.source.get("doc_id")
             if doc_id:
                 old = self._source_penalty.get(doc_id, 0.0)
                 value = round(min(0.6, old + 0.05), 4)
                 self._write_meta({"op": "source_penalty", "doc_id": doc_id, "value": value})
-                self._apply_meta({"op": "source_penalty", "doc_id": doc_id, "value": value})
         elif reason == "contradiction" and fact_id not in self._disputed:
             self._write_meta({"op": "disputed", "fact_id": fact_id})
-            self._apply_meta({"op": "disputed", "fact_id": fact_id})
+
+    @staticmethod
+    def _thought_allowed(thought: dict) -> set:
+        """Факты, допустимые для feedback: live + persisted forms."""
+        allowed: set = set()
+        if not isinstance(thought, dict):
+            return allowed
+        for line in thought.get("path") or []:
+            if isinstance(line, dict) and line.get("fact_id"):
+                allowed.add(str(line["fact_id"]))
+        for fid in thought.get("path_ids") or []:
+            if fid:
+                allowed.add(str(fid))
+        for key in ("activation", "activation_summary"):
+            val = thought.get(key)
+            if isinstance(val, dict):
+                allowed.update(str(k) for k in val.keys() if k)
+        for p in (thought.get("paths") or []) + (thought.get("alternatives") or []):
+            if isinstance(p, dict):
+                allowed.update(str(x) for x in (p.get("ids") or []) if x)
+        return allowed
 
     def _feedback_thought(self, fact_ids: List[str], thought_id: Optional[str],
                           scope: str) -> Tuple[Optional[dict], str]:
@@ -1060,16 +1077,14 @@ class TriplexMemory:
                 # scope; безымянный «последняя мысль» остаётся локальным для scope.
                 if logged is not None and (thought_id or not logged.get("scope")
                                            or logged["scope"] == scope):
+                    extra = [fid for fid in fact_ids if fid not in self._thought_allowed(logged)]
+                    if extra:
+                        return None, "факты не из этой мысли: " + ", ".join(extra[:5])
                     return logged, ""
                 if thought_id:
                     return None, "мысль с таким thought_id не найдена"
                 return None, "мысль угасла: пустите импульс заново"
-            allowed = {line["fact_id"] for line in (thought.get("path") or [])
-                       if isinstance(line, dict) and line.get("fact_id")}
-            allowed.update((thought.get("activation") or {}).keys())
-            for p in thought.get("paths") or []:
-                allowed.update(p.get("ids") or [])
-            extra = [fid for fid in fact_ids if fid not in allowed]
+            extra = [fid for fid in fact_ids if fid not in self._thought_allowed(thought)]
             if extra:
                 return None, "факты не из этой мысли: " + ", ".join(extra[:5])
             return thought, ""

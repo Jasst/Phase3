@@ -205,12 +205,37 @@ class RemoteMemory:
                include_archived: bool = False, activate: bool = True,
                remember_thought: bool = True, goal: str = "", steps: int = 3,
                scope: str = "", adaptive: bool = True,
-               parent_thought_id: Optional[str] = None) -> dict:
+               parent_thought_id: Optional[str] = None,
+               k_chunks: Optional[int] = None, coarse: Optional[int] = None,
+               depth: Optional[int] = None, min_confidence: Optional[float] = None,
+               open_questions_limit: Optional[int] = None,
+               budget_facts_chars: Optional[int] = None,
+               budget_chunks_chars: Optional[int] = None,
+               memory: Optional[str] = None) -> dict:
         args: Dict[str, Any] = {"query": query, "k": int(k_facts),
                                 "include_archived": bool(include_archived),
                                 "activate": bool(activate),
                                 "remember_thought": bool(remember_thought),
-                                "goal": goal, "steps": int(steps), "adaptive": bool(adaptive)}
+                                "goal": goal, "adaptive": bool(adaptive)}
+        # Не отправляем inert keys: передаём только то, что понимает triplex_search/mem.recall.
+        if scope:
+            args["scope"] = scope
+        if k_chunks is not None:
+            args["k_chunks"] = int(k_chunks)
+        if coarse is not None:
+            args["coarse"] = int(coarse)
+        if depth is not None:
+            args["depth"] = int(depth)
+        if min_confidence is not None:
+            args["min_confidence"] = float(min_confidence)
+        if open_questions_limit is not None:
+            args["open_questions_limit"] = int(open_questions_limit)
+        if budget_facts_chars is not None:
+            args["budget_facts_chars"] = int(budget_facts_chars)
+        if budget_chunks_chars is not None:
+            args["budget_chunks_chars"] = int(budget_chunks_chars)
+        if memory:
+            args["memory"] = memory
         if as_of:
             args["as_of"] = as_of
         if parent_thought_id:
@@ -230,7 +255,8 @@ class RemoteMemory:
 
     def feedback(self, fact_ids: Optional[List[str]] = None, valence: Optional[float] = None,
                  thought_id: Optional[str] = None, verdicts: Optional[List[dict]] = None,
-                 overall_valence: Optional[float] = None, outcome: str = "") -> dict:
+                 overall_valence: Optional[float] = None, outcome: str = "",
+                 scope: Optional[str] = None) -> dict:
         args: Dict[str, Any] = {}
         if fact_ids is not None:
             args["fact_ids"] = list(fact_ids)
@@ -244,6 +270,8 @@ class RemoteMemory:
             args["overall_valence"] = float(overall_valence)
         if outcome:
             args["outcome"] = outcome
+        if scope is not None:
+            args["scope"] = scope
         return self.client.call("triplex_feedback", args)
 
     def impulses(self, limit: int = 5, min_count: int = 1) -> dict:

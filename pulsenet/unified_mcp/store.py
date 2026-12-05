@@ -65,7 +65,8 @@ class UserMemories:
     def _build(self, root: str) -> TriplexMemory:
         enc = self.encoder_factory() if self.encoder_factory else None
         extractor = self.extractor_factory() if self.extractor_factory else None
-        return TriplexMemory(root, encoder=enc, extractor=extractor)
+        return TriplexMemory(root, encoder=enc, extractor=extractor,
+                             min_cos=float(os.environ.get("TRIPLEX_MIN_COS") or 0.35))
 
     def global_memory(self) -> TriplexMemory:
         """Отдельная глобальная память; запись в неё отдельно контролируется сервером."""

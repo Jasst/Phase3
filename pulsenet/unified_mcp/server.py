@@ -224,16 +224,27 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                            description="Минимальная уверенность факта для открытого вопроса"),
                        memory: str = Field(
                            "personal", description="personal — личная память; global — общая дистиллированная память"),
+                       scope: Optional[str] = Field(None, description="scope мысли; по умолчанию mcp:<uid>"),
+                       k_chunks: Optional[int] = Field(None, ge=1, le=50),
+                       coarse: Optional[int] = Field(None, ge=1, le=200),
+                       depth: Optional[int] = Field(None, ge=1, le=8),
+                       budget_facts_chars: Optional[int] = Field(None, ge=200, le=20000),
+                       budget_chunks_chars: Optional[int] = Field(None, ge=200, le=20000),
                        ctx: Context = None) -> Dict[str, Any]:
         """Гибридный поиск: активация графа + факты с источниками + фрагменты документов."""
         uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
         return mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
-                          activate=activate, goal=goal, scope="mcp:" + uid,
+                          activate=activate, goal=goal, scope=scope or ("mcp:" + uid),
                           remember_thought=remember_thought and memory != "global",
                           open_questions_limit=open_questions_limit,
-                          min_confidence=min_confidence)
+                          min_confidence=min_confidence,
+                          k_chunks=k_chunks if k_chunks is not None else 4,
+                          coarse=coarse if coarse is not None else 24,
+                          depth=depth if depth is not None else 2,
+                          budget_facts_chars=budget_facts_chars if budget_facts_chars is not None else 3200,
+                          budget_chunks_chars=budget_chunks_chars if budget_chunks_chars is not None else 1600)
 
     @mcp.tool()
     @audit("triplex_think", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
@@ -269,6 +280,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             overall_valence: Optional[float] = Field(
                 None, ge=-1, le=1, description="Общая оценка мысли при verdicts"),
             outcome: str = Field("", description="accepted | rejected | partial | needs_source"),
+            scope: Optional[str] = Field(None, description="scope мысли; по умолчанию mcp:<uid>"),
             ctx: Context = None) -> Dict[str, Any]:
         """Фаза 4+: обратное кредитование мысли, без изменения I10.
 
@@ -280,7 +292,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         if e:
             return e
         try:
-            out = mem.feedback(fact_ids, valence, thought_id=thought_id, scope="mcp:" + uid,
+            out = mem.feedback(fact_ids, valence, thought_id=thought_id, scope=scope or ("mcp:" + uid),
                                verdicts=verdicts, overall_valence=overall_valence, outcome=outcome)
         except (ValueError, KeyError) as exc:
             return _err(str(exc))

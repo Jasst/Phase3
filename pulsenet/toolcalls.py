@@ -261,6 +261,10 @@ def _native_call_end(text: str, start: int) -> int:
         elif ch in ")]}":
             if not stack:
                 return -1
+            # matching brackets: ( ] } и т.п. считаем незавершённым вызовом
+            expected = {"(": ")", "[": "]", "{": "}"}.get(stack[-1], "")
+            if ch != expected:
+                return -1
             stack.pop()
             if not stack:
                 return i + 1
@@ -343,8 +347,19 @@ def _native_value(raw: str):
     text = str(raw or "").strip()
     if not text:
         return ""
-    if text[0] in ("'", '"') and len(text) > 1 and text[-1] == text[0]:
-        return text[1:-1]
+    quote = text[0] if text[0] in ("'", '"') else ""
+    if quote and len(text) > 1 and text[-1] == quote:
+        inner = text[1:-1]
+        if quote == '"':
+            # JSON-строка: распаковываем escapes, но не ломаем простые строки.
+            try:
+                return json.loads(text)
+            except ValueError:
+                pass
+        # Python-style single quotes: минимальная unescape для типового `\'` / `\\` / `\n`.
+        inner = (inner.replace("\\'", "'").replace("\\n", "\n").replace("\\t", "\t")
+                 .replace("\\r", "\r").replace("\\\\", "\\"))
+        return inner
     try:
         return json.loads(text)
     except ValueError:

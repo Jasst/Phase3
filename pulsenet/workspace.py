@@ -192,10 +192,12 @@ class Workspace:
         text = _check_body(body, self.max_skill, "тело навыка")
         with self._lock:
             created = not os.path.isfile(path)
-            meta = {"name": name, "description": desc, "updated": _now()}
+            meta: Dict[str, str] = {"name": name, "description": desc, "updated": _now()}
             if not created:
                 self._snapshot(name, path)
                 prev = parse_front(_read(path))[0]
+                # Сохраняем triggers/status и прочие frontmatter-поля: skill_write не должен их стирать.
+                meta = {**prev, **meta}
                 if prev.get("status"):
                     meta["status"] = prev["status"]      # deprecated не воскресает от перезаписи
             _write(path, render_front(meta, text))

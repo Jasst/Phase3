@@ -187,6 +187,10 @@ class SkillLedger:
         """Кандидат из `impulse_candidates`: создать или дополнить свидетельства."""
         if not isinstance(impulse, dict):
             return {"status": "skipped", "reason": "impulse_not_dict"}
+        # Не превращать kind=note в навык: только skill_candidate (или явно без kind).
+        kind = str(impulse.get("kind") or "skill_candidate").strip()
+        if kind != "skill_candidate":
+            return {"status": "skipped", "reason": "not_skill_candidate", "kind": kind}
         title = str(impulse.get("title") or impulse.get("trigger") or "").strip()
         if not title:
             return {"status": "skipped", "reason": "empty_title"}

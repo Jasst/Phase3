@@ -31,6 +31,8 @@ class ChatStore:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA busy_timeout=10000")
+            # ORDER BY выгружает в temporary store; не требуем записи temp-файлов.
+            self._db.execute("PRAGMA temp_store=MEMORY")
             self._db.executescript("""
                 CREATE TABLE IF NOT EXISTS chats (
                     uid TEXT NOT NULL,

@@ -135,6 +135,12 @@ def _env_num(env: dict, key: str, default: float, lo: float, hi: float) -> float
     return max(lo, min(hi, value))
 
 
+def _clip(value, n: int) -> str:
+    """Однострочная обрезка (без переводов строк), как в tools._clip."""
+    s = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
 def _preview(text: str, limit: int = 600) -> str:
     """Короткий кусок результата инструмента для раскрытия карточки в интерфейсе."""
     text = str(text or "").strip()
@@ -160,7 +166,16 @@ def _args_preview(args: dict, limit: int = 140) -> str:
 
 
 def _msg_size(msg: dict) -> int:
-    return len(str(msg.get("content") or ""))
+    """Budget size: content + native tool_calls + ids/names, не только content."""
+    size = len(str(msg.get("content") or ""))
+    size += len(str(msg.get("name") or "")) + len(str(msg.get("tool_call_id") or ""))
+    tool_calls = msg.get("tool_calls") or []
+    if isinstance(tool_calls, list):
+        try:
+            size += len(json.dumps(tool_calls, ensure_ascii=False, sort_keys=True))
+        except (TypeError, ValueError):
+            size += len(str(tool_calls))
+    return size
 
 
 def _fit_messages(messages: List[dict], limit: int) -> List[str]:
@@ -185,6 +200,11 @@ def _fit_messages(messages: List[dict], limit: int) -> List[str]:
             size -= len(body) - len(short)
             m["content"] = short
             notes.append("старые результаты инструментов сокращены")
+        elif m.get("role") == "tool" and len(body) > 400:
+            short = body[:300] + "\n…(старый результат сокращён)"
+            size -= len(body) - len(short)
+            m["content"] = short
+            notes.append("старые native-результаты инструментов сокращены")
     while size > limit and len(messages) > 2:
         size -= _msg_size(messages.pop(1))
         while len(messages) > 2 and messages[1].get("role") == "tool":
@@ -314,9 +334,43 @@ class App:
 
     # ---------- ошибки ----------
 
+    def _agent_log_dir(self) -> str:
+        path = (self.env.get("PULSENET_LOG_DIR") or "").strip()
+        if not path:
+            path = os.path.join(os.path.dirname(os.path.abspath(self.data_dir)) or os.getcwd(), "logs")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _agent_log_file(self) -> str:
+        explicit = (self.env.get("AGENT_ERROR_LOG") or self.env.get("PULSENET_AGENT_LOG") or "").strip()
+        if explicit:
+            os.makedirs(os.path.dirname(os.path.abspath(explicit)) or ".", exist_ok=True)
+            return explicit
+        return os.path.join(self._agent_log_dir(), "agent_errors.log")
+
+    def _agent_log(self, where: str, exc: BaseException) -> None:
+        """Separate append-only agent log in logs/ (e.g. logs/agent_errors.log like web_restart.out.log)."""
+        try:
+            import traceback
+            row = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "where": where,
+                "type": type(exc).__name__,
+                "message": str(exc)[:2000],
+                "repr": repr(exc)[:2000],
+                "traceback": traceback.format_exc()[-8000:],
+                "data_dir": str(self.data_dir),
+                "memory_backend": str(getattr(self, "memory_backend", "")),
+            }
+            with open(self._agent_log_file(), "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            pass
+
     def log_error(self, where: str, exc: BaseException) -> None:
         self.errors.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "where": where,
                             "message": str(exc)[:500]})
+        self._agent_log(where, exc)
 
     def recent_errors(self) -> List[dict]:
         return list(self.errors)[::-1]
@@ -674,7 +728,9 @@ class App:
             if self.env.get("PULSENET_SELFDEV_IMPULSES", "1") != "0" and time.monotonic() >= self._impulse_next:
                 self._impulse_next = time.monotonic() + 120.0
                 for impulse in self._memory_impulses(3):
-                    ledger.observe(impulse, episode_id)
+                    # Импульс note не является навыком: в SkillLedger только skill_candidate.
+                    if isinstance(impulse, dict) and impulse.get("kind") == "skill_candidate":
+                        ledger.observe(impulse, episode_id)
                 # Виток самоулучшения: продвигает только то, что прошло ворота на реальных применениях.
                 ledger.cycle([])
             return episode_id
@@ -1094,7 +1150,7 @@ class App:
             else:
                 messages.append({"role": "assistant",
                                  "content": text + "".join(
-                                     f"<tool_call>{json.dumps(c, ensure_ascii=False)}</tool_call>"
+                                     f"<tool_call>{c}</tool_call>"
                                      for c in flt.calls_raw[:per_step])})
             blocks: List[str] = []
             tool_msgs: List[dict] = []
@@ -1208,7 +1264,7 @@ class App:
         if time.monotonic() < self._mcp_cool_until:
             return ""                             # сервер памяти недавно не отвечал: не ждём его каждый ход
         try:
-            ctx = self.memory.recall(message)["context"]
+            ctx = self.memory.recall(message, remember_thought=False)["context"]
         except Exception as exc:                  # noqa: BLE001
             if isinstance(exc, MemoryUnavailable):
                 self._mcp_cool_until = time.monotonic() + self.limits["mcp_cooldown"]
@@ -1492,7 +1548,7 @@ class App:
         run_id = uuid.uuid4().hex[:6]
         step_id = [""]
 
-        def budget() -> dict:
+        def agent_budget() -> dict:
             return {"round": rounds, "max_rounds": max_rounds,
                     "calls": calls_used, "max_calls": max_calls,
                     "remaining_rounds": max(0, max_rounds - rounds) if max_rounds else -1,
@@ -1505,13 +1561,13 @@ class App:
                 step_id[0] = sid or f"s{run_id}-{round_no}"
             payload = {"id": sid or step_id[0] or f"s{run_id}-{round_no}", "round": round_no,
                        "phase": phase, "state": state, "label": label, "detail": detail,
-                       "budget": budget()}
+                       "budget": agent_budget()}
             payload.update(extra)
             on_delta("step", payload)
 
         def emit_trace(state: str, stop: str = "", reason: str = "") -> None:
             payload = {"round": rounds, "calls": calls_used, "failures": failures,
-                       "state": state, "budget": budget()}
+                       "state": state, "budget": agent_budget()}
             if stop:
                 payload["stop"] = stop
             if reason:
@@ -1564,14 +1620,14 @@ class App:
             else:
                 # 0 = не «все схемы», а автоподбор под задачу: 40+ функций в
                 # контексте локальной модели вытесняют результаты инструментов.
-                budget = int(_env_num(self.env, "TOOL_SELECT_MAX", 24, 4, 60))
+                tool_budget = int(_env_num(self.env, "TOOL_SELECT_MAX", 24, 4, 60))
                 plan_text = ""
                 if resume_plan:
                     plan_text = " ".join([str(resume_plan.get("goal") or "")] + [
                         str(i.get("text") or "") for i in resume_plan.get("plan") or []
                         if isinstance(i, dict)])
                 native_names = select_tools(message + " " + plan_text, names, specs,
-                                            limit=budget, usage=self._tool_usage_snapshot())
+                                            limit=tool_budget, usage=self._tool_usage_snapshot())
             native_tools = [{"type": "function", "function": {
                 "name": n,
                 "description": (specs.get(n) or {}).get("description", ""),
@@ -1827,11 +1883,12 @@ class App:
                               flt, step, native, flags)
             if flags.get("native_unsupported") and native_tools:
                 native_tools = None       # sticky на весь ход: не шлём tools каждый раунд
+                native_enabled = False    # native_mode==native_enabled and bool(native_tools); инструкции больше не противоречивы
                 emit_step(current, "note", "warning", "Function calling",
                           "Сервер отклонил схемы tools — перешли на текстовый протокол <tool_call>")
                 messages.append({"role": "user", "content":
-                                 "Сервер не принял function calling. Для вызовов инструментов "
-                                 "используй только <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call> "
+                                 "Сервер не принял function calling. Системная инструкция про native tool_calls отменяется. "
+                                 "Для вызовов инструментов используй только <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call> "
                                  "и остановись после блока."})
             tail = flt.finish()
             if tail:
@@ -1949,9 +2006,17 @@ class App:
                     if joined.endswith(raw_step):
                         tail = cleaned + ("\n\n" if cleaned and not cleaned.endswith("\n") else "")
                         parts[:] = [joined[:-len(raw_step)] + tail]
-                    raw_calls = [json.dumps({"name": bare["name"],
-                                             "arguments": bare.get("arguments") or {}},
+                    bare_args = bare.get("arguments") or {}
+                    raw_calls = [json.dumps({"name": bare["name"], "arguments": bare_args},
                                             ensure_ascii=False)]
+                    if native_mode:
+                        # Native + bare-call fallback: вызов модели не был native tool_call,
+                        # но app синтезирует tool_call и ОБЯЗАН вернуть парный role=tool.
+                        accepted_calls = accepted_calls + [{
+                            "id": "call_" + uuid.uuid4().hex[:8],
+                            "name": bare["name"],
+                            "arguments": bare_args,
+                        }]
                     emit_step(current, "note", "warning", "Вызов без тегов",
                               f"инструмент {bare['name']} выполнен: модель написала вызов без <tool_call>")
                 else:
@@ -1983,6 +2048,7 @@ class App:
                     break
 
             rounds = current
+            raw_step = "".join(step)
             if native_mode:
                 # content остаётся чистым текстом: вызовы идут только в tool_calls.
                 assistant = {"role": "assistant", "content": raw_step, "tool_calls": [
@@ -2011,7 +2077,13 @@ class App:
                     continue
                 signature = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
                 calls_used += 1
-                if signature in seen_calls:
+                if call.get("error"):
+                    # Сломанный вызов не должен выполняться и не должен брать cache/dup.
+                    out = Outcome(False, call["error"], label="Инструмент", detail=call["error"])
+                    on_delta("tool", {"id": "t" + uuid.uuid4().hex[:8], "name": name, "status": "error",
+                                      "step": current, "label": "Ошибка вызова", "detail": call["error"]})
+                    items.append({"idx": idx, "name": name, "args": args, "out": out, "bad": True})
+                elif signature in seen_calls:
                     # Повтор того же вызова: не перевызываем дорогой инструмент (особенно генерацию).
                     # Исход переносим целиком, включая ok: ошибка из кэша остаётся ошибкой.
                     prev = seen_calls[signature]
@@ -2024,11 +2096,6 @@ class App:
                 elif signature in batch_sigs:
                     items.append({"idx": idx, "name": name, "args": args,
                                   "dup": batch_sigs[signature]})
-                elif call.get("error"):
-                    out = Outcome(False, call["error"], label="Инструмент", detail=call["error"])
-                    on_delta("tool", {"id": "t" + uuid.uuid4().hex[:8], "name": name, "status": "error",
-                                      "step": current, "label": "Ошибка вызова", "detail": call["error"]})
-                    items.append({"idx": idx, "name": name, "args": args, "out": out, "bad": True})
                 elif name not in names:
                     out = Outcome(False, f"Инструмент {name} недоступен. Доступны: {', '.join(names) or 'нет'}.",
                                   label="Инструмент", detail=name)
@@ -2054,6 +2121,7 @@ class App:
                 try:
                     return self._call_tool(tools, it["name"], it["args"], on_delta, **step_kw)
                 except Exception as exc:          # noqa: BLE001 — сбой одного инструмента не роняет ход
+                    self.log_error(f"tool {it.get('name')}", exc)
                     return Outcome(False, f"Ошибка инструмента {it['name']}: {exc}",
                                    label="Инструмент", detail=_preview(str(exc), 120))
 

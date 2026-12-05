@@ -32,14 +32,22 @@ SKILL_TOOLS = ("skill_list", "skill_read", "skill_write", "skill_patch")
 NOTE_TOOLS = ("note_write", "note_append", "note_read", "note_list")
 PLAN_TOOL = "todo_write"
 WORKSPACE_TOOLS = SKILL_TOOLS + NOTE_TOOLS + (PLAN_TOOL,)
-TODO_STATUS = ("pending", "in_progress", "done")
+TODO_STATUS = ("pending", "in_progress", "done", "blocked")
 SUBAGENT_TOOL = "subagent"
 # Инструменты, которые меняют общее состояние: в одном шаге они идут строго по очереди.
+_MEMORY_WRITES = frozenset({
+    "memory_remember", "memory_feedback",
+    "triplex_ingest", "triplex_assert", "triplex_supersede", "triplex_retract",
+    "triplex_confirm", "triplex_feedback", "triplex_task_begin", "triplex_task_end",
+    "triplex_link", "triplex_define_relation", "triplex_distill", "triplex_consolidate",
+    "memory_impulses", "triplex_impulses",
+})
 SEQUENTIAL_TOOLS = frozenset({PLAN_TOOL, "skill_write", "skill_patch", "note_write", "note_append",
-                              "memory_remember", "memory_feedback"})
+                              "memory_remember", "memory_feedback", "memory_think", "memory_search",
+                              "memory_context", *_MEMORY_WRITES})
 # Субагенту не даём: рекурсия, план и любые записи — их делает основной агент.
 SUBAGENT_DENY = frozenset({SUBAGENT_TOOL, PLAN_TOOL, "skill_write", "skill_patch", "note_write",
-                           "note_append", "memory_remember", "memory_feedback"})
+                           "note_append", "memory_remember", "memory_feedback", *_MEMORY_WRITES})
 
 SPECS: Dict[str, dict] = {
     "memory_search": {
@@ -577,6 +585,17 @@ class ChatTools:
                            detail=f"{image['backend']}, {image['bytes']} байт", image=image)
         data = self._mcp_call(mcp_name, args, timeout)
         text = json.dumps(data, ensure_ascii=False) if not isinstance(data, str) else data
+        # MCP error inside a normal JSON payload is still an error for the model/harness.
+        if isinstance(data, dict):
+            status = str(data.get("status") or "").lower()
+            ok_value = data.get("ok", True)
+            if ok_value is False or status in {"error", "rejected", "rejected_noise", "conflict",
+                                               "insufficient", "disabled", "failed", "needs_source"}:
+                msg = data.get("message") or data.get("error") or status or "mcp error"
+                return Outcome(False, text, label=name, detail=_clip(str(msg), 120))
+            # `warnings`/`partial` не делаем silently ok, но текст сохраняем для модели.
+            if status in {"partial", "template", "skipped"}:
+                return Outcome(True, text, label=name, detail=_clip(status, 120))
         return Outcome(True, text, label=name, detail=_clip(text, 120))
 
     def _capture_thought(self, thought: Any) -> None:
