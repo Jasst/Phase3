@@ -217,6 +217,10 @@ class EpisodeStore:
                 else:
                     self_count += 1
             target = _OUTCOME_TARGET.get(ep.outcome)
+            # Исход мог не знать сам ход, но его знает внешний сигнал: не терять
+            # калибровку только из-за того, что outcome записан как unknown.
+            if target is None and ep.signals:
+                target = _OUTCOME_TARGET.get(outcome_from_credit(credit(ep)))
             if target is not None and 0.0 < float(ep.confidence) <= 1.0:
                 brier_rows.append((float(ep.confidence) - target) ** 2)
         total_signals = self_count + external_count

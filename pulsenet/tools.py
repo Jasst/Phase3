@@ -23,13 +23,15 @@ import threading
 
 from .toolcalls import COMMANDS, agent_limits
 from .workspace import Workspace, WorkspaceError
+from .filetools import FileSandbox, FileError, MAX_HITS, MAX_LIST_FILES
 
 MEMORY_TOOLS = ("memory_search", "memory_remember")
 MEMORY_THINK_TOOLS = ("memory_think", "memory_feedback", "memory_impulses")
 WEB_TOOLS = ("web_search", "web_fetch")
 IMAGE_TOOL = "image_generate"
-SKILL_TOOLS = ("skill_list", "skill_read", "skill_write", "skill_patch")
+SKILL_TOOLS = ("skill_list", "skill_read", "skill_write", "skill_patch", "skill_rollback")
 NOTE_TOOLS = ("note_write", "note_append", "note_read", "note_list")
+FILE_TOOLS = ("file_list", "file_read", "file_grep", "file_write", "file_patch")
 PLAN_TOOL = "todo_write"
 WORKSPACE_TOOLS = SKILL_TOOLS + NOTE_TOOLS + (PLAN_TOOL,)
 TODO_STATUS = ("pending", "in_progress", "done", "blocked")
@@ -42,12 +44,15 @@ _MEMORY_WRITES = frozenset({
     "triplex_link", "triplex_define_relation", "triplex_distill", "triplex_consolidate",
     "memory_impulses", "triplex_impulses",
 })
-SEQUENTIAL_TOOLS = frozenset({PLAN_TOOL, "skill_write", "skill_patch", "note_write", "note_append",
+SEQUENTIAL_TOOLS = frozenset({PLAN_TOOL, "skill_write", "skill_patch", "skill_rollback",
+                              "note_write", "note_append",
+                              "file_write", "file_patch",
                               "memory_remember", "memory_feedback", "memory_think", "memory_search",
                               "memory_context", *_MEMORY_WRITES})
 # Субагенту не даём: рекурсия, план и любые записи — их делает основной агент.
-SUBAGENT_DENY = frozenset({SUBAGENT_TOOL, PLAN_TOOL, "skill_write", "skill_patch", "note_write",
-                           "note_append", "memory_remember", "memory_feedback", *_MEMORY_WRITES})
+SUBAGENT_DENY = frozenset({SUBAGENT_TOOL, PLAN_TOOL, "skill_write", "skill_patch", "skill_rollback",
+                           "note_write", "note_append", "file_write", "file_patch",
+                           "memory_remember", "memory_feedback", *_MEMORY_WRITES})
 
 SPECS: Dict[str, dict] = {
     "memory_search": {
@@ -134,6 +139,13 @@ SPECS: Dict[str, dict] = {
                                       "new": {"type": "string"}},
                        "required": ["name", "old", "new"]},
     },
+    "skill_rollback": {
+        "description": "Вернуть прежнюю версию навыка (version=-1 — предыдущая).",
+        "parameters": {"type": "object",
+                       "properties": {"name": {"type": "string"},
+                                      "version": {"type": "integer"}},
+                       "required": ["name"]},
+    },
     "note_write": {
         "description": "Записать заметку (markdown). image_url — картинка из image_generate, "
                        "вставляется в заметку. kind=self — самонаблюдение о себе и о работе, "
@@ -161,6 +173,44 @@ SPECS: Dict[str, dict] = {
         "description": "Список заметок (заголовок, тип, теги, дата).",
         "parameters": {"type": "object",
                        "properties": {"kind": {"type": "string", "enum": ["note", "self"]}}},
+    },
+    "file_list": {
+        "description": "Найти текстовые файлы по glob в разрешённых корнях (workspace и корни кода).",
+        "parameters": {"type": "object",
+                       "properties": {"pattern": {"type": "string"},
+                                      "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+                       "required": ["pattern"]},
+    },
+    "file_read": {
+        "description": "Прочитать текстовый файл с номерами строк (до 300 строк за вызов).",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"},
+                                      "start": {"type": "integer", "minimum": 1},
+                                      "end": {"type": "integer", "minimum": 1}},
+                       "required": ["path"]},
+    },
+    "file_grep": {
+        "description": "Найти текст или regex по файлам с контекстом и полными путями.",
+        "parameters": {"type": "object",
+                       "properties": {"pattern": {"type": "string"},
+                                      "glob": {"type": "string"},
+                                      "regex": {"type": "boolean"},
+                                      "context": {"type": "integer", "minimum": 0, "maximum": 3},
+                                      "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+                       "required": ["pattern"]},
+    },
+    "file_write": {
+        "description": "Создать или заменить текстовый файл в workspace. Прежняя версия сохраняется в .file_history.",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                       "required": ["path", "content"]},
+    },
+    "file_patch": {
+        "description": "Точечно заменить фрагмент файла: old должен встречаться ровно один раз.",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"}, "old": {"type": "string"},
+                                      "new": {"type": "string"}},
+                       "required": ["path", "old", "new"]},
     },
     SUBAGENT_TOOL: {
         "description": "Делегировать простую самостоятельную подзадачу субагенту (поиск в памяти, "
@@ -288,6 +338,7 @@ class ChatTools:
                  web: Any = None, mcp_call: Optional[Callable] = None,
                  mcp_specs: Optional[Dict[str, dict]] = None,
                  workspace: Optional[Workspace] = None,
+                 files: Optional[FileSandbox] = None,
                  on_event: Optional[Callable[[str, Any], None]] = None,
                  subagent: Optional[Callable[[str, List[str]], "Outcome"]] = None,
                  memory: Any = None,
@@ -299,6 +350,7 @@ class ChatTools:
         # workspace — навыки/заметки под data_unified; on_event(kind, payload) — события интерфейса
         # (план todo_write). Без них инструменты рабочего пространства не предлагаются.
         self.workspace = workspace
+        self.files = files
         self._on_event = on_event
         # subagent(task, requested_tools) -> Outcome; подключается приложением (см. set_subagent)
         self._subagent = subagent
@@ -357,6 +409,8 @@ class ChatTools:
             if self._on_event is None:
                 ws_names = [n for n in ws_names if n != PLAN_TOOL]
             names += ws_names
+        if self.files is not None:
+            names += list(FILE_TOOLS)
         if self._mcp_call is not None:
             names += [n for n in self._mcp_specs if n not in names]
         return names
@@ -388,10 +442,16 @@ class ChatTools:
         if name in SKILL_TOOLS or name in NOTE_TOOLS:
             target = args.get("name") or args.get("title") or ""
             verb = {"skill_list": "Навыки", "skill_read": "Читаю навык", "skill_write": "Пишу навык",
-                    "skill_patch": "Правлю навык", "note_write": "Пишу заметку",
+                    "skill_patch": "Правлю навык", "skill_rollback": "Откатываю навык",
+                    "note_write": "Пишу заметку",
                     "note_append": "Дополняю заметку", "note_read": "Читаю заметку",
                     "note_list": "Заметки"}[name]
             return f"{verb}: «{_clip(target, 50)}»" if target else verb
+        if name in FILE_TOOLS:
+            target = args.get("path") or args.get("pattern") or ""
+            verb = {"file_list": "Файлы", "file_read": "Читаю файл", "file_grep": "Ищу в файлах",
+                    "file_write": "Пишу файл", "file_patch": "Правлю файл"}[name]
+            return f"{verb}: «{_clip(target, 60)}»" if target else verb
         if name == PLAN_TOOL:
             return f"План: {len(args.get('items') or [])} шагов"
         if name == SUBAGENT_TOOL:
@@ -439,6 +499,8 @@ class ChatTools:
                 return self._memory_impulses(args)
             if name in WORKSPACE_TOOLS and self.workspace is not None:
                 return self._workspace_tool(name, args)
+            if name in FILE_TOOLS and self.files is not None:
+                return self._file_tool(name, args)
             if name in self._mcp_specs and self._mcp_call is not None:
                 return self._run_mcp(name, args)
             return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
@@ -481,6 +543,11 @@ class ChatTools:
             if name == "skill_patch":
                 res = ws.skill_patch(_str(args.get("name")), _str(args.get("old")), _str(args.get("new")))
                 return Outcome(True, f"Навык «{res['name']}» исправлен.", label=f"Навык исправлен: {res['name']}")
+            if name == "skill_rollback":
+                version = _int(args.get("version"), -1, -10, 0)
+                res = ws.skill_rollback(_str(args.get("name")), version)
+                return Outcome(True, f"Навык «{res['name']}» откатан к версии {res['version']}.",
+                               label=f"Навык откатан: {res['name']}")
             if name == "note_write":
                 image = args.get("image_url")
                 if image == "last":
@@ -513,6 +580,52 @@ class ChatTools:
                 return Outcome(True, text, label=f"Заметки: {len(items)}")
         except WorkspaceError as exc:
             return Outcome(False, str(exc), label=f"{label}: ошибка", detail=_clip(exc, 120))
+        return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
+
+    def _file_tool(self, name: str, args: dict) -> Outcome:
+        """Файловые инструменты: песочница и лимиты живут в FileSandbox."""
+        fs = self.files
+        try:
+            if name == "file_list":
+                res = fs.list(_str(args.get("pattern")) or "**/*",
+                              _int(args.get("limit"), 20, 1, MAX_LIST_FILES))
+                lines = [f"{f['root']}/{f['path']} ({f['bytes']} б)" for f in res["files"]]
+                text = "\n".join(lines) if lines else "Файлов не найдено."
+                if res["truncated"]:
+                    text += f"\n… показано {len(res['files'])} из {res['matched']}"
+                return Outcome(True, text, label=f"Файлы: {res['matched']}")
+            if name == "file_read":
+                end = _int(args.get("end"), 0, 0, 10 ** 7) or None
+                res = fs.read(_str(args.get("path")), _int(args.get("start"), 1, 1, 10 ** 7), end)
+                return Outcome(True, f"{res['path']} (строки {res['from']}–{res['to']} из {res['lines_total']})\n"
+                                      f"{res['text']}", label=f"Файл: {_clip(res['path'], 50)}")
+            if name == "file_grep":
+                res = fs.grep(_str(args.get("pattern")), _str(args.get("glob")) or "**/*",
+                              regex=bool(args.get("regex")),
+                              context=_int(args.get("context"), 1, 0, 3),
+                              limit=_int(args.get("limit"), MAX_HITS, 1, MAX_HITS))
+                if not res["hits"]:
+                    return Outcome(True, "Совпадений не найдено.", label="Поиск по файлам")
+                rows = []
+                for h in res["hits"]:
+                    rows.append(f"{h['root']}/{h['path']}:{h['line']}: {h['match']}")
+                text = "\n".join(rows)
+                if res["truncated"]:
+                    text += "\n… есть ещё совпадения"
+                return Outcome(True, text, label=f"Поиск: {len(res['hits'])} совпадений")
+            if name == "file_write":
+                res = fs.write(_str(args.get("path")), _str(args.get("content")))
+                return Outcome(True, f"Записано: {res['path']} ({res['bytes']} байт)"
+                                      + (f", прежняя версия: {res['backup']}" if res["backup"] else "."),
+                               label=f"Файл записан: {_clip(res['path'], 40)}")
+            if name == "file_patch":
+                res = fs.write(_str(args.get("path")), "", patch=True,
+                               old=_str(args.get("old")), new=_str(args.get("new")))
+                return Outcome(True, f"Исправлено: {res['path']} ({res['bytes']} байт)"
+                                      + (f", прежняя версия: {res['backup']}" if res["backup"] else "."),
+                               label=f"Файл исправлен: {_clip(res['path'], 40)}")
+        except FileError as exc:
+            return Outcome(False, str(exc), label="Файлы: ошибка", detail=_clip(str(exc), 120))
         return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
 
     def _todo(self, args: dict) -> Outcome:

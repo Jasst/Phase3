@@ -359,6 +359,30 @@ class SkillLedger:
             self._save(skills)
         return {"status": "deprecated", "name": name, "reason": rec.reason}
 
+    def refresh_from_workspace(self, name: str) -> dict:
+        """Подтянуть тело и описание из SKILL.md после ручной правки или отката.
+
+        Реестр и файл расходились: skill_patch/rollback меняли файл, а ворота
+        продолжали проверять старое тело.
+        """
+        if self.workspace is None:
+            return {"status": "skipped", "reason": "no_workspace"}
+        try:
+            skill = self.workspace.skill_read(name)
+        except Exception as exc:                     # noqa: BLE001 — нет файла = нечего синхронизировать
+            return {"status": "skipped", "name": name, "reason": str(exc)}
+        with self._lock:
+            skills = self._load()
+            rec = skills.get(name)
+            if rec is None:
+                return {"status": "unknown", "name": name}
+            rec.body = skill["body"]
+            rec.description = skill["description"][:300]
+            rec.updated = _now()
+            skills[name] = rec
+            self._save(skills)
+        return {"status": "synced", "name": name}
+
     def auto_review(self) -> List[dict]:
         """Понизить активные навыки с двумя провалами подряд или регрессией eval."""
         out = []
@@ -528,7 +552,11 @@ class SkillLedger:
             "states": {s: sum(1 for r in items.values() if r.state == s) for s in SKILL_STATES},
             "active": [{"name": r.name, "version": r.version, "uses": r.uses,
                         "success_rate": _rate(r), "eval": r.eval_margin,
-                        "pending_revision": bool(r.pending), "lessons": len(r.lessons)}
+                        "pending_revision": bool(r.pending), "lessons": len(r.lessons),
+                        "pending": ({"created": r.pending.get("created", ""),
+                                     "reason": r.pending.get("reason", ""),
+                                     "lessons_seen": len(r.pending.get("lessons_seen") or [])}
+                                    if r.pending else None)}
                        for r in items.values() if r.state == "active"],
             "candidates": [{"name": r.name, "runs": r.runs, "strong": r.strong_success,
                             "success_rate": _rate(r), "gates": self.gates(r)}

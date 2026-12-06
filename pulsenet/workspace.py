@@ -231,6 +231,31 @@ class Workspace:
         for old in versions[:-HISTORY_KEEP]:
             os.remove(os.path.join(hist, old))
 
+    def skill_rollback(self, name: str, version: int = -1) -> dict:
+        """Вернуть прежнюю версию навыка из .history (по умолчанию предыдущую).
+
+        Текущая версия сначала тоже уходит в историю, поэтому откат обратим.
+        version: -1 — предыдущая, -2 — перед ней; 0 — самая старая из хранимых.
+        """
+        self._ensure_writable()
+        path = self._skill_file(name)
+        if not os.path.isfile(path):
+            raise WorkspaceError(f"навык «{name}» не найден.")
+        hist = os.path.join(self.skills_dir, name, ".history")
+        versions = sorted(os.listdir(hist)) if os.path.isdir(hist) else []
+        if not versions:
+            raise WorkspaceError("у навыка нет сохранённых версий для отката.")
+        try:
+            chosen = versions[int(version)]
+        except (IndexError, ValueError):
+            raise WorkspaceError(f"версия {version}: доступно {len(versions)}.") from None
+        with open(os.path.join(hist, chosen), "r", encoding="utf-8") as fh:
+            text = fh.read()                       # читаем до snapshot: он может обрезать историю
+        with self._lock:
+            self._snapshot(name, path)
+            _write(path, text)
+        return {"status": "rolled_back", "name": name, "version": chosen}
+
     def skill_match(self, text: str, k: int = 2, min_score: int = 2) -> List[dict]:
         """Навыки, релевантные запросу: токены имени, описания и triggers.
 

@@ -41,6 +41,7 @@ from .task_store import TaskStore
 from .unified_mcp.store import IdentityStore
 from .tts import make_tts
 from .workspace import Workspace
+from .filetools import FileSandbox, parse_roots as parse_file_roots
 
 CONTEXT_TURNS = 8
 ERROR_LOG_SIZE = 50
@@ -265,6 +266,12 @@ class App:
                    or os.path.join(os.path.dirname(os.path.abspath(data_dir)), "data_unified"))
         self.workspace = Workspace(ws_root,
                                    skills_write=self.env.get("AGENT_SKILLS_WRITE", "1") == "1")
+        # Файловые инструменты чата: читаем те же корни, что видит MCP (CODE_ROOTS),
+        # пишем только в workspace, пока пользователь явно не разрешит другие корни.
+        self.files = FileSandbox(
+            self.workspace.root,
+            parse_file_roots(self.env.get("AGENT_FILE_ROOTS") or self.env.get("CODE_ROOTS") or ""),
+            parse_file_roots(self.env.get("AGENT_FILE_WRITE_ROOTS") or ""))
         # Durable-план агента: todo_write переживает ход и перезапуск процесса.
         try:
             self.tasks = TaskStore(os.path.join(data_dir, "tasks.db"))
@@ -331,6 +338,10 @@ class App:
         self._mcp_cool_until = 0.0
         self._index_q: "queue.Queue[tuple]" = queue.Queue(
             maxsize=int(_env_num(self.env, "INDEX_QUEUE_MAX", 512, 16, 100000)))
+        # Переполнение очереди раньше просто теряло старые сообщения. Теперь они
+        # откладываются на диск и возвращаются, когда модель освободится.
+        self._index_dropbox = os.path.join(data_dir, "index_dropbox.jsonl")
+        self._index_dropbox_lock = threading.Lock()
         self._worker = threading.Thread(target=self._index_loop, daemon=True, name="triplex-index")
         self._worker.start()
 
@@ -541,6 +552,7 @@ class App:
         Недоступный MCP — повторы, не потеря."""
         cfg = self.index_cfg
         while True:
+            self._index_dropbox_restore()
             first = self._index_q.get()
             batch = [first]
             while len(batch) < cfg["batch_max"]:
@@ -630,11 +642,63 @@ class App:
                 break
             except queue.Full:
                 try:
-                    self._index_q.get_nowait()
+                    dropped = self._index_q.get_nowait()
                 except queue.Empty:
                     continue
                 self._index_q.task_done()
                 self._index_dropped += 1
+                # Выброшенное из очереди не теряем: на диск, а вернём в простое.
+                self._index_dropbox_put(dropped)
+
+    def _index_dropbox_put(self, item: tuple) -> None:
+        """Отложить элемент индексации на диск (очередь переполнена)."""
+        try:
+            with self._index_dropbox_lock:
+                with open(self._index_dropbox, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(list(item), ensure_ascii=False) + "\n")
+        except OSError as exc:
+            self.log_error("индексация: отложенная запись", exc)
+
+    def _index_dropbox_restore(self) -> int:
+        """Вернуть отложенные элементы в очередь, пока есть место.
+
+        Файл переписывается атомарно: возвращённые строки убираются, оставшиеся
+        ждут следующего простоя. Битая строка пропускается, а не роняет воркер.
+        """
+        path = self._index_dropbox
+        if not os.path.isfile(path):
+            return 0
+        moved, left = 0, []
+        with self._index_dropbox_lock:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    rows = [line for line in fh if line.strip()]
+            except OSError as exc:
+                self.log_error("индексация: чтение отложенных", exc)
+                return 0
+            for raw in rows:
+                try:
+                    item = tuple(json.loads(raw))
+                except json.JSONDecodeError:
+                    continue
+                if len(item) != 4:
+                    continue
+                try:
+                    self._index_q.put_nowait(item)
+                    moved += 1
+                except queue.Full:
+                    left.append(raw)
+            try:
+                if left:
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.writelines(left)
+                    os.replace(tmp, path)
+                else:
+                    os.remove(path)
+            except OSError as exc:
+                self.log_error("индексация: отложенная запись", exc)
+        return moved
 
     def index_pending(self) -> int:
         return self._index_q.qsize()
@@ -715,8 +779,14 @@ class App:
                                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
             outcome = ("error" if failures > 0 or stop_reason in ("failures", "bad_calls", "llm_error")
                        else "partial" if getattr(tools, "gaps", None) else "unknown")
+            # Уверенность хода нужна калибровке (Brier): она сравнивается с внешним
+            # сигналом пользователя/тестов, а не объявляет успех от имени модели.
+            confidence = 0.2 if outcome == "error" else (0.55 if outcome == "partial" else 0.8)
+            if not answer:
+                confidence = min(confidence, 0.4)
             ep = Episode(
                 uid=uid or "", chat_id=chat_id or "", task=message[:500], answer_chars=len(answer or ""),
+                confidence=confidence,
                 thought_id=str(getattr(tools, "thought_id", "") or ""),
                 fact_ids=[str(x) for x in (getattr(tools, "thought_path", None) or [])][:20],
                 skills_used=[str(x) for x in (getattr(tools, "skills_used", None) or [])][:10],
@@ -747,12 +817,37 @@ class App:
 
     def selfdev_signal(self, uid: Optional[str], episode_id: str = "", skill: str = "",
                        ok: bool = True, source: str = "user", note: str = "") -> dict:
+        """Внешний сигнал по эпизоду или навыку.
+
+        Оценка эпизода не должна теряться между журналами: она пишется в эпизод,
+        разносится по навыкам, которые применялись в этом ходе (если навык не
+        указан явно), и уходит обратной связью в память по фактам мысли.
+        Самооценка модели (source=model/self) в навыки и память не попадает.
+        """
         store, ledger = self.selfdev_for(uid)
         out: Dict[str, object] = {}
+        valence = 1.0 if ok else -1.0
+        ep = store.get(episode_id) if episode_id else None
         if episode_id:
-            out["episode"] = store.add_signal(episode_id, source, 1.0 if ok else -1.0, note)
+            out["episode"] = store.add_signal(episode_id, source, valence, note)
         if skill:
             out["skill"] = ledger.signal(skill, ok, source, note)
+        elif ep is not None and ep.skills_used:
+            # Один сигнал на эпизод применяется к каждому навыку хода: если модель
+            # не сказала, какой именно сработал, терять остальные хуже, чем завысить.
+            out["skills"] = [ledger.signal(name, ok, source, note) for name in ep.skills_used]
+        if (ep is not None and self.memory_enabled
+                and source in ("user", "tests")
+                and (ep.fact_ids or ep.thought_id)):
+            try:
+                fb = self.memory.feedback(fact_ids=list(ep.fact_ids)[:8], valence=valence,
+                                          thought_id=ep.thought_id or None,
+                                          outcome="ok" if ok else "rejected")
+                out["memory"] = {"status": (fb or {}).get("status", "unknown"),
+                                 "updates": len((fb or {}).get("updates") or [])}
+            except Exception as exc:              # noqa: BLE001 — сигнал не должен ломать UI
+                self.log_error("сигнал: память", exc)
+                out["memory"] = {"status": "unavailable"}
         return out or {"status": "nothing_to_do"}
 
     def promote_skill(self, uid: Optional[str], name: str) -> dict:
@@ -764,6 +859,28 @@ class App:
         """Понизить навык: файл остаётся для аудита, каталог его больше не видит."""
         _store, ledger = self.selfdev_for(uid)
         return ledger.demote(str(name or "").strip(), reason)
+
+    def rollback_skill(self, uid: Optional[str], name: str, version: int = -1) -> dict:
+        """Вернуть прежнюю версию навыка из .history и синхронизировать реестр."""
+        name = str(name or "").strip()
+        out = self.workspace.skill_rollback(name, version)
+        _store, ledger = self.selfdev_for(uid)
+        out["ledger"] = ledger.refresh_from_workspace(name)
+        return out
+
+    def revise_skill(self, uid: Optional[str], name: str, body: str,
+                     description: str = "", reason: str = "") -> dict:
+        """Предложить новую версию навыка: она ждёт ворот на применениях после пересмотра."""
+        _store, ledger = self.selfdev_for(uid)
+        return ledger.revise(str(name or "").strip(), body, description, reason)
+
+    def promote_skill_pending(self, uid: Optional[str], name: str) -> dict:
+        _store, ledger = self.selfdev_for(uid)
+        return ledger.promote_pending(str(name or "").strip())
+
+    def discard_skill_pending(self, uid: Optional[str], name: str) -> dict:
+        _store, ledger = self.selfdev_for(uid)
+        return ledger.discard_pending(str(name or "").strip())
 
     def debate(self, question: str, model: str = "", uid: Optional[str] = None) -> dict:
         """M3: адвокат → критик → арбитр. Три потока, третье мнение, внешняя оценка — опционально.
@@ -1222,12 +1339,8 @@ class App:
             rules = self.workspace.instructions(self.project_agents)
             if rules:
                 parts.append(rules)
-            catalog_text = self.workspace.skill_catalog()
-            if catalog_text:
-                parts.append(catalog_text)
-            notes = self.workspace.self_notes()
-            if notes:
-                parts.append(notes)
+            # Активированные навыки идут раньше каталога: при обрезке бюджета
+            # каталог (список имён) дешевле потерять, чем тело уже выбранного навыка.
             matched = self.workspace.skill_match(message, k=3)
             if matched:
                 # Автоактивированные навыки тоже попадают в эпизод: иначе главный
@@ -1241,6 +1354,12 @@ class App:
                 for i, skill in enumerate(matched[:2], 1):
                     body = skill.get("body", "").strip()[:2500]
                     parts.append(f"Скил {i} «{skill['name']}»:\n{body}")
+            notes = self.workspace.self_notes()
+            if notes:
+                parts.append(notes)
+            catalog_text = self.workspace.skill_catalog()
+            if catalog_text:
+                parts.append(catalog_text)
         except Exception as exc:                  # noqa: BLE001
             self.log_error("рабочее пространство агента", exc)
             return "\n\n".join(parts)
@@ -1589,6 +1708,7 @@ class App:
                           mcp_call=self._mcp_tool_call if self.mcp_tools_enabled else None,
                           mcp_specs=mcp_specs,
                           workspace=self.workspace,
+                          files=self.files,
                           on_event=lambda kind, payload: on_delta(kind, payload),
                           memory=self.memory if self.memory_enabled else None,
                           plan_load=lambda: list((resume_plan or {}).get("plan") or []),

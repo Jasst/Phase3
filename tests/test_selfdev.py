@@ -285,3 +285,108 @@ def test_raw_impulse_request_is_not_saved_as_skill(tmp_path):
             "body": "## Шаги\n1. Проверь контейнеры.\n2. Сверь порт и логи."}
     assert ledger.observe(good)["status"] == "candidate"
     assert "procedure" in ledger.gates(ledger._load()[next(iter(ledger._load()))])
+
+
+# ---------- петли обратной связи ----------
+
+def test_brier_uses_external_signal_when_outcome_unknown(tmp_path):
+    store = EpisodeStore(str(tmp_path), "u1")
+    eid = store.append(Episode(task="t", confidence=0.5, outcome="unknown"))
+    assert store.stats()["brier"] is None          # без внешнего сигнала калибровки нет
+    store.add_signal(eid, "user", 1.0, "принято")
+    assert store.stats()["brier"] == pytest.approx(0.25, abs=1e-6)
+
+
+def test_record_episode_sets_confidence(tmp_path):
+    app = _app(tmp_path)
+    tools = _Tools()
+    eid = app._record_episode(uid="u1", chat_id="u1:chat", message="вопрос", answer="ответ",
+                              stop_reason="model_done", failures=0, trace=[], tools=tools)
+    ep = EpisodeStore(str(tmp_path / "ws"), "u1").get(eid)
+    assert ep is not None and 0.0 < ep.confidence <= 1.0
+
+
+def test_selfdev_signal_credits_skills_and_memory(tmp_path):
+    app = _app(tmp_path)
+    mem = _Mem()
+    app.memory = mem
+    app.memory_enabled = True
+    store, ledger = app.selfdev_for("u1")
+    name = ledger.observe(_impulse())["name"]
+    eid = store.append(Episode(task="проверь деплой", thought_id="t-1", fact_ids=["f-1"],
+                              skills_used=[name], confidence=0.6))
+    out = app.selfdev_signal("u1", episode_id=eid, ok=True, source="user", note="помогло")
+    assert out["episode"]["status"] == "recorded"
+    assert out["skills"][0]["status"] == "recorded"
+    assert out["memory"]["status"] == "ok"
+    assert mem.calls and mem.calls[0]["fact_ids"] == ["f-1"]
+    assert mem.calls[0]["valence"] == 1.0
+    rec = ledger._load()[name]
+    assert rec.runs == 1 and rec.success == 1.0
+
+
+def test_selfdev_signal_does_not_feed_memory_from_model(tmp_path):
+    app = _app(tmp_path)
+    mem = _Mem()
+    app.memory = mem
+    app.memory_enabled = True
+    store, ledger = app.selfdev_for("u1")
+    name = ledger.observe(_impulse())["name"]
+    eid = store.append(Episode(task="t", thought_id="t-1", fact_ids=["f-1"], skills_used=[name]))
+    out = app.selfdev_signal("u1", episode_id=eid, ok=True, source="model")
+    assert "memory" not in out
+    assert mem.calls == []
+    assert out["skills"][0]["status"] == "ignored_self_signal"
+
+
+def test_index_dropbox_restores_overflow(tmp_path):
+    import queue
+    import threading
+    app = App.__new__(App)                         # без воркера: проверяем сами методы
+    app._index_q = queue.Queue(maxsize=2)
+    app._index_dropbox = str(tmp_path / "index_dropbox.jsonl")
+    app._index_dropbox_lock = threading.Lock()
+    app.log_error = lambda *args: None
+    app._index_dropbox_put(("текст", "chat", "user", "u1"))
+    app._index_dropbox_put(("второй", "chat", "user", "u1"))
+    assert app._index_dropbox_restore() == 2
+    assert app._index_q.qsize() == 2
+    assert not os.path.exists(app._index_dropbox)
+
+
+# ---------- версии навыков ----------
+
+def test_workspace_skill_rollback_restores_previous_version(tmp_path):
+    ws = Workspace(str(tmp_path))
+    ws.skill_write("deploy-check", "проверка деплоя после выката",
+                   "1. Проверь контейнеры.\n2. Сверь логи.")
+    ws.skill_write("deploy-check", "проверка деплоя после выката",
+                   "1. Проверь контейнеры.\n2. Сверь порт.\n3. Сверь логи.")
+    out = ws.skill_rollback("deploy-check")
+    assert out["status"] == "rolled_back"
+    assert "Сверь порт" not in ws.skill_read("deploy-check")["body"]
+
+
+def test_ledger_refresh_from_workspace_after_rollback(tmp_path):
+    ws = Workspace(str(tmp_path))
+    ledger = SkillLedger(str(tmp_path), "u1", ws)
+    ws.skill_write("deploy-check", "проверка деплоя после выката",
+                   "## Шаги\n1. Проверь контейнеры.\n2. Сверь логи.")
+    ledger.observe({"name": "deploy-check", "title": "Проверка деплоя",
+                    "trigger": "проверить деплой", "body": ws.skill_read("deploy-check")["body"]})
+    ws.skill_write("deploy-check", "проверка деплоя после выката",
+                   "## Шаги\n1. Проверь контейнеры.\n2. Сверь порт.\n3. Сверь логи.")
+    assert ledger.refresh_from_workspace("deploy-check")["status"] == "synced"
+    assert "Сверь порт" in ledger._load()["deploy-check"].body
+
+
+def test_ledger_revise_and_discard_pending(tmp_path):
+    ws = Workspace(str(tmp_path))
+    ledger = SkillLedger(str(tmp_path), "u1", ws)
+    name = ledger.observe(_impulse())["name"]
+    out = ledger.revise(name, "## Шаги\n1. Проверь контейнеры.\n2. Сверь порт и логи.",
+                        reason="учтён урок")
+    assert out["status"] == "revision_pending"
+    assert ledger._load()[name].pending is not None
+    assert ledger.discard_pending(name)["status"] == "discarded"
+    assert ledger._load()[name].pending is None

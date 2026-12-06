@@ -1081,6 +1081,58 @@ def _selfdev_demote(h, b, _q):
     h.send_json(handler(uid, name, str(b.get("reason") or "понижен вручную")))
 
 
+def _selfdev_rollback(h, b, _q):
+    """Откатить навык к прежней версии из .history."""
+    name = str(b.get("skill") or "").strip()
+    if not name:
+        return h.send_json({"error": "нужен skill"}, 400)
+    handler = getattr(h.app, "rollback_skill", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    try:
+        version = int(b.get("version", -1))
+    except (TypeError, ValueError):
+        version = -1
+    h.send_json(handler(uid, name, version))
+
+
+def _selfdev_revise(h, b, _q):
+    """Предложить новую версию навыка (ждёт ворот на новых применениях)."""
+    name = str(b.get("skill") or "").strip()
+    body = str(b.get("body") or "").strip()
+    if not name or not body:
+        return h.send_json({"error": "нужны skill и body"}, 400)
+    handler = getattr(h.app, "revise_skill", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, name, body, str(b.get("description") or ""),
+                        str(b.get("reason") or "")))
+
+
+def _selfdev_revision_promote(h, b, _q):
+    name = str(b.get("skill") or "").strip()
+    if not name:
+        return h.send_json({"error": "нужен skill"}, 400)
+    handler = getattr(h.app, "promote_skill_pending", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, name))
+
+
+def _selfdev_revision_discard(h, b, _q):
+    name = str(b.get("skill") or "").strip()
+    if not name:
+        return h.send_json({"error": "нужен skill"}, 400)
+    handler = getattr(h.app, "discard_skill_pending", None)
+    if not callable(handler):
+        return h.send_json({"error": "selfdev недоступен"}, 503)
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    h.send_json(handler(uid, name))
+
+
 def _consensus(h, b, _q):
     """M3: адвокат → критик → арбитр. Дороже обычного ответа, поэтому явный вызов."""
     question = str(b.get("question") or "").strip()
@@ -1136,6 +1188,10 @@ ROUTES = {
     ("POST", "/api/selfdev/signal"): _selfdev_signal,
     ("POST", "/api/selfdev/promote"): _selfdev_promote,
     ("POST", "/api/selfdev/demote"): _selfdev_demote,
+    ("POST", "/api/selfdev/rollback"): _selfdev_rollback,
+    ("POST", "/api/selfdev/revise"): _selfdev_revise,
+    ("POST", "/api/selfdev/revision/promote"): _selfdev_revision_promote,
+    ("POST", "/api/selfdev/revision/discard"): _selfdev_revision_discard,
     ("POST", "/api/consensus"): _consensus,
 }
 

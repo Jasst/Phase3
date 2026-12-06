@@ -3951,7 +3951,14 @@
       card.appendChild(el('div', 'fact-meta',
         'active · версия ' + (s.version ?? 0) + ' · применений ' + (s.uses ?? 0) +
         ' · успех ' + Math.round((Number(s.success_rate) || 0) * 100) + '%' +
-        (s.eval === null || s.eval === undefined ? '' : ' · eval ' + s.eval)));
+        (s.eval === null || s.eval === undefined ? '' : ' · eval ' + s.eval) +
+        (s.lessons ? ' · уроков ' + s.lessons : '')));
+      if (s.pending_revision && s.pending) {
+        card.appendChild(el('div', 'fact-meta',
+          'пересмотр с ' + (s.pending.created || '—') +
+          (s.pending.reason ? ' · ' + s.pending.reason : '') +
+          ' · уроков видел ' + (s.pending.lessons_seen ?? 0)));
+      }
       const row = el('div', 'card-row');
       const down = el('button', 'btn-danger', 'Понизить');
       down.type = 'button';
@@ -3965,6 +3972,20 @@
       bad.title = 'Внешний сигнал: навык не помог или сломал';
       bad.addEventListener('click', () => selfdevSkillSignal(s.name, false));
       row.append(good, bad, down);
+      if (s.pending_revision) {
+        const accept = el('button', 'btn-primary', 'Принять пересмотр');
+        accept.type = 'button';
+        accept.addEventListener('click', () => promoteRevision(s.name));
+        const drop = el('button', 'btn-ghost', 'Отклонить пересмотр');
+        drop.type = 'button';
+        drop.addEventListener('click', () => discardRevision(s.name));
+        row.append(accept, drop);
+      }
+      const back = el('button', 'btn-ghost', 'Откатить версию');
+      back.type = 'button';
+      back.title = 'Вернуть предыдущую версию навыка из истории';
+      back.addEventListener('click', () => rollbackSkill(s.name));
+      row.append(back);
       card.appendChild(row);
       els.selfdevSkills.appendChild(card);
     }
@@ -4047,6 +4068,42 @@
     try {
       await api('POST', '/api/selfdev/demote', { skill: name, reason: 'понижен вручную из интерфейса' });
       toast('Навык понижен: ' + name);
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function rollbackSkill(name) {
+    const ok = await ask('Откатить навык?',
+      '«' + name + '» вернётся к предыдущей версии из истории. Текущая версия тоже сохранится.',
+      'Откатить');
+    if (!ok) return;
+    try {
+      const out = await api('POST', '/api/selfdev/rollback', { skill: name, version: -1 });
+      toast('Навык откатан: ' + name + ' → ' + (out.version || '—'));
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function promoteRevision(name) {
+    try {
+      const out = await api('POST', '/api/selfdev/revision/promote', { skill: name });
+      if (out.status === 'promoted_revision') toast('Пересмотр принят: ' + name);
+      else if (out.status === 'waiting') toast('Пересмотр ещё не прошёл ворота: ' + ((out.failed || []).join(', ') || '—'));
+      else toast('Статус: ' + (out.status || '—'));
+      await loadSelfdev();
+    } catch (err) {
+      toast('Ошибка: ' + (err.message || err));
+    }
+  }
+
+  async function discardRevision(name) {
+    try {
+      await api('POST', '/api/selfdev/revision/discard', { skill: name });
+      toast('Пересмотр отклонён: ' + name);
       await loadSelfdev();
     } catch (err) {
       toast('Ошибка: ' + (err.message || err));
