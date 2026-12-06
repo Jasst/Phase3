@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -82,9 +83,51 @@ def _is_outage(exc: BaseException, detail: str) -> bool:
     return not isinstance(exc, TimeoutError) and "HTTP 40" not in detail
 
 
+PERSIST_MAX = 16          # сколько пользовательских MCP-сессий держим открытыми одновременно
+
+
+def _is_server_answer(exc: BaseException) -> bool:
+    """Сервер ответил ошибкой JSON-RPC — сессия жива, переподключаться не нужно."""
+    try:
+        from mcp.shared.exceptions import McpError
+    except ImportError:
+        return False
+    return isinstance(exc, McpError)
+
+
+class _Conn:
+    """Одна долгоживущая сессия: задача-держатель открывает транспорт и закрывает его сама."""
+
+    def __init__(self, token: str):
+        self.token = token
+        self.session = None
+        self.stop: Optional[asyncio.Event] = None
+        self.task: Optional[asyncio.Task] = None
+        self.closed = False
+
+
+class _LoopThread:
+    """Фоновый asyncio-цикл клиента. Вызовы приходят из рабочих потоков чата и
+    выполняются здесь, поэтому сессии переживают отдельные вызовы."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name="mcp-client-loop",
+                                       daemon=True)
+        self.thread.start()
+
+    def run(self, make_coro, timeout: float):
+        fut = asyncio.run_coroutine_threadsafe(make_coro(), self.loop)
+        try:
+            return fut.result(timeout)
+        except TimeoutError:
+            fut.cancel()
+            raise
+
+
 class MCPClient:
     def __init__(self, url: str, token: str, timeout: float = 30.0, cooldown: float = 0.0,
-                 ingest_timeout: Optional[float] = None):
+                 ingest_timeout: Optional[float] = None, persist: bool = True):
         self.url = url
         self.token = token
         self.timeout = timeout
@@ -98,6 +141,14 @@ class MCPClient:
         # таймаут каждый. В одном ходе агента таких вызовов бывает несколько.
         self.cooldown = max(0.0, float(cooldown))
         self._down_until = 0.0
+        # persist=True: одна сессия на ключ переиспользуется между вызовами (без повторного
+        # initialize на каждый инструмент). persist=False — прежнее поведение: сессия на вызов.
+        self.persist = bool(persist)
+        self.connects = 0                       # сколько раз открыт транспорт (для диагностики)
+        self._conns: Dict[str, _Conn] = {}
+        self._conn_lock: Optional[asyncio.Lock] = None
+        self._loop_thread: Optional[_LoopThread] = None
+        self._loop_init = threading.Lock()
         # Один MCP-клиент, но ключ выбирается для каждого вызова и пользователя.
         # ContextVar предотвращает утечку ключа между конкурентными потоками чата.
         self._request_token = contextvars.ContextVar("mcp_request_token", default=None)
@@ -129,53 +180,142 @@ class MCPClient:
             self._down_until = time.monotonic() + self.cooldown
         return MemoryUnavailable(f"MCP-сервер недоступен ({self.url}): {detail}")
 
+    # ----- выполнение на фоновом цикле -----
+
+    def _loop_thread_get(self) -> _LoopThread:
+        with self._loop_init:
+            if self._loop_thread is None:
+                self._loop_thread = _LoopThread()
+            return self._loop_thread
+
+    async def _open(self, token: str, ClientSession, factory) -> _Conn:
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        conn = _Conn(token)
+
+        async def hold():
+            try:
+                async with factory(self.url, headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+                    async with ClientSession(r, w) as sess:
+                        await sess.initialize()
+                        conn.session = sess
+                        conn.stop = asyncio.Event()
+                        if not ready.done():
+                            ready.set_result(None)
+                        await conn.stop.wait()
+            except Exception as exc:              # noqa: BLE001 — ошибка уходит тому, кто ждёт
+                if not ready.done():
+                    ready.set_exception(exc)
+            finally:
+                conn.closed = True
+
+        conn.task = loop.create_task(hold())
+        self.connects += 1
+        try:
+            await asyncio.wait_for(ready, self.timeout)
+        except BaseException:
+            conn.task.cancel()
+            raise
+        return conn
+
+    async def _session_for(self, token: str, ClientSession, factory) -> _Conn:
+        if self._conn_lock is None:
+            self._conn_lock = asyncio.Lock()
+        conn = self._conns.get(token)
+        if conn is not None and not conn.closed:
+            return conn
+        async with self._conn_lock:
+            conn = self._conns.get(token)
+            if conn is not None and not conn.closed:
+                return conn
+            self._conns.pop(token, None)
+            conn = await self._open(token, ClientSession, factory)
+            self._conns[token] = conn
+            while len(self._conns) > PERSIST_MAX:          # самую давнюю сессию закрываем
+                self._drop_conn(next(iter(self._conns)))
+            return conn
+
+    def _drop_conn(self, token: str, conn: Optional[_Conn] = None) -> None:
+        current = self._conns.get(token)
+        if current is None or (conn is not None and current is not conn):
+            return
+        del self._conns[token]
+        current.closed = True
+        if current.stop is not None:
+            current.stop.set()                  # держатель выйдет из контекста и закроет транспорт
+        elif current.task is not None:
+            current.task.cancel()
+
+    async def _invoke(self, token: str, ClientSession, factory, op, timeout: float):
+        conn = await self._session_for(token, ClientSession, factory)
+        try:
+            return await asyncio.wait_for(op(conn.session), timeout)
+        except TimeoutError:
+            raise                               # сессия может быть цела — долгий вызов
+        except Exception as exc:                # noqa: BLE001
+            if not _is_server_answer(exc):
+                self._drop_conn(token, conn)    # обрыв связи: следующий вызов откроет заново
+            raise
+
+    def _exec(self, op, timeout: float):
+        """Выполнить op(session) и вернуть результат. Режим persist — общая сессия,
+        иначе — одноразовое соединение, как раньше."""
+        ClientSession, factory = self._session()
+        token = self._token()
+        if not self.persist:
+            async def once():
+                async with factory(self.url, headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+                    async with ClientSession(r, w) as sess:
+                        await sess.initialize()
+                        return await op(sess)
+            self.connects += 1
+            return asyncio.run(asyncio.wait_for(once(), timeout))
+        lt = self._loop_thread_get()
+        return lt.run(lambda: self._invoke(token, ClientSession, factory, op, timeout),
+                      timeout + self.timeout + 5)
+
+    def close(self) -> None:
+        """Закрыть все открытые сессии (при остановке приложения)."""
+        if self._loop_thread is None:
+            return
+
+        async def stop_all():
+            for token in list(self._conns):
+                self._drop_conn(token)
+
+        try:
+            self._loop_thread.run(stop_all, 10)
+        except Exception:                       # noqa: BLE001 — при остановке не падаем
+            pass
+
+    # ----- публичные вызовы -----
+
     def list_tools(self) -> List[dict]:
         """Каталог инструментов MCP-сервера. Раньше чат его не запрашивал — отсюда и
         «я текстовая нейросеть»: модель видела только 4 захардкоженных имени."""
-        ClientSession, streamablehttp_client = self._session()
+        self._session()
         self._check_cooldown()
-
-        token = self._token()
-
-        async def run():
-            async with streamablehttp_client(self.url,
-                                             headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
-                async with ClientSession(r, w) as sess:
-                    await sess.initialize()
-                    res = await sess.list_tools()
-                    return [{
-                        "name": t.name,
-                        "description": getattr(t, "description", "") or "",
-                        "inputSchema": getattr(t, "inputSchema", None) or {"type": "object", "properties": {}},
-                    } for t in (res.tools or [])]
-
         try:
-            # Новый поток asyncio в каждом вызове: вызовы приходят из рабочих потоков чата.
-            return asyncio.run(asyncio.wait_for(run(), self.timeout))
-        except Exception as exc:                  # noqa: BLE001
+            res = self._exec(lambda sess: sess.list_tools(), self.timeout)
+        except Exception as exc:                # noqa: BLE001
             raise self._fail(exc) from exc
+        return [{
+            "name": t.name,
+            "description": getattr(t, "description", "") or "",
+            "inputSchema": getattr(t, "inputSchema", None) or {"type": "object", "properties": {}},
+        } for t in (res.tools or [])]
 
     def call(self, tool: str, args: Optional[Dict[str, Any]] = None,
              timeout: Optional[float] = None) -> dict:
-        ClientSession, streamablehttp_client = self._session()
+        self._session()
         self._check_cooldown()
-
-        token = self._token()
-
-        async def run():
-            async with streamablehttp_client(self.url,
-                                             headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
-                async with ClientSession(r, w) as sess:
-                    await sess.initialize()
-                    return await sess.call_tool(tool, args or {})
-
         attempts = 2 if tool in READ_TOOLS else 1
         for attempt in range(attempts):
             try:
-                # Новый поток asyncio в каждом вызове: вызовы приходят из рабочих потоков чата.
-                res = asyncio.run(asyncio.wait_for(run(), timeout or self.timeout))
+                res = self._exec(lambda sess: sess.call_tool(tool, args or {}),
+                                 timeout or self.timeout)
                 break
-            except Exception as exc:              # noqa: BLE001
+            except Exception as exc:            # noqa: BLE001
                 detail = _http_detail(exc) or str(exc) or type(exc).__name__
                 if attempt + 1 < attempts and _is_outage(exc, detail):
                     time.sleep(RETRY_DELAY)

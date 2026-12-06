@@ -298,7 +298,9 @@ class App:
             (self.env.get("PULSENET_MCP_URL") or "http://127.0.0.1:8010/mcp").strip(),
             (self.env.get("PULSENET_CHAT_MCP_TOKEN") or "").strip(),
             cooldown=float(self.limits["mcp_cooldown"]),
-            ingest_timeout=_env_num(self.env, "PULSENET_MCP_INGEST_TIMEOUT", 180.0, 30.0, 1800.0))
+            ingest_timeout=_env_num(self.env, "PULSENET_MCP_INGEST_TIMEOUT", 180.0, 30.0, 1800.0),
+            # 0 — прежнее поведение: новое соединение на каждый вызов (откат).
+            persist=(self.env.get("PULSENET_MCP_PERSIST", "1") or "1").strip() != "0")
         # Per-user token storage is attached by make_server; standalone App keeps PULSENET_CHAT_MCP_TOKEN.
         self.token_store = None
         self.mcp_tools_enabled = (bool(
