@@ -251,7 +251,11 @@ class MCPClient:
         try:
             return await asyncio.wait_for(op(conn.session), timeout)
         except TimeoutError:
-            raise                               # сессия может быть цела — долгий вызов
+            # Долгий вызов мог оставить сессию в незавершённом запросе: следующий
+            # вызов встал бы за ним в очередь и тоже упал по таймауту навсегда.
+            # Закрываем соединение, чтобы следующий вызов открыл свежую сессию.
+            self._drop_conn(token, conn)
+            raise
         except Exception as exc:                # noqa: BLE001
             if not _is_server_answer(exc):
                 self._drop_conn(token, conn)    # обрыв связи: следующий вызов откроет заново

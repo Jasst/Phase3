@@ -86,6 +86,9 @@
         <button class="icon-btn danger" id="deleteBtn" type="button" title="Удалить чат" aria-label="Удалить чат">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
         </button>
+        <button class="icon-btn" id="stageBtn" type="button" title="Голосовой интерфейс" aria-label="Голосовой интерфейс">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/></svg>
+        </button>
         <button class="icon-btn" id="drawerBtn" type="button" title="Память и статус" aria-label="Память и статус" aria-expanded="false" aria-controls="drawer">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a3 3 0 0 0-3 3v.2A3 3 0 0 0 6.8 9 3 3 0 0 0 5 11.8V14a3 3 0 0 0 2 2.8V18a3 3 0 0 0 5 2 3 3 0 0 0 5-2v-1.2A3 3 0 0 0 19 14v-2.2A3 3 0 0 0 17.2 9 3 3 0 0 0 15 6.2V6a3 3 0 0 0-3-3Z"/><path d="M12 3v17"/></svg>
         </button>
@@ -154,6 +157,34 @@
     </div>
   </main>
 </div>
+
+<section class="voice-stage" id="voiceStage" hidden aria-label="Голосовой интерфейс">
+  <canvas id="stageCanvas" aria-hidden="true"></canvas>
+  <header class="stage-top">
+    <div class="stage-brand"><span class="stage-mark">✦</span> ТРИПЛЕКСИЯ</div>
+    <div class="stage-top-actions">
+      <button class="icon-btn" id="stageSettingsBtn" type="button" title="Настройки голоса" aria-label="Настройки голоса">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+      <button class="icon-btn" id="stageCloseBtn" type="button" title="Закрыть" aria-label="Закрыть">×</button>
+    </div>
+  </header>
+  <div class="stage-core" id="stageCore" aria-hidden="true">
+    <span class="core-ring ring-1"></span>
+    <span class="core-ring ring-2"></span>
+    <span class="core-ring ring-3"></span>
+    <span class="core-orb"></span>
+  </div>
+  <div class="stage-controls">
+    <div class="stage-state" id="stageState" aria-live="polite">голосовой контур</div>
+    <button class="stage-mic" id="stageMicBtn" type="button" aria-pressed="false"
+            aria-label="Начать разговор" title="Начать разговор">
+      <span class="mic-ring" aria-hidden="true"></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      <span class="sr-only" id="stageMicLabel">Начать разговор</span>
+    </button>
+  </div>
+</section>
 
 <aside class="drawer" id="drawer" aria-hidden="true">
   <header class="drawer-head">
@@ -356,46 +387,56 @@
   </form>
 </dialog>
 
-<dialog id="voiceDialog" class="dialog dialog-sm">
+<dialog id="voiceDialog" class="dialog dialog-sm voice-dialog">
   <form method="dialog" class="dialog-body">
     <header>
       <h2>Голосовой режим</h2>
       <button class="icon-btn" value="close" aria-label="Закрыть">×</button>
     </header>
     <section>
-      <h3>Распознавание</h3>
-      <div class="row"><span>Серверный STT</span><span id="voiceSttStatus">проверяю…</span>
+      <h3><span class="sec-dot"></span>Распознавание</h3>
+      <div class="row"><span>Серверный STT</span><span class="pill" id="voiceSttStatus">проверяю…</span>
         <button class="btn-ghost" id="voiceSttRefresh" type="button">Проверить</button></div>
       <label class="row"><span>Источник</span>
         <select id="voiceSttSource">
-          <option value="auto">Авто: сервер, иначе браузер</option>
-          <option value="server">Только сервер</option>
-          <option value="browser">Только браузер</option>
+          <option value="auto">Авто</option>
+          <option value="server">Сервер</option>
+          <option value="browser">Браузер</option>
         </select>
       </label>
       <label class="row"><span>Язык</span>
         <select id="voiceLang"><option value="ru">Русский</option><option value="en">English</option></select>
       </label>
-      <label class="row"><span>Порог голоса (VAD)</span>
+      <label class="row"><span>Порог голоса</span>
         <input type="range" id="voiceVad" min="0.005" max="0.2" step="0.005">
         <output id="voiceVadValue">0.02</output>
       </label>
-      <label class="row"><span>Пауза перед отправкой, мс</span>
+      <label class="row"><span>Пауза, мс</span>
         <input type="number" id="voicePause" min="500" max="5000" step="100">
       </label>
     </section>
     <section>
-      <h3>Ответ</h3>
-      <label class="row"><span>Озвучивать ответ автоматически</span><input type="checkbox" id="voiceAutoSpeak"></label>
-      <label class="row"><span>Озвучивать только готовый ответ</span><input type="checkbox" id="voiceFinalOnly"></label>
-      <label class="row"><span>Прерывать ответ голосом</span><input type="checkbox" id="voiceBargeIn"></label>
-      <label class="row"><span>При прерывании</span>
+      <h3><span class="sec-dot"></span>Модель и голос</h3>
+      <label class="row"><span>Модель для голоса</span>
+        <select id="voiceModel"><option value="">как в чате</option></select>
+      </label>
+      <label class="row"><span>Голос озвучки</span>
+        <select id="voiceTts"></select>
+      </label>
+      <label class="row"><span>Короткие ответы</span><input type="checkbox" id="voiceBrief"></label>
+    </section>
+    <section>
+      <h3><span class="sec-dot"></span>Ответ</h3>
+      <label class="row"><span>Озвучивать ответ</span><input type="checkbox" id="voiceAutoSpeak"></label>
+      <label class="row"><span>Только готовый ответ</span><input type="checkbox" id="voiceFinalOnly"></label>
+      <label class="row"><span>Перебивание голосом</span><input type="checkbox" id="voiceBargeIn"></label>
+      <label class="row"><span>Действие</span>
         <select id="voiceBargeInMode">
           <option value="cut">Оборвать сразу</option>
           <option value="finish">Досказать фразу</option>
+          <option value="duck">Только приглушать</option>
         </select>
       </label>
-      <p class="muted" id="voiceInstallHint">Серверный STT: pip install -r requirements-stt.txt. Модель скачается при первом распознавании. Без него работает распознавание браузера.</p>
     </section>
     <footer><button class="btn-primary" value="close">Готово</button></footer>
   </form>

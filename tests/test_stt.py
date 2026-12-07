@@ -71,6 +71,7 @@ def test_clean_settings_clamps_voice_options():
     assert "voiceLang" not in out
     assert out["voiceSttSource"] == "browser"
     assert out["voiceBargeInMode"] == "finish"
+    assert _clean_settings({"voiceBargeInMode": "duck"})["voiceBargeInMode"] == "duck"
     assert out["voiceAutoSpeak"] is True
     assert out["ttsFinalOnly"] is True
     assert "unknown" not in out

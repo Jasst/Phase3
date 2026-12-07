@@ -90,11 +90,27 @@ class LocalSTT:
     def reset_error(self) -> None:
         self.error = ""
 
+    _MODULES = {"faster-whisper": "faster_whisper", "vosk": "vosk", "whisper": "whisper"}
+
+    def _can_attempt(self) -> bool:
+        """Движок установлен и запускаем (для Vosk нужна папка модели).
+
+        available не ждёт первой загрузки модели: иначе интерфейс до первого
+        распознавания считает серверный STT недоступным и уходит в браузерный.
+        """
+        engine = self._pick()
+        if not engine:
+            return False
+        if engine == "vosk":
+            return bool(self.vosk_model) and os.path.isdir(self.vosk_model)
+        return self._has(self._MODULES.get(engine, engine.replace("-", "_")))
+
     def status(self) -> dict:
-        return {"engine": self.engine, "ready": self.ready, "available": self.ready,
+        available = self.ready or self._can_attempt()
+        return {"engine": self.engine, "ready": self.ready, "available": available,
                 "model": self.model_name if self.engine != "vosk" else self.vosk_model,
                 "lang": self.lang, "error": self.error,
-                "hint": "" if self.ready else
+                "hint": "" if available else
                 ("Установите движок: pip install -r requirements-stt.txt "
                  "(или укажите STT_VOSK_MODEL) и перезапустите сервер.")}
 
@@ -128,8 +144,13 @@ class LocalSTT:
             try:
                 if engine == "faster-whisper":
                     from faster_whisper import WhisperModel
+                    # Модель качаем в каталог проекта: пользовательский кэш HF
+                    # может быть недоступен на запись.
+                    download_root = os.path.join(self.data_dir, "stt")
+                    os.makedirs(download_root, exist_ok=True)
                     self._model = WhisperModel(self.model_name, device=self.device,
-                                               compute_type=self.compute_type)
+                                               compute_type=self.compute_type,
+                                               download_root=download_root)
                 elif engine == "vosk":
                     import vosk
                     if not self.vosk_model or not os.path.isdir(self.vosk_model):

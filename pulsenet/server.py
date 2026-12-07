@@ -84,13 +84,15 @@ class ChatJob:
 
     def __init__(self, chat_id: str, message: str, web: bool = False, model: str = "",
                  uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-                 assistant_msg_id: str = ""):
+                 assistant_msg_id: str = "", voice: bool = False):
         self.chat_id = chat_id
         self.message = message
         self.created = time.time()
         self.finished = None
         self.web = web
         self.model = model
+        # Голосовой ход: краткий ответ и инструкция для озвучки (инструменты остаются).
+        self.voice = voice
         # Для синхронизации чатов между устройствами: сервер сам дописывает
         # вопрос и готовый ответ, даже если браузер, который их отправил, закрылся.
         self.uid = uid
@@ -216,7 +218,7 @@ class ChatJobs:
 
     def start(self, chat_id: str, message: str, web: bool = False, model: str = "",
               uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-              assistant_msg_id: str = ""):
+              assistant_msg_id: str = "", voice: bool = False):
         with self._lock:
             self._evict_locked()
             current = self._jobs.get(chat_id)
@@ -224,7 +226,7 @@ class ChatJobs:
                 return current, False
             job = ChatJob(chat_id, message, web=web, model=model, uid=uid,
                           raw_chat_id=raw_chat_id, user_msg_id=user_msg_id,
-                          assistant_msg_id=assistant_msg_id)
+                          assistant_msg_id=assistant_msg_id, voice=voice)
             self._jobs[chat_id] = job
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return job, True
@@ -246,7 +248,7 @@ class ChatJobs:
         try:
             answer = self.app.chat(job.message, job.chat_id, job.add_delta,
                                    cancelled=job.cancelled.is_set, web=job.web, model=job.model,
-                                   uid=job.uid)
+                                   uid=job.uid, voice=job.voice)
             job.complete(answer, self.app.index_pending(),
                          "stopped" if job.cancelled.is_set() else "done")
         except Exception as exc:                  # noqa: BLE001
@@ -621,7 +623,8 @@ def _chat(h, b, _q):
         chat_id, message, web=bool(b.get("web")), model=str(b.get("model") or "").strip(),
         uid=uid, raw_chat_id=raw_chat_id,
         user_msg_id=str(b.get("user_msg_id") or ""),
-        assistant_msg_id=str(b.get("assistant_msg_id") or ""))
+        assistant_msg_id=str(b.get("assistant_msg_id") or ""),
+        voice=bool(b.get("voice")))
     if not created and job.message != message:
         return h.send_json({"error": "в этом чате ещё генерируется ответ"}, 409)
     h.stream_job(job)
@@ -950,8 +953,9 @@ def _chat_save_memory(h, b, _q):
 
 
 _SETTING_BOOLS = ("compact", "autoScroll", "enterSends", "showReasoning", "webSearch",
-                  "voiceAutoSpeak", "voiceBargeIn", "ttsFinalOnly")
-_SETTING_STRINGS = ("fontSize", "model", "ttsVoice", "voiceSttSource", "voiceLang", "voiceBargeInMode")
+                  "voiceAutoSpeak", "voiceBargeIn", "ttsFinalOnly", "voiceBrief")
+_SETTING_STRINGS = ("fontSize", "model", "ttsVoice", "voiceSttSource", "voiceLang",
+                    "voiceBargeInMode", "voiceModel")
 _SETTING_NUMBERS = ("voiceVadThreshold", "voicePauseMs")
 
 
@@ -976,7 +980,7 @@ def _clean_settings(b, check_voice=None):
         out.pop("voiceSttSource")
     if "voiceLang" in out and out["voiceLang"] not in ("ru", "en"):
         out.pop("voiceLang")
-    if "voiceBargeInMode" in out and out["voiceBargeInMode"] not in ("cut", "finish"):
+    if "voiceBargeInMode" in out and out["voiceBargeInMode"] not in ("cut", "finish", "duck"):
         out.pop("voiceBargeInMode")
     if "voiceVadThreshold" in out:
         out["voiceVadThreshold"] = round(max(0.005, min(0.2, out["voiceVadThreshold"])), 3)

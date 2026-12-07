@@ -91,6 +91,16 @@ ASSISTANT_PERSONA = (
     "Итоговый ответ давай только текстом, когда всё нужное собрано и проверено."
 )
 
+# Голосовой ход: ответ читают вслух. Инструменты остаются доступными, но итог
+# короткий: длинный markdown-ответ бесполезен в озвучке и долго генерируется.
+VOICE_MODE_RULES = (
+    "Сейчас голосовой диалог: ответ будет прочитан вслух. Отвечай коротко и естественно — "
+    "1–3 предложения простой речью, без markdown, списков, таблиц, кода и ссылок. "
+    "Инструменты (поиск в интернете, память, файлы) по-прежнему доступны: если нужны свежие "
+    "данные, сначала вызови их, затем дай короткий итог. Главное называй сразу, детали "
+    "опускай, уточнение предлагай одной фразой."
+)
+
 
 WORKSPACE_TOOLS_NAMES = ("skill_list", "skill_read", "skill_write", "skill_patch",
                          "note_write", "note_append", "note_read", "note_list", "todo_write")
@@ -1612,7 +1622,7 @@ class App:
 
     def chat(self, message: str, chat_id: str, on_delta: Callable[[str, object], None],
              cancelled: Optional[Callable[[], bool]] = None, web: bool = False, model: str = "",
-             uid: Optional[str] = None) -> str:
+             uid: Optional[str] = None, voice: bool = False) -> str:
         """Ход чата. Пока он идёт, индексация ждёт: модель занята ответом."""
         self._limbic_user(uid, message)
         with self._busy_cv:
@@ -1622,7 +1632,7 @@ class App:
             token_reset = self._mcp.set_token(self._mcp_token_for_uid(uid))
             try:
                 return self._chat_impl(message, chat_id, on_delta, cancelled=cancelled, web=web,
-                                       model=model, uid=uid, stop_epoch=stop_epoch)
+                                       model=model, uid=uid, stop_epoch=stop_epoch, voice=voice)
             finally:
                 self._mcp.reset_token(token_reset)
         finally:
@@ -1632,7 +1642,7 @@ class App:
 
     def _chat_impl(self, message: str, chat_id: str, on_delta: Callable[[str, object], None],
                    cancelled: Optional[Callable[[], bool]] = None, web: bool = False, model: str = "",
-                   uid: Optional[str] = None, stop_epoch: int = 0) -> str:
+                   uid: Optional[str] = None, stop_epoch: int = 0, voice: bool = False) -> str:
         """Ход чата с инструментами.
 
         on_delta(kind, payload):
@@ -1788,6 +1798,8 @@ class App:
 
         # 2) контекст: персона + память по вопросу + инструкция по инструментам
         system = [ASSISTANT_PERSONA]
+        if voice:
+            system.append(VOICE_MODE_RULES)
         ident = self._identity_context(uid)
         if ident:
             system.append(ident)

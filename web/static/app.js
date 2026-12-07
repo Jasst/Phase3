@@ -27,7 +27,9 @@
     voicePauseMs: 2000,       // пауза перед отправкой
     voiceAutoSpeak: true,     // озвучивать ответ
     voiceBargeIn: true,       // прерывать ответ голосом
-    voiceBargeInMode: 'cut',  // cut — оборвать сразу, finish — досказать фразу
+    voiceBargeInMode: 'cut',  // cut — оборвать сразу, finish — досказать фразу, duck — только приглушать
+    voiceModel: '',          // отдельная (лёгкая) модель для голосовых ответов
+    voiceBrief: true,        // просить у модели краткий ответ для озвучки
     updatedAt: 0,        // для синхронизации с сервером: побеждает более свежая копия
   };
   // Команды: серверные уходят в чат, local — выполняются в интерфейсе.
@@ -106,7 +108,13 @@
     voiceAutoSpeak: $('voiceAutoSpeak'), voiceBargeIn: $('voiceBargeIn'),
     voiceFinalOnly: $('voiceFinalOnly'),
     voiceBargeInMode: $('voiceBargeInMode'),
+    voiceModel: $('voiceModel'), voiceTts: $('voiceTts'), voiceBrief: $('voiceBrief'),
     voiceCancelBtn: $('voiceCancelBtn'), voiceMeter: $('voiceMeter'),
+    stageBtn: $('stageBtn'), voiceStage: $('voiceStage'), stageCanvas: $('stageCanvas'),
+    stageCore: $('stageCore'), stageState: $('stageState'), stageHeard: $('stageHeard'),
+    stageReply: $('stageReply'), stageMicBtn: $('stageMicBtn'), stageMicLabel: $('stageMicLabel'),
+    stageMeterFill: $('stageMeterFill'), stageSettingsBtn: $('stageSettingsBtn'),
+    stageCloseBtn: $('stageCloseBtn'),
     modelsReload: $('modelsReload'),
     exportAll: $('exportAll'), wipeAll: $('wipeAll'),
     mcpTokenValue: $('mcpTokenValue'), mcpTokenMeta: $('mcpTokenMeta'),
@@ -828,6 +836,9 @@
     if (els.voiceFinalOnly) els.voiceFinalOnly.checked = !!settings.ttsFinalOnly;
     if (els.voiceBargeIn) els.voiceBargeIn.checked = settings.voiceBargeIn !== false;
     if (els.voiceBargeInMode) els.voiceBargeInMode.value = settings.voiceBargeInMode || 'cut';
+    if (els.voiceModel) els.voiceModel.value = settings.voiceModel || '';
+    if (els.voiceTts) els.voiceTts.value = settings.ttsVoice || '';
+    if (els.voiceBrief) els.voiceBrief.checked = settings.voiceBrief !== false;
     applyVoiceButton();
     els.hint.textContent = (settings.enterSends
       ? 'Enter — отправить · Shift+Enter — новая строка'
@@ -1617,6 +1628,7 @@
     }
     const user = reuse ? reuse.user : { id: newId(), role: 'user', text, time: Date.now() };
     const bot = reuse ? reuse.bot : { id: newId(), role: 'assistant', text: '', reasoning: '', time: Date.now(), pending: true, tools: [], steps: [], sources: [], images: [] };
+    if (stage.on) { stage.bot = bot; stageSetHeard(text); stageSetReply(''); stageThink(text); }
     if (reuse) {
       // Перегенерация переиспользует id: сервер перезапишет прежний ответ,
       // а не сохранит его второй копией.
@@ -1637,6 +1649,7 @@
     stopRequested = false;
     abortCtl = new AbortController();
     startMetrics();
+    if (voiceMode.on) voiceSetState('thinking', 'Думаю…');
     // Пока ответ пишется, периодически отправляем черновик — другое устройство
     // увидит текст в потоке даже до финального сообщения от сервера.
     clearInterval(SYNC.streamTimer);
@@ -1652,9 +1665,13 @@
     try {
       const body = { message: text, chat_id: chatKey(s), web: !!settings.webSearch,
         user_msg_id: user.id, assistant_msg_id: bot.id };
-      if (settings.model) body.model = settings.model;
+      // Голосовой ход: отдельная (лёгкая) модель и краткий ответ для озвучки.
+      const voiceTurn = !!(voiceMode.on || stage.on);
+      const turnModel = voiceTurn && settings.voiceModel ? settings.voiceModel : settings.model;
+      if (turnModel) body.model = turnModel;
+      if (voiceTurn && settings.voiceBrief !== false) body.voice = true;
       await streamChat(body, (ev) => {
-        if (typeof ev.token === 'string') { bot.text += ev.token; addMetricsText(ev.token); schedulePaint(bot, botIdx); }
+        if (typeof ev.token === 'string') { bot.text += ev.token; addMetricsText(ev.token); schedulePaint(bot, botIdx); if (stage.on && stage.bot === bot) stageSetReply(bot.text); }
         if (typeof ev.reasoning === 'string') { bot.reasoning += ev.reasoning; schedulePaint(bot, botIdx); }
         if (ev.tool) { upsertTool(bot, ev.tool); schedulePaint(bot, botIdx); }
         if (ev.step) { upsertStep(bot, ev.step); schedulePaint(bot, botIdx); }
@@ -1824,6 +1841,21 @@
         settings.ttsVoice = '';
         saveSettings();
       }
+      if (els.voiceTts) {
+        els.voiceTts.innerHTML = '';
+        const def = document.createElement('option');
+        def.value = '';
+        def.textContent = 'по умолчанию' +
+          (ttsDefaultVoice ? ' (' + (voiceById(ttsDefaultVoice).label || ttsDefaultVoice) + ')' : '');
+        els.voiceTts.appendChild(def);
+        for (const v of ttsVoices) {
+          const opt = document.createElement('option');
+          opt.value = v.id;
+          opt.textContent = v.label + (v.description ? ' · ' + v.description : '');
+          els.voiceTts.appendChild(opt);
+        }
+        els.voiceTts.value = settings.ttsVoice || '';
+      }
       applyVoiceButton();
     } catch (e) {
       ttsServer = false;
@@ -1861,6 +1893,7 @@
     ttsLive = null;
     ttsDone = true;
     if (ttsAudio) {
+      ttsAudio.volume = 1;
       ttsAudio.pause();
       if (ttsAudio._stop) ttsAudio._stop();
       ttsAudio = null;
@@ -2003,6 +2036,7 @@
       if (token !== ttsToken) return;
       if (btn) btn.classList.remove('on');
       if (speakingBtn === btn) speakingBtn = null;
+      if (ttsAudio) ttsAudio.volume = 1;
       ttsLive = null;
       ttsAudio = null;
       ttsRunToken = -1;
@@ -2045,10 +2079,12 @@
         a.onerror = null;
         a._stop = null;
         a.src = url;
+        a.volume = 1;
         ttsAudio = a;
         a.onended = resolve;
         a.onerror = resolve;
         a._stop = resolve;
+        voiceMode.speechStartedAt = performance.now();
         a.play().catch(() => {
           toast('Звук заблокирован браузером: коснитесь экрана и включите озвучку ещё раз');
           resolve();
@@ -2472,6 +2508,23 @@
         select.appendChild(none);
       }
       select.value = settings.model || '';
+      const vsel = els.voiceModel;
+      if (vsel) {
+        vsel.innerHTML = '';
+        const vdef = document.createElement('option');
+        vdef.value = '';
+        vdef.textContent = 'как в чате';
+        vsel.appendChild(vdef);
+        const vmodels = settings.voiceModel && !models.includes(settings.voiceModel)
+          ? [settings.voiceModel, ...models] : models;
+        for (const id of vmodels) {
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = id;
+          vsel.appendChild(opt);
+        }
+        vsel.value = settings.voiceModel || '';
+      }
       setHint(models.length
         ? '«По умолчанию» — модель, загруженная в LM Studio сейчас; факты идут той же моделью. Эмбеддинги в список не входят.'
         : 'Моделей нет: загрузите модель в LM Studio или проверьте LLM_BACKEND.');
@@ -5335,7 +5388,9 @@
   const voiceMode = { on: false, state: 'idle', media: null, recorder: null, chunks: [],
     vad: null, vadCtx: null, raf: 0, lastVoice: 0, rec: null,
     finalText: '', interimText: '', sttServer: false, uploading: false,
-    countdown: null, sendTimer: null, noiseFloor: 0 };
+    countdown: null, sendTimer: null, noiseFloor: 0,
+    level: 0, loudFrames: 0, cooldownUntil: 0, bargeSince: 0, speechStartedAt: 0,
+    duckHoldUntil: 0 };
   let wakeLock = null;
 
   async function keepAwake() {
@@ -5416,6 +5471,10 @@
     voiceMode.chunks = [];
     voiceMode.finalText = '';
     voiceMode.interimText = '';
+    voiceMode.level = 0;
+    voiceMode.loudFrames = 0;
+    voiceMode.cooldownUntil = 0;
+    voiceDuck(1);
     els.input.value = '';
     els.input.placeholder = 'Напишите сообщение…';
     els.composer.classList.remove('recording');
@@ -5578,6 +5637,15 @@
     voiceMode.noiseFloor = levels[Math.floor(levels.length / 2)] || 0;
   }
 
+  // Приглушение озвучки: пока пользователь говорит поверх ответа, своя речь
+  // играет тише — её слышно, но микрофон не глушит разговор.
+  function voiceDuck(volume) {
+    if (!ttsAudio) return;
+    const v = Math.max(0, Math.min(1, Number(volume)));
+    if (Math.abs((ttsAudio.volume ?? 1) - v) < 0.01) return;
+    ttsAudio.volume = v;
+  }
+
   function voiceVadLoop() {
     if (!voiceMode.on || !voiceMode.vad) return;
     const buf = new Uint8Array(voiceMode.vad.fftSize);
@@ -5585,23 +5653,52 @@
     let sum = 0;
     for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
     const rms = Math.sqrt(sum / buf.length);
+    voiceMode.level = rms;
     if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = Math.min(100, Math.round(rms * 500)) + '%';
     const now = performance.now();
     const rec = voiceMode.recorder;
     const configured = Number(settings.voiceVadThreshold) || 0.02;
     // Калибровка не опускает ручной порог, но поднимает его над шумом комнаты.
-    const threshold = Math.max(configured, Math.min(0.15, voiceMode.noiseFloor * 2.5));
-    const pauseMs = Math.max(1000, Math.min(3000, Number(settings.voicePauseMs) || 2000));
-    if (rms > threshold) {
-      voiceMode.lastVoice = now;
-      if (ttsLive || speakingBtn) voiceHeard();
-      if (rec && rec.state === 'inactive' && !voiceMode.uploading) {
-        try { rec.start(); } catch (_) { /* уже стартовал */ }
+    const base = Math.max(configured, Math.min(0.15, voiceMode.noiseFloor * 2.5));
+    const speaking = !!(ttsLive || speakingBtn);
+    // Пока говорим сами, микрофон нужен только для перебивания: порог выше,
+    // иначе собственный голос из динамиков обрывает ответ.
+    const threshold = speaking ? base * 1.9 + 0.012 : base;
+    const pauseMs = Math.max(600, Math.min(3000, Number(settings.voicePauseMs) || 2000));
+    const loud = rms > threshold;
+    voiceMode.loudFrames = loud ? voiceMode.loudFrames + 1 : 0;
+    if (loud) {
+      if (speaking) {
+        // Эхо озвучки ловится микрофоном как «голос». Поэтому: сначала
+        // приглушаем, и обрываем ответ только если речь остаётся громкой
+        // заметное время уже на тихой озвучке.
+        const since = now - (voiceMode.speechStartedAt || 0);
+        if (since > 500) {
+          voiceDuck(0.15);
+          voiceMode.duckHoldUntil = now + 800;   // не «качать» громкость каждый кадр
+          if (!voiceMode.bargeSince) voiceMode.bargeSince = now;
+          const mode = settings.voiceBargeInMode || 'cut';
+          if (mode !== 'duck' && now - voiceMode.bargeSince > 1500 &&
+              now >= voiceMode.cooldownUntil) voiceHeard();
+        }
+      } else {
+        voiceMode.bargeSince = 0;
+        voiceMode.lastVoice = now;
+        if (rec && rec.state === 'inactive' && !voiceMode.uploading &&
+            now >= voiceMode.cooldownUntil) {
+          try { rec.start(); } catch (_) { /* уже стартовал */ }
+        }
       }
-    } else if (rec && rec.state === 'recording' && voiceMode.lastVoice &&
-               now - voiceMode.lastVoice > pauseMs) {
-      voiceMode.lastVoice = 0;
-      try { rec.stop(); } catch (_) { /* уже остановлен */ }
+    } else {
+      if (speaking) {
+        voiceMode.bargeSince = 0;
+        if (now > (voiceMode.duckHoldUntil || 0)) voiceDuck(1);
+      }
+      if (rec && rec.state === 'recording' && voiceMode.lastVoice &&
+                 now - voiceMode.lastVoice > pauseMs) {
+        voiceMode.lastVoice = 0;
+        try { rec.stop(); } catch (_) { /* уже остановлен */ }
+      }
     }
     voiceMode.raf = requestAnimationFrame(voiceVadLoop);
   }
@@ -5674,6 +5771,11 @@
   }
 
   function voiceBargeIn() {
+    voiceDuck(1);
+    voiceMode.loudFrames = 0;
+    voiceMode.bargeSince = 0;
+    // Не записывать хвост собственной озвучки сразу после её остановки.
+    voiceMode.cooldownUntil = performance.now() + 450;
     if ((settings.voiceBargeInMode || 'cut') === 'finish' && (ttsLive || speakingBtn)) {
       // Досказать текущую фразу: новые фразы и генерацию закрываем,
       // но уже играющее аудио не обрываем.
@@ -5705,6 +5807,382 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && voiceMode.on) keepAwake();
   });
+
+  // ---------- голосовая сцена: живой граф памяти + голосовой диалог ----------
+  // Отдельный полноэкранный режим: фоном анимируется граф сущностей из памяти,
+  // в центре ядро, снизу распознанное и ответ. Диалог идёт через обычный чат
+  // (те же инструменты и память), но управляется голосом.
+  const stage = {
+    on: false, raf: 0, ctx: null, W: 0, H: 0, dpr: 1, frame: 0,
+    nodes: [], edges: [], byId: {}, edgeById: new Map(), pulses: [],
+    lastLoad: 0, loadTimer: 0, bot: null, heard: '', label: '', level: 0,
+    wave: null,             // реальная мысль из памяти: шаги активации и путь
+    activeEdge: new Map(),   // fact_id → интенсивность 0..1 на этом кадре
+    rings: [],
+  };
+
+  function stageSetState(label, cls) {
+    if (els.stageState) els.stageState.textContent = label;
+    if (els.stageCore) els.stageCore.dataset.state = cls || '';
+  }
+
+  function stageSetReply(text) {
+    if (els.stageReply) els.stageReply.textContent = String(text || '') || 'Скажите что-нибудь — я слушаю.';
+  }
+
+  function stageSetHeard(text) {
+    stage.heard = String(text || '');
+    if (els.stageHeard) els.stageHeard.textContent = stage.heard;
+  }
+
+  function stageHue(key) {
+    let h = 0;
+    const s = String(key || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return 178 + (Math.abs(h) % 122);   // сине-голубой…фиолетовый диапазон
+  }
+
+  function stageResize() {
+    const c = els.stageCanvas;
+    if (!c) return;
+    stage.dpr = window.devicePixelRatio || 1;
+    stage.W = window.innerWidth;
+    stage.H = window.innerHeight;
+    c.width = Math.round(stage.W * stage.dpr);
+    c.height = Math.round(stage.H * stage.dpr);
+    c.style.width = stage.W + 'px';
+    c.style.height = stage.H + 'px';
+    stage.ctx = c.getContext('2d');
+  }
+
+  function stageBuild(data) {
+    const prev = stage.byId;
+    const W = stage.W || window.innerWidth || 900;
+    const H = stage.H || window.innerHeight || 700;
+    const cx = W / 2, cy = H * 0.45;
+    const rawNodes = (data.nodes || []).slice(0, 160);
+    const ids = new Set(rawNodes.map((n) => n.id));
+    const rawEdges = (data.edges || []).filter((e) => ids.has(e.source) && ids.has(e.target));
+    const deg = {};
+    for (const e of rawEdges) { deg[e.source] = (deg[e.source] || 0) + 1; deg[e.target] = (deg[e.target] || 0) + 1; }
+    // Круговой «мозг»: сильные нейроны ближе к ядру, остальные расходятся кольцами.
+    const ranked = [...rawNodes].sort((a, b) =>
+      (b.degree || deg[b.id] || 0) - (a.degree || deg[a.id] || 0));
+    const rank = new Map(ranked.map((n, i) => [n.id, i]));
+    const minR = Math.max(96, Math.min(W, H) * 0.22);
+    const maxR = Math.min(W, H) * 0.46;
+    stage.rings = [];
+    for (let i = 0; i < 5; i++) stage.rings.push(minR + (maxR - minR) * (i / 4));
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    const nodes = rawNodes.map((n) => {
+      const old = prev[n.id];
+      const i = rank.get(n.id) || 0;
+      const frac = i / Math.max(1, rawNodes.length);
+      const targetR = minR + (maxR - minR) * Math.sqrt(frac);
+      const ring = Math.max(0, Math.min(4,
+        Math.round((targetR - minR) / Math.max(1, (maxR - minR) / 4))));
+      const degree = n.degree || deg[n.id] || 1;
+      return {
+        id: n.id, type: n.type || '', degree,
+        hue: stageHue(n.type || n.id), phase: old ? old.phase : Math.random() * Math.PI * 2,
+        r: 2 + Math.min(6, Math.sqrt(Math.max(1, degree)) * 1.6),
+        angle: old ? old.angle : golden * i,
+        orbitR: old && Number.isFinite(old.orbitR) ? old.orbitR : targetR,
+        targetR, ring,
+        speed: (ring % 2 ? 1 : -1) * (0.00009 + ring * 0.00003),
+        x: old && Number.isFinite(old.x) ? old.x : cx,
+        y: old && Number.isFinite(old.y) ? old.y : cy,
+        age: old ? 1 : 0,
+      };
+    });
+    const byId = {};
+    for (const n of nodes) byId[n.id] = n;
+    const edges = [];
+    const edgeById = new Map();
+    for (const e of rawEdges) {
+      const a = byId[e.source], b = byId[e.target];
+      if (!a || !b) continue;
+      const edge = {
+        id: e.id || e.fact_id || (e.source + '->' + e.target + ':' + (e.label || '')),
+        a, b, label: e.label || '', hue: (a.hue + b.hue) / 2,
+        weight: Number(e.weight) || 0, confidence: Number(e.confidence) || 0,
+        activation: Number(e.activation) || 0,
+      };
+      edges.push(edge);
+      edgeById.set(edge.id, edge);
+    }
+    stage.nodes = nodes;
+    stage.edges = edges;
+    stage.byId = byId;
+    stage.edgeById = edgeById;
+  }
+
+  // Реальная мысль из памяти: шаги активации и итоговый путь для анимации.
+  async function stageThink(query) {
+    const text = String(query || '').trim();
+    if (!text || !stage.on) return;
+    try {
+      const data = await api('POST', '/api/memory/search',
+        { query: text, k: 8, activate: true, remember_thought: false });
+      const th = data && data.thought;
+      if (th && stage.on) stageWave(th);
+    } catch (_) { /* память недоступна: остаётся дыхание графа */ }
+  }
+
+  function stageWave(thought) {
+    const steps = ((thought && thought.steps) || []).map((s) => {
+      const top = ((s && s.top) || []).filter((x) => x && x.fact_id);
+      const max = top.reduce((m, x) => Math.max(m, Number(x.activation) || 0), 0) || 1;
+      return { top, max };
+    }).filter((s) => s.top.length);
+    const firstPath = ((thought && thought.paths) || [])[0];
+    const path = ((firstPath && firstPath.ids) ||
+      ((thought && thought.path) || []).map((x) => (typeof x === 'string' ? x : x && x.fact_id)) || [])
+      .filter(Boolean);
+    if (!steps.length && !path.length) return;
+    stage.wave = { steps, path, t0: performance.now(), stepMs: 1100 };
+  }
+
+  function stageEdgeCtrl(e, cx, cy) {
+    const mx = (e.a.x + e.b.x) / 2, my = (e.a.y + e.b.y) / 2;
+    return { x: mx + (cx - mx) * 0.28, y: my + (cy - my) * 0.28 };
+  }
+
+  async function stageLoadGraph(force) {
+    const now = performance.now();
+    if (!force && now - stage.lastLoad < 9000) return;
+    stage.lastLoad = now;
+    try {
+      const data = await api('GET', '/api/memory/graph?limit=180');
+      if (stage.on) stageBuild(data);
+    } catch (_) { /* граф недоступен: сцена продолжает работать */ }
+  }
+
+  function stageStep() {
+    if (!stage.on) return;
+    const ctx = stage.ctx;
+    if (!ctx) { stage.raf = requestAnimationFrame(stageStep); return; }
+    const { W, H, dpr, nodes, edges } = stage;
+    stage.frame++;
+    const now = performance.now();
+    const speaking = !!(ttsLive || speakingBtn);
+    const thinking = busy && !speaking;
+    const listening = voiceMode.on && !speaking && !thinking;
+    const cx = W / 2, cy = H * 0.45;
+
+    // --- реальная мысль из памяти: шаги активации → интенсивность связей ---
+    stage.activeEdge.clear();
+    let waveLabel = '';
+    if (stage.wave) {
+      const w = stage.wave;
+      const elapsed = now - w.t0;
+      const stepIdx = Math.floor(elapsed / w.stepMs);
+      if (stepIdx < w.steps.length) {
+        const st = w.steps[stepIdx];
+        for (const item of st.top) {
+          const v = Math.min(1, (Number(item.activation) || 0) / st.max);
+          stage.activeEdge.set(item.fact_id, Math.max(stage.activeEdge.get(item.fact_id) || 0, v));
+        }
+        waveLabel = ' · шаг ' + (stepIdx + 1) + '/' + w.steps.length + ' · max ' + st.max.toFixed(2);
+      } else if (w.path.length) {
+        const pathIdx = Math.floor((elapsed - w.steps.length * w.stepMs) / 650);
+        w.path.forEach((fid, i) => { if (i <= pathIdx) stage.activeEdge.set(fid, 1); });
+        waveLabel = ' · путь ' + Math.min(w.path.length, pathIdx + 1) + '/' + w.path.length;
+        if (pathIdx >= w.path.length &&
+            elapsed > w.steps.length * w.stepMs + w.path.length * 650 + 2200) stage.wave = null;
+      } else if (elapsed > w.steps.length * w.stepMs + 2500) {
+        stage.wave = null;
+      }
+    }
+
+    // --- орбиты: нейроны ходят по кольцам, радиус плавно следует за данными ---
+    const speedUp = stage.wave ? 1.7 : speaking ? 1.25 : 1;
+    for (const n of nodes) {
+      n.angle += n.speed * speedUp;
+      n.orbitR += (n.targetR - n.orbitR) * 0.03;
+      n.age = Math.min(1, n.age + 0.02);
+      const wob = Math.sin(stage.frame * 0.008 + n.phase) * 5;
+      n.x = cx + Math.cos(n.angle) * (n.orbitR + wob);
+      n.y = cy + Math.sin(n.angle) * (n.orbitR + wob);
+    }
+
+    // активация узлов: максимум реально активных связей, приходящихся на нейрон
+    const nodeAct = new Map();
+    for (const [fid, v] of stage.activeEdge) {
+      const e = stage.edgeById.get(fid);
+      if (!e) continue;
+      nodeAct.set(e.a.id, Math.max(nodeAct.get(e.a.id) || 0, v));
+      nodeAct.set(e.b.id, Math.max(nodeAct.get(e.b.id) || 0, v));
+    }
+
+    // полупрозрачная заливка вместо очистки: движение оставляет светящийся след
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = 'rgba(7, 8, 12, 0.34)';
+    ctx.fillRect(0, 0, W, H);
+
+    // концентрические кольца-ориентиры
+    ctx.save();
+    ctx.strokeStyle = 'rgba(166, 191, 224, 0.055)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 12]);
+    ctx.lineDashOffset = -stage.frame * 0.15;
+    for (const r of stage.rings || []) {
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+
+    // связи: яркость и толщина от реального веса, поверх — активация мысли
+    for (const e of edges) {
+      const w = Math.min(1, e.weight * (0.4 + 0.6 * e.confidence));
+      const act = Math.max(stage.activeEdge.get(e.id) || 0, e.activation * 0.8);
+      const hot = act > 0.05;
+      const ctrl = stageEdgeCtrl(e, cx, cy);
+      ctx.strokeStyle = 'hsla(' + e.hue.toFixed(0) + ', ' + (hot ? 85 : 55) + '%, ' +
+        (hot ? 78 : 66) + '%, ' + (0.035 + w * 0.09 + act * 0.55).toFixed(3) + ')';
+      ctx.lineWidth = 0.45 + w * 0.9 + act * 2.2;
+      if (hot) {
+        ctx.setLineDash([4, 6]);
+        ctx.lineDashOffset = -stage.frame * (1 + act * 2);
+      } else {
+        ctx.setLineDash([]);
+      }
+      ctx.beginPath();
+      ctx.moveTo(e.a.x, e.a.y);
+      ctx.quadraticCurveTo(ctrl.x, ctrl.y, e.b.x, e.b.y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // импульсы: по сильным или реально активированным связям, а не случайная картинка
+    if (edges.length && stage.frame % 5 === 0) {
+      let best = null;
+      let bestScore = -1;
+      for (let i = 0; i < 4; i++) {
+        const e = edges[(Math.random() * edges.length) | 0];
+        const score = (stage.activeEdge.get(e.id) || 0) * 3 +
+          Math.min(1, e.weight * (0.4 + 0.6 * e.confidence)) + Math.random() * 0.2;
+        if (score > bestScore) { bestScore = score; best = e; }
+      }
+      if (best) {
+        stage.pulses.push({ e: best, t0: now, dur: 900 + Math.random() * 600,
+          strength: 0.4 + (stage.activeEdge.get(best.id) || 0) });
+        if (stage.pulses.length > 60) stage.pulses.shift();
+      }
+    }
+    stage.pulses = stage.pulses.filter((p) => now - p.t0 < p.dur);
+    for (const p of stage.pulses) {
+      const t = (now - p.t0) / p.dur;
+      const k = t * t * (3 - 2 * t);
+      const ctrl = stageEdgeCtrl(p.e, cx, cy);
+      const mt = 1 - k;
+      const x = mt * mt * p.e.a.x + 2 * mt * k * ctrl.x + k * k * p.e.b.x;
+      const y = mt * mt * p.e.a.y + 2 * mt * k * ctrl.y + k * k * p.e.b.y;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, 8);
+      g.addColorStop(0, 'hsla(' + p.e.hue.toFixed(0) + ', 92%, 84%, ' + (0.5 + 0.5 * p.strength).toFixed(2) + ')');
+      g.addColorStop(1, 'hsla(' + p.e.hue.toFixed(0) + ', 92%, 72%, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // нейроны: свечение и число активации, если оно реальное
+    if (!stage.font) stage.font = getComputedStyle(document.body).fontFamily || 'monospace';
+    const breathe = 0.5 + 0.5 * Math.sin(stage.frame * 0.05);
+    for (const n of nodes) {
+      const glow = 0.5 + 0.5 * Math.sin(stage.frame * 0.06 + n.phase);
+      const act = nodeAct.get(n.id) || 0;
+      const alpha = (0.3 + 0.28 * glow) * n.age + act * 0.55;
+      ctx.fillStyle = 'hsla(' + n.hue + ', ' + (act > 0.05 ? 90 : 62) + '%, ' +
+        (60 + glow * 12 + act * 12).toFixed(0) + '%, ' + Math.min(1, alpha).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, (n.r + breathe * 0.6) * (1 + act * 0.7), 0, Math.PI * 2);
+      ctx.fill();
+      if (act > 0.35) {
+        ctx.strokeStyle = 'hsla(' + n.hue + ', 90%, 80%, ' + (0.2 + act * 0.5).toFixed(2) + ')';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 + act * 5, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = 'hsla(' + n.hue + ', 90%, 86%, ' + (0.35 + act * 0.5).toFixed(2) + ')';
+        ctx.font = '9px ' + stage.font;
+        ctx.fillText(act.toFixed(2), n.x + n.r + 6, n.y - 4);
+      } else if (n.degree >= 5) {
+        ctx.strokeStyle = 'hsla(' + n.hue + ', 80%, 75%, .18)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4 + glow * 3, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+
+    // ядро дышит вместе с голосом, полоса показывает уровень микрофона
+    const level = Math.max(0, Math.min(1, (voiceMode.level || 0) * 6));
+    stage.level += (level - stage.level) * 0.25;
+    if (els.voiceStage) els.voiceStage.style.setProperty('--level', stage.level.toFixed(3));
+    if (els.stageMeterFill) els.stageMeterFill.style.width = Math.round(stage.level * 100) + '%';
+
+    const heard = els.input ? els.input.value.trim() : '';
+    if (heard !== stage.heard) stageSetHeard(heard);
+    const base = listening ? 'слушаю' : thinking ? 'думаю' : speaking ? 'говорю'
+      : voiceMode.on ? 'пауза' : 'голосовой контур';
+    const label = base + waveLabel;
+    if (label !== stage.label) {
+      stage.label = label;
+      stageSetState(label, listening ? 'listening'
+        : (thinking || waveLabel) ? 'thinking' : speaking ? 'speaking' : '');
+    }
+    if (els.stageMicBtn) {
+      const on = voiceMode.on ? 'true' : 'false';
+      if (els.stageMicBtn.getAttribute('aria-pressed') !== on) {
+        els.stageMicBtn.setAttribute('aria-pressed', on);
+        const micTitle = voiceMode.on ? 'Остановить разговор' : 'Начать разговор';
+        els.stageMicBtn.setAttribute('aria-label', micTitle);
+        els.stageMicBtn.title = micTitle;
+        if (els.stageMicLabel) els.stageMicLabel.textContent = micTitle;
+      }
+    }
+
+    stage.raf = requestAnimationFrame(stageStep);
+  }
+
+  function openStage() {
+    if (stage.on || !els.voiceStage) return;
+    stage.on = true;
+    els.voiceStage.hidden = false;
+    document.body.classList.add('stage-open');
+    stageResize();
+    stageLoadGraph(true);
+    clearInterval(stage.loadTimer);
+    stage.loadTimer = setInterval(() => stageLoadGraph(true), 12000);
+    stage.raf = requestAnimationFrame(stageStep);
+    const s = currentSession();
+    const list = s ? (messages[s.id] || []) : [];
+    const lastBot = [...list].reverse().find((m) => m.role === 'assistant' && m.text);
+    stageSetReply(lastBot ? lastBot.text : '');
+    if (!voiceMode.on) voiceToggle();
+  }
+
+  function closeStage() {
+    if (!stage.on) return;
+    stage.on = false;
+    stage.wave = null;
+    stage.activeEdge.clear();
+    if (els.voiceStage) els.voiceStage.hidden = true;
+    document.body.classList.remove('stage-open');
+    cancelAnimationFrame(stage.raf);
+    stage.raf = 0;
+    clearInterval(stage.loadTimer);
+    stage.loadTimer = 0;
+    if (voiceMode.on) voiceStop();
+  }
+
+  if (els.stageBtn) els.stageBtn.addEventListener('click', openStage);
+  if (els.stageCloseBtn) els.stageCloseBtn.addEventListener('click', closeStage);
+  if (els.stageMicBtn) els.stageMicBtn.addEventListener('click', () => voiceToggle());
+  if (els.stageSettingsBtn) els.stageSettingsBtn.addEventListener('click', () => {
+    voiceLoadSttStatus();
+    els.voiceDialog.showModal();
+  });
+  window.addEventListener('resize', () => { if (stage.on) stageResize(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && stage.on && !(els.voiceDialog && els.voiceDialog.open)) closeStage();
+  });
+
   els.input.addEventListener('input', () => {
     autoSize();
     updateCounter();
@@ -5780,12 +6258,14 @@
     try {
       const st = await api('GET', '/api/stt/status?retry=1');
       const avail = !!(st && st.available);
+      els.voiceSttStatus.dataset.ok = avail ? '1' : '0';
       els.voiceSttStatus.textContent = avail
-        ? 'готов: ' + (st.engine || '?') + (st.model ? ' · ' + st.model : '')
+        ? (st.engine || 'готов') + (st.model ? ' · ' + st.model : '')
         : 'не установлен';
-      if (!avail && st && st.hint && els.voiceInstallHint) els.voiceInstallHint.textContent = st.hint;
     } catch (err) {
-      els.voiceSttStatus.textContent = 'ошибка: ' + ((err && err.message) || err);
+      els.voiceSttStatus.dataset.ok = '0';
+      els.voiceSttStatus.textContent = 'ошибка';
+      els.voiceSttStatus.title = String((err && err.message) || err);
     }
   }
   if (els.openVoiceSettings) {
@@ -5822,6 +6302,15 @@
   });
   if (els.voiceBargeInMode) els.voiceBargeInMode.addEventListener('change', () => {
     settings.voiceBargeInMode = els.voiceBargeInMode.value; saveSettings();
+  });
+  if (els.voiceModel) els.voiceModel.addEventListener('change', () => {
+    settings.voiceModel = els.voiceModel.value; saveSettings();
+  });
+  if (els.voiceTts) els.voiceTts.addEventListener('change', () => {
+    settings.ttsVoice = els.voiceTts.value; saveSettings(); applyVoiceButton();
+  });
+  if (els.voiceBrief) els.voiceBrief.addEventListener('change', () => {
+    settings.voiceBrief = els.voiceBrief.checked; saveSettings();
   });
   els.exportAll.addEventListener('click', exportAll);
   els.wipeAll.addEventListener('click', wipeAll);

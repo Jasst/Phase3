@@ -1130,3 +1130,182 @@ input[type="text"], input[type="search"], .inline-form input {
   .card-kind { display: none; }
   .step-call-args { max-height: 120px; }
 }
+
+/* ---------- голосовая сцена: живой граф памяти и голосовой диалог ---------- */
+body.stage-open { overflow: hidden; }
+.voice-stage {
+  position: fixed; inset: 0; z-index: 70;
+  display: flex; flex-direction: column;
+  background:
+    radial-gradient(1100px 700px at 50% 42%, rgba(70, 130, 180, .16), transparent 62%),
+    radial-gradient(700px 500px at 82% 92%, rgba(150, 90, 200, .10), transparent 70%),
+    #07080c;
+  overflow: hidden;
+}
+.voice-stage[hidden] { display: none; }
+#stageCanvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .9; }
+
+.stage-top {
+  position: relative; z-index: 2; display: flex; align-items: center; justify-content: space-between;
+  padding: max(14px, env(safe-area-inset-top)) 20px 0;
+}
+.stage-brand {
+  display: flex; align-items: center; gap: 10px; font-weight: 650;
+  letter-spacing: .12em; text-transform: uppercase; font-size: 12.5px; color: var(--text-secondary);
+}
+.stage-mark { color: var(--accent-light); text-shadow: 0 0 16px rgba(219, 232, 255, .6); }
+.stage-state {
+  padding: 5px 14px; border-radius: 999px; border: 1px solid rgba(166, 191, 224, .22);
+  background: rgba(12, 15, 22, .55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  font-size: 11.5px; letter-spacing: .14em; text-transform: uppercase;
+  color: var(--accent-hover); white-space: nowrap;
+}
+.stage-state::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px;
+  border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor;
+  animation: stageDot 1.8s ease-in-out infinite;
+}
+@keyframes stageDot { 50% { opacity: .25; } }
+.stage-top-actions { display: flex; gap: 8px; }
+.stage-top-actions .icon-btn {
+  width: 38px; height: 38px; border-radius: 50%;
+  background: rgba(16, 18, 26, .62); border: 1px solid var(--glass-border);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+}
+
+/* ядро: кольца вращаются, шар дышит и реагирует на громкость микрофона */
+.stage-core {
+  position: absolute; left: 50%; top: 41%; width: 230px; height: 230px;
+  transform: translate(-50%, -50%); pointer-events: none; --level: 0;
+}
+.core-ring { position: absolute; inset: 0; border-radius: 50%; border: 1px solid rgba(166, 191, 224, .22); }
+.ring-1 { border-style: dashed; animation: stageSpin 16s linear infinite; }
+.ring-2 { inset: 18px; border-color: rgba(166, 191, 224, .16); animation: stageSpin 11s linear infinite reverse; }
+.ring-3 { inset: 40px; border-color: rgba(200, 170, 255, .18); animation: stageSpin 24s linear infinite; }
+.core-orb {
+  position: absolute; inset: 66px; border-radius: 50%;
+  background: radial-gradient(circle at 38% 32%, #eaf3ff, #a6bfe0 38%, #46688f 70%, #141b29 100%);
+  box-shadow: 0 0 60px rgba(166, 191, 224, .35), inset 0 0 30px rgba(255, 255, 255, .28);
+  transform: scale(calc(.9 + var(--level) * .3));
+  transition: transform .12s linear, box-shadow .2s linear;
+  animation: stageBreathe 5s ease-in-out infinite;
+}
+.stage-core[data-state="listening"] .core-orb { box-shadow: 0 0 90px rgba(127, 216, 255, .5), inset 0 0 30px rgba(255, 255, 255, .3); }
+.stage-core[data-state="thinking"] .core-orb { animation-duration: 1.6s; }
+.stage-core[data-state="thinking"] .ring-2 { animation-duration: 3.5s; }
+.stage-core[data-state="speaking"] .core-orb { animation-duration: 2.4s; box-shadow: 0 0 80px rgba(200, 170, 255, .45), inset 0 0 30px rgba(255, 255, 255, .3); }
+.stage-core[data-state="speaking"] .ring-1 { animation-duration: 6s; }
+
+/* текст ответа в сцене не показывается: интерфейс голосовой */
+
+.stage-controls {
+  position: absolute; left: 50%; bottom: max(34px, env(safe-area-inset-bottom));
+  transform: translateX(-50%); z-index: 2;
+  display: flex; flex-direction: column; align-items: center; gap: 18px;
+}
+.stage-mic {
+  position: relative; width: 86px; height: 86px; border-radius: 50%;
+  display: grid; place-items: center; padding: 0;
+  border: 1px solid rgba(166, 191, 224, .35);
+  background: radial-gradient(circle at 50% 35%, rgba(40, 52, 72, .9), rgba(10, 13, 20, .92));
+  color: var(--accent-light);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+}
+.stage-mic:hover { border-color: var(--accent-hover); transform: scale(1.04); }
+.stage-mic:active { transform: scale(.97); }
+.stage-mic svg { width: 30px; height: 30px; }
+.stage-mic[aria-pressed="true"] {
+  border-color: rgba(127, 216, 255, .6);
+  box-shadow: 0 0 34px rgba(127, 216, 255, .25), inset 0 0 22px rgba(127, 216, 255, .12);
+  color: #dff4ff;
+}
+.mic-ring {
+  position: absolute; inset: -9px; border-radius: 50%;
+  background: conic-gradient(from -90deg, rgba(127, 216, 255, .95) calc(var(--level, 0) * 1turn),
+              rgba(166, 191, 224, .07) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+  transition: background .08s linear;
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+@keyframes stageSpin { to { transform: rotate(360deg); } }
+@keyframes stageBreathe { 0%, 100% { filter: brightness(.9); } 50% { filter: brightness(1.18); } }
+
+@media (max-width: 600px) {
+  .stage-core { width: 180px; height: 180px; top: 38%; }
+  .core-orb { inset: 52px; }
+  .stage-brand { font-size: 11px; }
+  .stage-mic { width: 76px; height: 76px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .core-ring, .core-orb { animation: none; }
+}
+
+/* ---------- окно «Голосовой режим»: карточки вместо простыни текста ---------- */
+.voice-dialog .dialog-body { gap: 12px; }
+.voice-dialog section {
+  border: 1px solid var(--border-color); border-radius: 12px; padding: 10px 14px 6px;
+  background: linear-gradient(180deg, rgba(253, 252, 252, .025), rgba(253, 252, 252, 0));
+}
+.voice-dialog h3 {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 6px;
+  font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--text-secondary);
+}
+.voice-dialog .sec-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px;
+  background: var(--accent-color); box-shadow: 0 0 9px rgba(166, 191, 224, .8);
+}
+.voice-dialog .row {
+  display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 0;
+  border-bottom: 1px dashed rgba(253, 252, 252, .06);
+}
+.voice-dialog .row:last-child { border-bottom: 0; }
+.voice-dialog .row > span:first-child {
+  flex: 1; min-width: 0; color: var(--text-secondary); font-size: 13px;
+}
+.voice-dialog .row select { max-width: 56%; }
+.voice-dialog .row input[type="number"] { width: 84px; text-align: center; }
+.voice-dialog .row input[type="range"] { flex: 0 1 130px; accent-color: var(--accent-color); }
+.voice-dialog .row output {
+  min-width: 38px; text-align: right; color: var(--text-muted);
+  font-variant-numeric: tabular-nums; font-size: 12px;
+}
+.voice-dialog input[type="checkbox"] {
+  appearance: none; -webkit-appearance: none; flex: 0 0 38px; width: 38px; height: 22px;
+  margin: 0; border-radius: 999px; background: var(--bg-active);
+  border: 1px solid var(--border-color); position: relative; cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.voice-dialog input[type="checkbox"]::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
+  border-radius: 50%; background: var(--text-secondary);
+  transition: transform var(--transition-fast), background var(--transition-fast);
+}
+.voice-dialog input[type="checkbox"]:checked {
+  background: var(--accent-solid); border-color: var(--accent-solid);
+}
+.voice-dialog input[type="checkbox"]:checked::after {
+  transform: translateX(16px); background: #fff;
+}
+.voice-dialog .pill {
+  padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+  border: 1px solid var(--border-color); color: var(--text-muted);
+  background: var(--bg-surface); white-space: nowrap;
+}
+.voice-dialog .pill[data-ok="1"] {
+  color: var(--success-color); border-color: rgba(48, 209, 88, .4);
+  background: rgba(48, 209, 88, .08);
+}
+.voice-dialog .pill[data-ok="0"] {
+  color: var(--warning-color); border-color: rgba(255, 159, 10, .35);
+  background: rgba(255, 159, 10, .07);
+}
+@media (max-width: 520px) {
+  .voice-dialog .row select { max-width: 52%; }
+}
