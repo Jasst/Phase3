@@ -19,6 +19,14 @@
     webSearch: false,
     model: '',
     ttsVoice: '',        // пусто = голос сервера по умолчанию
+    // Голосовой режим
+    voiceSttSource: 'auto',    // auto | server | browser
+    voiceLang: 'ru',          // ru | en
+    voiceVadThreshold: 0.02,  // RMS-порог речи
+    voicePauseMs: 2000,       // пауза перед отправкой
+    voiceAutoSpeak: true,     // озвучивать ответ
+    voiceBargeIn: true,       // прерывать ответ голосом
+    voiceBargeInMode: 'cut',  // cut — оборвать сразу, finish — досказать фразу
     updatedAt: 0,        // для синхронизации с сервером: побеждает более свежая копия
   };
   // Команды: серверные уходят в чат, local — выполняются в интерфейсе.
@@ -58,6 +66,7 @@
     scrollBottomBtn: $('scrollBottomBtn'), input: $('input'), sendBtn: $('sendBtn'), counter: $('counter'),
     hint: $('hint'), reasonBtn: $('reasonBtn'), webTool: $('webTool'), composer: $('composer'),
     voiceBtn: $('voiceBtn'), voiceBtnLabel: $('voiceBtnLabel'),
+    voiceModeBtn: $('voiceModeBtn'), voiceState: $('voiceState'),
     sbStat: $('sbStat'), settingsBtn: $('settingsBtn'),
     modelSelect: $('modelSelect'), metrics: $('metrics'), metricSpeed: $('metricSpeed'),
     metricTokens: $('metricTokens'), metricTime: $('metricTime'),
@@ -89,6 +98,13 @@
     consensusQuestion: $('consensusQuestion'), consensusBtn: $('consensusBtn'), consensusOut: $('consensusOut'),
     settingsDialog: $('settingsDialog'), setCompact: $('setCompact'), setFontSize: $('setFontSize'),
     setAutoScroll: $('setAutoScroll'), setEnterSends: $('setEnterSends'), setReasoning: $('setReasoning'),
+    openVoiceSettings: $('openVoiceSettings'), voiceDialog: $('voiceDialog'),
+    voiceSttStatus: $('voiceSttStatus'), voiceSttRefresh: $('voiceSttRefresh'),
+    voiceSttSource: $('voiceSttSource'), voiceLang: $('voiceLang'),
+    voiceVad: $('voiceVad'), voiceVadValue: $('voiceVadValue'), voicePause: $('voicePause'),
+    voiceAutoSpeak: $('voiceAutoSpeak'), voiceBargeIn: $('voiceBargeIn'),
+    voiceBargeInMode: $('voiceBargeInMode'),
+    voiceCancelBtn: $('voiceCancelBtn'), voiceMeter: $('voiceMeter'),
     modelsReload: $('modelsReload'),
     exportAll: $('exportAll'), wipeAll: $('wipeAll'),
     mcpTokenValue: $('mcpTokenValue'), mcpTokenMeta: $('mcpTokenMeta'),
@@ -737,8 +753,16 @@
 
   // ---------- settings ----------
 
+  function normalizeVoiceSettings() {
+    // Старый дефолт 1100 мс обрывал речь на короткой паузе: один раз поднимаем
+    // его до нового значения, если пользователь его явно не переопределил позже.
+    if (Number(settings.voicePauseMs) === 1100) settings.voicePauseMs = 2000;
+    if (!settings.voiceLang) settings.voiceLang = 'ru';
+    if (!settings.voiceSttSource) settings.voiceSttSource = 'auto';
+  }
   function loadSettings() {
     settings = { ...DEFAULTS, ...(readJSON(LS.settings, {}) || {}) };
+    normalizeVoiceSettings();
   }
   function saveSettings(localOnly) {
     settings.updatedAt = Date.now();
@@ -774,6 +798,7 @@
       if (!remote || !(Number(remote.updatedAt) > Number(settings.updatedAt || 0))) return;
       SET_SYNC.applying = true;
       settings = { ...DEFAULTS, ...remote };
+      normalizeVoiceSettings();
       writeJSON(LS.settings, settings);
       applySettings();
       applyVoiceButton();
@@ -792,6 +817,14 @@
     els.setAutoScroll.checked = !!settings.autoScroll;
     els.setEnterSends.checked = !!settings.enterSends;
     els.setReasoning.checked = !!settings.showReasoning;
+    if (els.voiceSttSource) els.voiceSttSource.value = settings.voiceSttSource || 'auto';
+    if (els.voiceLang) els.voiceLang.value = settings.voiceLang || 'ru';
+    if (els.voiceVad) els.voiceVad.value = String(settings.voiceVadThreshold ?? 0.02);
+    if (els.voiceVadValue) els.voiceVadValue.textContent = Number(settings.voiceVadThreshold ?? 0.02).toFixed(3);
+    if (els.voicePause) els.voicePause.value = String(settings.voicePauseMs ?? 2000);
+    if (els.voiceAutoSpeak) els.voiceAutoSpeak.checked = settings.voiceAutoSpeak !== false;
+    if (els.voiceBargeIn) els.voiceBargeIn.checked = settings.voiceBargeIn !== false;
+    if (els.voiceBargeInMode) els.voiceBargeInMode.value = settings.voiceBargeInMode || 'cut';
     applyVoiceButton();
     els.hint.textContent = (settings.enterSends
       ? 'Enter — отправить · Shift+Enter — новая строка'
@@ -1635,6 +1668,10 @@
           if (ev.done.status === 'stopped') bot.note = 'Остановлено';
           else if (bot.note && bot.note.indexOf('Поток прерван') === 0) bot.note = '';
         feedTts(bot, true);
+          if (voiceMode.on) {
+            if (settings.voiceAutoSpeak !== false) voiceSpeak(bot);
+            else voiceResume();
+          }
           finished = true;
         }
       }, abortCtl.signal);
@@ -1675,6 +1712,8 @@
       renderMessages();
       refreshStatus();
       els.input.focus();
+      // Голосовой режим: если ответа для озвучки не было, снова слушаем.
+      if (voiceMode.on && !ttsLive) setTimeout(() => { if (voiceMode.on && !ttsLive) voiceResume(); }, 500);
     }
   }
 
@@ -1734,6 +1773,7 @@
   let ttsDefaultVoice = '';              // голос по умолчанию из .env, если пользователь не выбирал
   let previewAudio = null;               // сейчас играет пример голоса
   let previewToken = 0;
+  let ttsOnDone = null;                   // колбэк окончания очереди (голосовой режим)
   async function loadTtsStatus(retry) {
     try {
       const st = await api('GET', '/api/tts/status' + (retry ? '?retry=1' : ''));
@@ -1809,11 +1849,12 @@
     legacySpeak(text, btn);
   }
 
-  function startTts(msg, btn) {
+  function startTts(msg, btn, onDone) {
     const token = ttsToken;
     ttsQueue = [];
     ttsLive = { id: msg.id, pos: 0 };
     ttsDone = false;
+    ttsOnDone = typeof onDone === 'function' ? onDone : null;
     speakingBtn = btn;
     if (btn) btn.classList.add('on');
     feedTts(msg, !msg.pending);
@@ -1910,6 +1951,9 @@
       ttsLive = null;
       ttsAudio = null;
       ttsRunToken = -1;
+      const cb = ttsOnDone;
+      ttsOnDone = null;
+      if (cb) setTimeout(cb, 0);
     };
     for (;;) {
       if (token !== ttsToken) return;
@@ -1954,15 +1998,23 @@
   }
 
   function legacySpeak(text, btn) {
-    if (!('speechSynthesis' in window)) return;
+    const finishLegacy = () => {
+      const cb = ttsOnDone;
+      ttsOnDone = null;
+      if (cb) setTimeout(cb, 0);
+    };
+    if (!('speechSynthesis' in window)) { finishLegacy(); return; }
     const plain = speechPlainText(text);
-    if (!plain) return;
+    if (!plain) { finishLegacy(); return; }
     const u = new SpeechSynthesisUtterance(plain);
     u.lang = 'ru-RU';
     const ru = window.speechSynthesis.getVoices().find((v) => /^ru/i.test(v.lang || ''));
     if (ru) u.voice = ru;
     const done = () => {
       if (speakingBtn === btn) { if (btn) btn.classList.remove('on'); speakingBtn = null; }
+      const cb = ttsOnDone;
+      ttsOnDone = null;
+      if (cb) setTimeout(cb, 0);
     };
     u.onend = done;
     u.onerror = done;
@@ -5214,6 +5266,365 @@
     if (suppressSend) { suppressSend = false; e.preventDefault(); e.stopPropagation(); return; }
     if (busy) stopGeneration(); else send();
   });
+
+  // ---------- голосовой режим: слушаю → думаю → говорю ----------
+  // Серверный STT (MediaRecorder + VAD) используется, если /api/stt/status доступен;
+  // иначе остаётся браузерное распознавание. Озвучка ответа идёт через общий TTS-очередь.
+  const voiceMode = { on: false, state: 'idle', media: null, recorder: null, chunks: [],
+    vad: null, vadCtx: null, raf: 0, lastVoice: 0, rec: null,
+    finalText: '', interimText: '', sttServer: false, uploading: false,
+    countdown: null, sendTimer: null, noiseFloor: 0 };
+
+  function voiceSetState(state, label) {
+    voiceMode.state = state;
+    if (els.voiceState) {
+      els.voiceState.hidden = !voiceMode.on;
+      els.voiceState.dataset.state = state;
+      els.voiceState.textContent = label || '';
+    }
+    if (els.voiceMeter) els.voiceMeter.hidden = !voiceMode.on;
+    if (els.voiceModeBtn) {
+      els.voiceModeBtn.classList.toggle('on', voiceMode.on);
+      els.voiceModeBtn.setAttribute('aria-pressed', voiceMode.on ? 'true' : 'false');
+    }
+  }
+
+  // Отсчёт перед отправкой: пользователь видит, сколько осталось, и может отменить.
+  function voiceStartCountdown(wait, getText) {
+    voiceCancelCountdown();
+    const until = Date.now() + wait;
+    const paint = () => {
+      const left = Math.max(0, until - Date.now());
+      voiceSetState('pending', 'Отправлю через ' + (left / 1000).toFixed(1) + ' с…');
+    };
+    paint();
+    if (els.voiceCancelBtn) els.voiceCancelBtn.hidden = false;
+    voiceMode.countdown = setInterval(paint, 200);
+    voiceMode.sendTimer = setTimeout(() => {
+      const text = String(getText() || '').trim();
+      voiceCancelCountdown();
+      if (text) voiceSend(text);
+      else voiceSetState('listening', 'Слушаю…');
+    }, wait);
+  }
+
+  function voiceCancelCountdown() {
+    clearInterval(voiceMode.countdown);
+    clearTimeout(voiceMode.sendTimer);
+    voiceMode.countdown = null;
+    voiceMode.sendTimer = null;
+    if (els.voiceCancelBtn) els.voiceCancelBtn.hidden = true;
+  }
+
+  function voiceStop() {
+    voiceMode.on = false;
+    voiceCancelCountdown();
+    if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = '0%';
+    if (voiceMode.rec) {
+      const r = voiceMode.rec;
+      voiceMode.rec = null;
+      r.onresult = null; r.onend = null; r.onerror = null;
+      try { r.stop(); } catch (_) { /* уже остановлено */ }
+    }
+    if (voiceMode.raf) cancelAnimationFrame(voiceMode.raf);
+    voiceMode.raf = 0;
+    if (voiceMode.recorder && voiceMode.recorder.state !== 'inactive') {
+      try { voiceMode.recorder.stop(); } catch (_) { /* уже остановлен */ }
+    }
+    voiceMode.recorder = null;
+    if (voiceMode.media) {
+      voiceMode.media.getTracks().forEach((t) => t.stop());
+      voiceMode.media = null;
+    }
+    if (voiceMode.vadCtx) { voiceMode.vadCtx.close().catch(() => {}); voiceMode.vadCtx = null; }
+    voiceMode.vad = null;
+    voiceMode.chunks = [];
+    voiceMode.finalText = '';
+    voiceMode.interimText = '';
+    els.input.value = '';
+    els.input.placeholder = 'Напишите сообщение…';
+    els.composer.classList.remove('recording');
+    stopSpeech();
+    voiceSetState('idle', '');
+  }
+
+  async function voiceToggle() {
+    if (voiceMode.on) { voiceStop(); return; }
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const source = settings.voiceSttSource || 'auto';
+    let sttServer = false;
+    try {
+      const st = await api('GET', '/api/stt/status');
+      sttServer = !!(st && st.available);
+    } catch (_) { sttServer = false; }
+    if (source === 'server' && !sttServer) {
+      toast('Серверный STT не установлен: pip install -r requirements-stt.txt');
+      return;
+    }
+    const useServer = sttServer && source !== 'browser';
+    if (!useServer && !Speech) {
+      toast('Голосовой режим недоступен: нет серверного STT и браузерного распознавания');
+      return;
+    }
+    voiceMode.on = true;
+    voiceMode.sttServer = useServer;
+    voiceMode.finalText = '';
+    voiceMode.interimText = '';
+    els.composer.classList.add('recording');
+    voiceSetState('listening', 'Слушаю…');
+    els.input.placeholder = 'Говорите…';
+    if (useServer) voiceStartServer();
+    else voiceStartBrowser();
+  }
+
+  function voiceResume() {
+    if (!voiceMode.on || ttsLive) return;
+    if (voiceMode.sttServer) voiceStartServer();
+    else voiceStartBrowser();
+  }
+
+  // ----- браузерное распознавание (fallback) -----
+
+  function voiceStartBrowser() {
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Speech || voiceMode.rec) return;
+    const rec = new Speech();
+    rec.lang = settings.voiceLang === 'en' ? 'en-US' : 'ru-RU';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.onresult = (ev) => {
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const r = ev.results[i];
+        if (r.isFinal) voiceMode.finalText += r[0].transcript;
+        else interim += r[0].transcript;
+      }
+      voiceMode.interimText = interim;
+      els.input.value = (voiceMode.finalText + interim).trim();
+      voiceHeard();
+      // Адаптивная пауза: interim значит «фраза ещё не решена» — ждём с запасом;
+      // финальный результат с точкой/вопросом можно отправлять быстрее.
+      const base = Math.max(800, Number(settings.voicePauseMs) || 2000);
+      const tail = (voiceMode.finalText + interim).trim();
+      const last = ev.results[ev.results.length - 1];
+      const ended = !!(last && last.isFinal) && /[.!?…]$/.test(tail);
+      const wait = ended ? Math.max(900, Math.round(base * 0.6))
+        : Math.round(base * (last && last.isFinal ? 1 : 1.4));
+      voiceStartCountdown(wait, () => {
+        const text = (voiceMode.finalText + voiceMode.interimText).trim();
+        voiceMode.finalText = '';
+        voiceMode.interimText = '';
+        els.input.value = '';
+        return text;
+      });
+    };
+    rec.onerror = (ev) => {
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        toast('Нет доступа к микрофону');
+        voiceStop();
+      }
+    };
+    rec.onend = () => {
+      if (voiceMode.rec === rec) voiceMode.rec = null;
+      if (voiceMode.on && !busy) setTimeout(voiceResume, 300);
+    };
+    voiceMode.rec = rec;
+    try { rec.start(); } catch (_) { voiceMode.rec = null; }
+  }
+
+  function voiceSend(text) {
+    voiceMode.finalText = '';
+    voiceMode.interimText = '';
+    if (voiceMode.rec) {
+      const r = voiceMode.rec;
+      voiceMode.rec = null;
+      r.onend = null;
+      try { r.stop(); } catch (_) { /* уже остановлено */ }
+    }
+    if (busy) { els.input.value = text; return; }   // не начинаем второй ход поверх ответа
+    send(text);
+  }
+
+  // ----- серверный STT: MediaRecorder + VAD -----
+
+  async function voiceStartServer() {
+    if (voiceMode.media) return;
+    try {
+      voiceMode.media = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch (_) {
+      toast('Нет доступа к микрофону');
+      voiceStop();
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    voiceMode.vadCtx = ctx;
+    const src = ctx.createMediaStreamSource(voiceMode.media);
+    const an = ctx.createAnalyser();
+    an.fftSize = 1024;
+    src.connect(an);
+    voiceMode.vad = an;
+    voiceMode.chunks = [];
+    voiceSetState('listening', 'Калибрую микрофон…');
+    await voiceCalibrate(an);                // порог VAD подстраивается под фон комнаты
+    const rec = new MediaRecorder(voiceMode.media);
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) voiceMode.chunks.push(e.data); };
+    rec.onstop = () => { voiceUpload().finally(() => { if (voiceMode.on) setTimeout(voiceArm, 300); }); };
+    voiceMode.recorder = rec;
+    voiceMode.lastVoice = 0;
+    voiceVadLoop();
+    voiceSetState('listening', 'Слушаю…');
+  }
+
+  function voiceArm() {
+    if (voiceMode.on && voiceMode.recorder) voiceSetState('listening', 'Слушаю…');
+  }
+
+  async function voiceCalibrate(an) {
+    // 0,7 с тишины в начале: медиана RMS становится оценкой шума комнаты.
+    const buf = new Uint8Array(an.fftSize);
+    const levels = [];
+    const end = performance.now() + 700;
+    await new Promise((resolve) => {
+      const tick = () => {
+        an.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+        levels.push(Math.sqrt(sum / buf.length));
+        if (performance.now() < end) requestAnimationFrame(tick);
+        else resolve();
+      };
+      tick();
+    });
+    levels.sort((a, b) => a - b);
+    voiceMode.noiseFloor = levels[Math.floor(levels.length / 2)] || 0;
+  }
+
+  function voiceVadLoop() {
+    if (!voiceMode.on || !voiceMode.vad) return;
+    const buf = new Uint8Array(voiceMode.vad.fftSize);
+    voiceMode.vad.getByteTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+    const rms = Math.sqrt(sum / buf.length);
+    if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = Math.min(100, Math.round(rms * 500)) + '%';
+    const now = performance.now();
+    const rec = voiceMode.recorder;
+    const configured = Number(settings.voiceVadThreshold) || 0.02;
+    // Калибровка не опускает ручной порог, но поднимает его над шумом комнаты.
+    const threshold = Math.max(configured, Math.min(0.15, voiceMode.noiseFloor * 2.5));
+    const pauseMs = Math.max(1000, Math.min(3000, Number(settings.voicePauseMs) || 2000));
+    if (rms > threshold) {
+      voiceMode.lastVoice = now;
+      if (ttsLive || speakingBtn) voiceHeard();
+      if (rec && rec.state === 'inactive' && !voiceMode.uploading) {
+        try { rec.start(); } catch (_) { /* уже стартовал */ }
+      }
+    } else if (rec && rec.state === 'recording' && voiceMode.lastVoice &&
+               now - voiceMode.lastVoice > pauseMs) {
+      voiceMode.lastVoice = 0;
+      try { rec.stop(); } catch (_) { /* уже остановлен */ }
+    }
+    voiceMode.raf = requestAnimationFrame(voiceVadLoop);
+  }
+
+  async function voiceUpload() {
+    const chunks = voiceMode.chunks;
+    voiceMode.chunks = [];
+    const mime = (voiceMode.recorder && voiceMode.recorder.mimeType) || 'audio/webm';
+    const blob = new Blob(chunks, { type: mime });
+    if (blob.size < 2000) return;
+    voiceMode.uploading = true;
+    voiceSetState('thinking', 'Распознаю…');
+    try {
+      const wav = await blobToWav16k(blob);
+      const out = await api('POST', '/api/stt', { audio: abToBase64(wav), lang: settings.voiceLang || 'ru' });
+      const text = String((out && out.text) || '').trim();
+      if (!text) { voiceSetState('listening', 'Слушаю…'); return; }
+      els.input.value = text;
+      // Короткое окно на отмену: распознавание могло ошибиться.
+      voiceStartCountdown(600, () => { els.input.value = ''; return text; });
+    } catch (err) {
+      toast('Не удалось распознать: ' + ((err && err.message) || err));
+      voiceSetState('listening', 'Слушаю…');
+    } finally {
+      voiceMode.uploading = false;
+    }
+  }
+
+  async function blobToWav16k(blob) {
+    const buf = await blob.arrayBuffer();
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new Ctx();
+    const audio = await ctx.decodeAudioData(buf.slice(0));
+    const data = audio.getChannelData(0);
+    const target = 16000;
+    const ratio = audio.sampleRate / target;
+    const len = Math.max(1, Math.floor(data.length / ratio));
+    const pcm = new Int16Array(len);
+    for (let i = 0; i < len; i++) {
+      const v = Math.max(-1, Math.min(1, data[Math.floor(i * ratio)] || 0));
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    await ctx.close();
+    const out = new ArrayBuffer(44 + pcm.length * 2);
+    const view = new DataView(out);
+    const str = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); view.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVE');
+    str(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true); view.setUint32(24, target, true);
+    view.setUint32(28, target * 2, true); view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true); str(36, 'data'); view.setUint32(40, pcm.length * 2, true);
+    new Int16Array(out, 44).set(pcm);
+    return out;
+  }
+
+  function abToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  // ----- общее: прерывание и возврат к слушанию -----
+
+  function voiceHeard() {
+    if (settings.voiceBargeIn === false) return;
+    if (ttsLive || speakingBtn) voiceBargeIn();
+  }
+
+  function voiceBargeIn() {
+    if ((settings.voiceBargeInMode || 'cut') === 'finish' && (ttsLive || speakingBtn)) {
+      // Досказать текущую фразу: новые фразы и генерацию закрываем,
+      // но уже играющее аудио не обрываем.
+      ttsQueue = [];
+      ttsDone = true;
+    } else {
+      stopSpeech();
+    }
+    if (busy) stopGeneration();
+    voiceSetState('listening', 'Слушаю…');
+  }
+
+  function voiceSpeak(bot) {
+    if (!voiceMode.on || !bot || !bot.text || !bot.text.trim()) return;
+    stopSpeech();
+    voiceSetState('speaking', 'Говорю…');
+    startTts(bot, null, () => {
+      if (!voiceMode.on) return;
+      voiceSetState('listening', 'Слушаю…');
+      voiceResume();
+    });
+  }
+
+  if (els.voiceModeBtn) els.voiceModeBtn.addEventListener('click', voiceToggle);
+  if (els.voiceCancelBtn) els.voiceCancelBtn.addEventListener('click', () => {
+    voiceCancelCountdown();
+    voiceSetState('listening', 'Слушаю…');
+  });
   els.input.addEventListener('input', () => {
     autoSize();
     updateCounter();
@@ -5280,6 +5691,54 @@
     saveSettings();
     applySettings();
     renderMessages();
+  });
+
+  // ---------- настройки голосового режима ----------
+  async function voiceLoadSttStatus() {
+    if (!els.voiceSttStatus) return;
+    els.voiceSttStatus.textContent = 'проверяю…';
+    try {
+      const st = await api('GET', '/api/stt/status?retry=1');
+      const avail = !!(st && st.available);
+      els.voiceSttStatus.textContent = avail
+        ? 'готов: ' + (st.engine || '?') + (st.model ? ' · ' + st.model : '')
+        : 'не установлен';
+      if (!avail && st && st.hint && els.voiceInstallHint) els.voiceInstallHint.textContent = st.hint;
+    } catch (err) {
+      els.voiceSttStatus.textContent = 'ошибка: ' + ((err && err.message) || err);
+    }
+  }
+  if (els.openVoiceSettings) {
+    els.openVoiceSettings.addEventListener('click', () => {
+      voiceLoadSttStatus();
+      els.voiceDialog.showModal();
+    });
+  }
+  if (els.voiceSttRefresh) els.voiceSttRefresh.addEventListener('click', voiceLoadSttStatus);
+  if (els.voiceSttSource) els.voiceSttSource.addEventListener('change', () => {
+    settings.voiceSttSource = els.voiceSttSource.value; saveSettings();
+  });
+  if (els.voiceLang) els.voiceLang.addEventListener('change', () => {
+    settings.voiceLang = els.voiceLang.value; saveSettings();
+  });
+  if (els.voiceVad) els.voiceVad.addEventListener('input', () => {
+    settings.voiceVadThreshold = Number(els.voiceVad.value);
+    els.voiceVadValue.textContent = Number(els.voiceVad.value).toFixed(3);
+    saveSettings();
+  });
+  if (els.voicePause) els.voicePause.addEventListener('change', () => {
+    settings.voicePauseMs = Math.max(500, Math.min(5000, Number(els.voicePause.value) || 2000));
+    els.voicePause.value = String(settings.voicePauseMs);
+    saveSettings();
+  });
+  if (els.voiceAutoSpeak) els.voiceAutoSpeak.addEventListener('change', () => {
+    settings.voiceAutoSpeak = els.voiceAutoSpeak.checked; saveSettings();
+  });
+  if (els.voiceBargeIn) els.voiceBargeIn.addEventListener('change', () => {
+    settings.voiceBargeIn = els.voiceBargeIn.checked; saveSettings();
+  });
+  if (els.voiceBargeInMode) els.voiceBargeInMode.addEventListener('change', () => {
+    settings.voiceBargeInMode = els.voiceBargeInMode.value; saveSettings();
   });
   els.exportAll.addEventListener('click', exportAll);
   els.wipeAll.addEventListener('click', wipeAll);

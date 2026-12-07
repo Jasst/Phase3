@@ -40,6 +40,7 @@ from .tools import (SEQUENTIAL_TOOLS, SUBAGENT_DENY, ChatTools, Outcome, catalog
 from .task_store import TaskStore
 from .unified_mcp.store import IdentityStore
 from .tts import make_tts
+from .stt import STTError, make_stt
 from .workspace import Workspace
 from .filetools import FileSandbox, parse_roots as parse_file_roots
 
@@ -335,6 +336,8 @@ class App:
         # Озвучка ответов (Silero): модель грузится лениво, при первом запросе озвучки
         # Модель лежит рядом с данными агента: data_unified/tts/v4_ru.pt (не в data/)
         self.tts = make_tts(self.env, self.workspace.root)
+        # Распознавание речи для голосового режима: движок грузится лениво.
+        self.stt = make_stt(self.env, self.workspace.root)
         self._mcp_cool_until = 0.0
         self._index_q: "queue.Queue[tuple]" = queue.Queue(
             maxsize=int(_env_num(self.env, "INDEX_QUEUE_MAX", 512, 16, 100000)))

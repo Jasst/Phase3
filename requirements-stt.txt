@@ -1,0 +1,4 @@
+# Распознавание речи для голосового режима (опционально).
+# Установка: .venv\Scripts\pip install -r requirements-stt.txt
+# Модель качается при первом распознавании; для GPU замените на ctranslate2 с CUDA.
+faster-whisper>=1.0

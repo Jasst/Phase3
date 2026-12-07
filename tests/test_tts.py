@@ -61,11 +61,13 @@ def test_wav_has_correct_format_and_length():
         assert w.getnframes() == 4800
 
 
-def test_wav_clips_out_of_range_samples():
+def test_wav_normalizes_loud_samples_without_clipping():
     data = pcm_to_wav(np.array([5.0, -5.0], dtype=np.float32), 16000)
     with wave.open(io.BytesIO(data), "rb") as w:
         frames = np.frombuffer(w.readframes(2), dtype="<i2")
-    assert frames[0] == 32767 and frames[1] == -32767
+    assert frames[0] == pytest.approx(31128, abs=2)
+    assert frames[1] == pytest.approx(-31128, abs=2)
+    assert abs(int(frames[0])) < 32767          # пик нормирован, а не срезан в хрип
 
 
 # ---------- загрузка модели и статус ----------
@@ -141,6 +143,20 @@ def test_synth_rejects_text_that_is_only_code(tmp_path):
     tts = _stub_tts(tmp_path)
     with pytest.raises(TTSError):
         tts.synth("```print(1)```")
+
+
+def test_v5_homograph_flags_are_detected():
+    class V4:
+        def apply_tts(self, text, speaker, sample_rate, put_accent=False, put_yo=False):
+            pass
+
+    class V5:
+        def apply_tts(self, text, speaker, sample_rate, put_accent=False, put_yo=False,
+                      put_stress_homo=False, put_yo_homo=False):
+            pass
+
+    assert SileroTTS._supports_homographs(V4()) is False
+    assert SileroTTS._supports_homographs(V5()) is True
 
 
 def test_synth_error_becomes_tts_error(tmp_path):

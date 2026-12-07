@@ -419,6 +419,13 @@ body.standalone .app { height: 100vh; }
 .metric i { font-style: normal; font-size: 10px; color: var(--text-muted); }
 .metrics.live .metric b { color: var(--accent-hover); }
 .counter { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; }
+.voice-state { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; }
+.voice-state[data-state="listening"], .voice-state[data-state="speaking"] { color: var(--accent-hover); }
+.voice-state[data-state="pending"] { color: var(--accent-hover); animation: inputVoicePulse 1s ease-in-out infinite; }
+.voice-meter { width: 46px; height: 6px; border-radius: 3px; background: var(--bg-active); overflow: hidden; }
+.voice-meter i { display: block; height: 100%; width: 0; background: var(--accent-hover); transition: width .08s linear; }
+#voiceModeBtn.on { background: var(--accent-soft); border-color: var(--border-focus); color: var(--text-main); }
+#voiceModeBtn.on svg { animation: micPulse 1.4s ease-in-out infinite; }
 .send {
   width: 32px; height: 32px; flex: 0 0 32px; border-radius: var(--radius); border: none;
   background: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%); color: var(--on-accent);

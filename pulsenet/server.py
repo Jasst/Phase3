@@ -949,8 +949,10 @@ def _chat_save_memory(h, b, _q):
     h.send_json(out)
 
 
-_SETTING_BOOLS = ("compact", "autoScroll", "enterSends", "showReasoning", "webSearch")
-_SETTING_STRINGS = ("fontSize", "model", "ttsVoice")
+_SETTING_BOOLS = ("compact", "autoScroll", "enterSends", "showReasoning", "webSearch",
+                  "voiceAutoSpeak", "voiceBargeIn")
+_SETTING_STRINGS = ("fontSize", "model", "ttsVoice", "voiceSttSource", "voiceLang", "voiceBargeInMode")
+_SETTING_NUMBERS = ("voiceVadThreshold", "voicePauseMs")
 
 
 def _clean_settings(b, check_voice=None):
@@ -962,8 +964,24 @@ def _clean_settings(b, check_voice=None):
     for key in _SETTING_STRINGS:
         if key in b:
             out[key] = str(b.get(key) or "")[:200]
+    for key in _SETTING_NUMBERS:
+        if key in b:
+            try:
+                out[key] = float(b[key])
+            except (TypeError, ValueError):
+                continue
     if "fontSize" in out and out["fontSize"] not in ("s", "m", "l"):
         out["fontSize"] = "m"
+    if "voiceSttSource" in out and out["voiceSttSource"] not in ("auto", "server", "browser"):
+        out.pop("voiceSttSource")
+    if "voiceLang" in out and out["voiceLang"] not in ("ru", "en"):
+        out.pop("voiceLang")
+    if "voiceBargeInMode" in out and out["voiceBargeInMode"] not in ("cut", "finish"):
+        out.pop("voiceBargeInMode")
+    if "voiceVadThreshold" in out:
+        out["voiceVadThreshold"] = round(max(0.005, min(0.2, out["voiceVadThreshold"])), 3)
+    if "voicePauseMs" in out:
+        out["voicePauseMs"] = int(max(500, min(5000, out["voicePauseMs"])))
     if out.get("ttsVoice"):
         out["ttsVoice"] = out["ttsVoice"][:200]
         # Голос проверяет движок: Silero и Piper знают список заранее
@@ -1019,6 +1037,30 @@ def _tts_speak(h, b, _q):
     except TTSError as exc:
         return h.send_json({"error": "tts_unavailable", "message": str(exc)}, 503)
     h.send_bytes(data, "audio/wav")
+
+
+def _stt_status(h, _b, q):
+    if str((q or {}).get("retry", [""])[0]).lower() in ("1", "true", "yes"):
+        h.app.stt.reset_error()
+    h.send_json(h.app.stt.status())
+
+
+def _stt_transcribe(h, b, _q):
+    """Base64 WAV от браузера → текст. Движок и модель выбирает сервер, не клиент."""
+    import base64
+    from .stt import STTError
+    raw = str(b.get("audio") or "").strip()
+    if not raw:
+        raise ValueError("нужен audio (base64 WAV)")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (ValueError, TypeError):
+        raise ValueError("audio: ожидается base64") from None
+    try:
+        out = h.app.stt.transcribe(data, lang=str(b.get("lang") or ""))
+    except STTError as exc:
+        return h.send_json({"error": "stt_unavailable", "message": str(exc)}, 503)
+    h.send_json(out)
 
 
 def _tasks(h, _b, q):
@@ -1151,6 +1193,8 @@ ROUTES = {
     ("GET", "/api/tts/status"): _tts_status,
     ("POST", "/api/tts/segments"): _tts_segments,
     ("POST", "/api/tts"): _tts_speak,
+    ("GET", "/api/stt/status"): _stt_status,
+    ("POST", "/api/stt"): _stt_transcribe,
     ("GET", "/api/status"): _status,
     ("GET", "/api/models"): _models,
     ("GET", "/api/tools"): _tools,

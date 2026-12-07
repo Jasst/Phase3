@@ -13,6 +13,7 @@ SILERO_AUTODOWNLOAD=1 — тогда файл возьмётся один раз
 from __future__ import annotations
 
 import io
+import inspect
 import os
 import re
 import threading
@@ -157,8 +158,14 @@ def split_segments(text: str, max_len: int = MAX_SEGMENT) -> List[str]:
 # ---------- WAV ----------
 
 def pcm_to_wav(samples, rate: int = SAMPLE_RATE) -> bytes:
-    """Float-сэмплы в диапазоне [-1, 1] → 16-бит mono WAV."""
+    """Float-сэмплы в диапазоне [-1, 1] → 16-бит mono WAV.
+
+    Пики выше 1 сначала нормируются: жёсткий клип даёт хрип, а не громкость.
+    """
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 0.95:
+        arr = arr * (0.95 / peak)
     arr = np.clip(arr, -1.0, 1.0)
     pcm = (arr * 32767).astype("<i2")
     buf = io.BytesIO()
@@ -186,6 +193,7 @@ class SileroTTS:
         self.model_path = (env.get("SILERO_MODEL_PATH") or "").strip() or \
             os.path.join(data_dir, "tts", "v4_ru.pt")
         self._model = None
+        self._homograph_support = None
         self._lock = threading.Lock()
         self.error = ""
 
@@ -256,6 +264,16 @@ class SileroTTS:
 
     # ----- синтез -----
 
+    @staticmethod
+    def _supports_homographs(model) -> bool:
+        """v5 принимает флаги омографов, v4 — нет. Смотрим сигнатуру, а не имя файла."""
+        try:
+            params = inspect.signature(model.apply_tts).parameters
+        except (TypeError, ValueError):
+            return False
+        return "put_stress_homo" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     def synth(self, text: str, speaker: str | None = None) -> bytes:
         """WAV для одной фразы. Голос можно передать в запросе — он не меняет общий self.speaker."""
         clean = clean_for_speech(text)
@@ -265,10 +283,15 @@ class SileroTTS:
         model = self.load()
         with self._lock:
             try:
+                if self._homograph_support is None:
+                    self._homograph_support = self._supports_homographs(model)
+                extra = ({"put_stress_homo": True, "put_yo_homo": True}
+                         if self._homograph_support else {})
                 # put_accent — расстановка ударений, put_yo — восстановление «ё» (параметры apply_tts
-                # Silero). Без них русская речь обычно звучит хуже; на слух не проверено — см. docs/TTS.md.
+                # Silero). В v5 добавляются флаги омографов; v4 их не принимает.
                 audio = model.apply_tts(text=clean[:MAX_SEGMENT * 2], speaker=voice,
-                                        sample_rate=SAMPLE_RATE, put_accent=True, put_yo=True)
+                                        sample_rate=SAMPLE_RATE, put_accent=True, put_yo=True,
+                                        **extra)
             except Exception as exc:              # noqa: BLE001 — ошибка синтеза → 503, а не 500
                 self.error = f"не удалось синтезировать речь: {exc}"
                 raise TTSError(self.error) from exc
