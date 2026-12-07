@@ -100,6 +100,9 @@ _TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$", re.M)
 _HEADER_MARK = re.compile(r"^\s{0,3}#{1,6}\s*", re.M)
 _MARKS = re.compile(r"[*_~>|]+")
 _TOOL_NOTE = re.compile(r"\[инструменты:[^\]]*\]\s*\(\w+\)")
+_TOOL_BLOCK = re.compile(r"<(tool_call|tool_result)\b[^>]*>.*?</\1>", re.S | re.I)
+_TOOL_TAG = re.compile(r"</?(?:tool_call|tool_result|tool|function_call)\b[^>]*>", re.I)
+_OPEN_FENCE = re.compile(r"```.*$", re.S)
 _SOURCE_REF = re.compile(r"\[\d+\]")
 # Знаки, которые Silero не произнесёт как слова.
 _SYMBOLS = (("%", " процентов"), ("₽", " рублей"), ("&", " и "), ("№", "номер "))
@@ -109,6 +112,9 @@ def clean_for_speech(text: str) -> str:
     """Оставляет только текст, который осмысленно читать вслух."""
     t = str(text or "")[:MAX_TEXT * 2]
     t = _CODE_BLOCK.sub(" ", t)
+    # Оборванный стримом код и служебные теги инструментов вслух не читаются.
+    t = _TOOL_BLOCK.sub(" ", t)
+    t = _OPEN_FENCE.sub(" ", t)
     t = _IMAGE.sub(" ", t)
     t = _INLINE_CODE.sub(r"\1", t)
     t = _LINK.sub(r"\1", t)
@@ -116,6 +122,7 @@ def clean_for_speech(text: str) -> str:
     t = _TABLE_LINE.sub(" ", t)
     t = _HEADER_MARK.sub("", t)
     t = _TOOL_NOTE.sub(" ", t)
+    t = _TOOL_TAG.sub(" ", t)
     t = _SOURCE_REF.sub("", t)          # [1], [2] — номера источников
     t = _MARKS.sub(" ", t)
     for sym, spoken in _SYMBOLS:

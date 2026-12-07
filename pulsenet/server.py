@@ -950,7 +950,7 @@ def _chat_save_memory(h, b, _q):
 
 
 _SETTING_BOOLS = ("compact", "autoScroll", "enterSends", "showReasoning", "webSearch",
-                  "voiceAutoSpeak", "voiceBargeIn")
+                  "voiceAutoSpeak", "voiceBargeIn", "ttsFinalOnly")
 _SETTING_STRINGS = ("fontSize", "model", "ttsVoice", "voiceSttSource", "voiceLang", "voiceBargeInMode")
 _SETTING_NUMBERS = ("voiceVadThreshold", "voicePauseMs")
 

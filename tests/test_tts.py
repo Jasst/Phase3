@@ -34,6 +34,12 @@ def test_markdown_marks_and_tool_trace_removed():
     assert "Итог" in out and "важно" in out
 
 
+def test_unclosed_code_and_tool_tags_are_not_spoken():
+    out = clean_for_speech('Начало ответа. <tool_call>{"name": "x"}</tool_call>\n```python\nprint(1)')
+    assert "Начало ответа" in out
+    assert "tool_call" not in out and "print" not in out
+
+
 def test_segments_keep_sentences_and_respect_max_length():
     long = "Это очень длинное предложение, в котором много запятых, и оно должно быть разрезано. " * 8
     segs = split_segments(long, max_len=120)

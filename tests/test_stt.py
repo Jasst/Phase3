@@ -64,12 +64,14 @@ def test_clean_settings_clamps_voice_options():
     from pulsenet.server import _clean_settings
     out = _clean_settings({"voiceVadThreshold": 9, "voicePauseMs": 50,
                            "voiceLang": "xx", "voiceSttSource": "browser",
-                           "voiceBargeInMode": "finish", "voiceAutoSpeak": 1, "unknown": "x"})
+                           "voiceBargeInMode": "finish", "voiceAutoSpeak": 1,
+                           "ttsFinalOnly": 1, "unknown": "x"})
     assert out["voiceVadThreshold"] == 0.2
     assert out["voicePauseMs"] == 500
     assert "voiceLang" not in out
     assert out["voiceSttSource"] == "browser"
     assert out["voiceBargeInMode"] == "finish"
     assert out["voiceAutoSpeak"] is True
+    assert out["ttsFinalOnly"] is True
     assert "unknown" not in out
     assert "voiceBargeInMode" not in _clean_settings({"voiceBargeInMode": "xx"})

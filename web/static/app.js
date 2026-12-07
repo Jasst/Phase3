@@ -19,6 +19,7 @@
     webSearch: false,
     model: '',
     ttsVoice: '',        // пусто = голос сервера по умолчанию
+    ttsFinalOnly: false, // озвучивать только готовый ответ, не по ходу стрима
     // Голосовой режим
     voiceSttSource: 'auto',    // auto | server | browser
     voiceLang: 'ru',          // ru | en
@@ -103,6 +104,7 @@
     voiceSttSource: $('voiceSttSource'), voiceLang: $('voiceLang'),
     voiceVad: $('voiceVad'), voiceVadValue: $('voiceVadValue'), voicePause: $('voicePause'),
     voiceAutoSpeak: $('voiceAutoSpeak'), voiceBargeIn: $('voiceBargeIn'),
+    voiceFinalOnly: $('voiceFinalOnly'),
     voiceBargeInMode: $('voiceBargeInMode'),
     voiceCancelBtn: $('voiceCancelBtn'), voiceMeter: $('voiceMeter'),
     modelsReload: $('modelsReload'),
@@ -673,7 +675,7 @@
         if (ev.image) { addImage(bot, ev.image); schedulePaint(bot, idx); }
         if (ev.error) bot.error = String(ev.error);
         if (ev.done) {
-          if (!bot.text && ev.done.answer) bot.text = ev.done.answer;
+          if (ev.done.answer) bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
           bot.pending = false;
           bot.gen = captureMetrics();
           bot.indexPending = Number(ev.done.index_pending) || 0;
@@ -823,6 +825,7 @@
     if (els.voiceVadValue) els.voiceVadValue.textContent = Number(settings.voiceVadThreshold ?? 0.02).toFixed(3);
     if (els.voicePause) els.voicePause.value = String(settings.voicePauseMs ?? 2000);
     if (els.voiceAutoSpeak) els.voiceAutoSpeak.checked = settings.voiceAutoSpeak !== false;
+    if (els.voiceFinalOnly) els.voiceFinalOnly.checked = !!settings.ttsFinalOnly;
     if (els.voiceBargeIn) els.voiceBargeIn.checked = settings.voiceBargeIn !== false;
     if (els.voiceBargeInMode) els.voiceBargeInMode.value = settings.voiceBargeInMode || 'cut';
     applyVoiceButton();
@@ -1661,7 +1664,7 @@
         if (ev.image) { addImage(bot, ev.image); schedulePaint(bot, botIdx); }
         if (ev.error) { bot.error = String(ev.error); bot.pending = false; }
         if (ev.done) {
-          if (!bot.text && ev.done.answer) bot.text = ev.done.answer;
+          if (ev.done.answer) bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
           bot.pending = false;
           bot.gen = captureMetrics();
           bot.indexPending = Number(ev.done.index_pending) || 0;
@@ -1774,6 +1777,36 @@
   let previewAudio = null;               // сейчас играет пример голоса
   let previewToken = 0;
   let ttsOnDone = null;                   // колбэк окончания очереди (голосовой режим)
+  let ttsSharedAudio = null;             // один элемент на все фразы: iOS разрешает звук только после жеста
+  let ttsAudioUnlocked = false;
+
+  // iOS/Safari не даёт запускать звук, созданный после ответа сервера. Поэтому
+  // элемент разблокируется в первом жесте и дальше переиспользуется.
+  function silentWavUrl(ms = 40) {
+    const rate = 8000;
+    const n = Math.max(1, Math.floor(rate * ms / 1000));
+    const buf = new ArrayBuffer(44 + n * 2);
+    const v = new DataView(buf);
+    const w = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  }
+
+  function unlockAudio() {
+    if (!ttsSharedAudio) ttsSharedAudio = new Audio();
+    if (ttsAudioUnlocked) return ttsSharedAudio;
+    const url = silentWavUrl();
+    ttsSharedAudio.src = url;
+    const done = () => { URL.revokeObjectURL(url); ttsAudioUnlocked = true; };
+    const p = ttsSharedAudio.play();
+    if (p && p.then) p.then(done).catch(() => {});
+    else done();
+    return ttsSharedAudio;
+  }
+  document.addEventListener('pointerdown', () => unlockAudio(), { once: true, capture: true });
   async function loadTtsStatus(retry) {
     try {
       const st = await api('GET', '/api/tts/status' + (retry ? '?retry=1' : ''));
@@ -1840,6 +1873,7 @@
   // Нажатие «Озвучить»: во время генерации озвучиваем уже готовые фразы и дальше — по мере появления.
   async function toggleSpeak(msg, btn) {
     const wasThis = speakingBtn && speakingBtn === btn;
+    unlockAudio();
     stopSpeech();
     if (wasThis) return;
     const text = (msg && msg.text) || '';
@@ -1861,20 +1895,41 @@
     runTts(token, btn, currentVoice());
   }
 
+  // Не отдаём в TTS кусок, который обрывает markdown-конструкцию: открытый код,
+  // ссылка или жирный шрифт читаются как мусор.
+  function speechChunkSafe(chunk) {
+    if (((chunk.match(/```/g) || []).length) % 2) return false;
+    const plain = chunk.replace(/```[\s\S]*?```/g, ' ');
+    if (((plain.match(/`/g) || []).length) % 2) return false;
+    if ((plain.match(/\[/g) || []).length !== (plain.match(/\]/g) || []).length) return false;
+    if (((plain.match(/\*\*/g) || []).length) % 2) return false;
+    return true;
+  }
+
+  // Последняя граница предложения, после которой текст можно безопасно озвучить.
+  function speechCut(text, pos) {
+    const re = /[.!?…]+(\s|$)/g;
+    const rest = text.slice(pos);
+    let cut = -1;
+    let m;
+    while ((m = re.exec(rest))) {
+      const end = pos + m.index + m[0].length;
+      if (speechChunkSafe(text.slice(pos, end))) cut = end;
+    }
+    return cut;
+  }
+
   // Режем новый кусок ответа на фразы и ставим в очередь. Только законченные предложения:
   // хвост без точки ждёт продолжения, а при final — озвучивается целиком.
   function feedTts(msg, final) {
     if (!ttsLive || !msg || ttsLive.id !== msg.id) return;
+    // «Только готовый ответ»: во время стрима ничего не читаем, ждём final.
+    if (!final && settings.ttsFinalOnly) return;
     const text = msg.text || '';
     let cut = text.length;
     if (!final) {
-      const re = /[.!?…]+(\s|$)/g;
-      const rest = text.slice(ttsLive.pos);
-      let end = -1;
-      let m;
-      while ((m = re.exec(rest))) end = m.index + m[0].length;
-      if (end < 0) return;
-      cut = ttsLive.pos + end;
+      cut = speechCut(text, ttsLive.pos);
+      if (cut < 0) return;
     }
     const chunk = text.slice(ttsLive.pos, cut);
     ttsLive.pos = cut;
@@ -1985,12 +2040,19 @@
         prefetched.p.catch(() => {});
       }
       await new Promise((resolve) => {
-        const a = new Audio(url);
-        a._stop = resolve;
+        const a = ttsSharedAudio || new Audio();
+        a.onended = null;
+        a.onerror = null;
+        a._stop = null;
+        a.src = url;
         ttsAudio = a;
         a.onended = resolve;
         a.onerror = resolve;
-        a.play().catch(resolve);
+        a._stop = resolve;
+        a.play().catch(() => {
+          toast('Звук заблокирован браузером: коснитесь экрана и включите озвучку ещё раз');
+          resolve();
+        });
       });
       URL.revokeObjectURL(url);
     }
@@ -5274,6 +5336,18 @@
     vad: null, vadCtx: null, raf: 0, lastVoice: 0, rec: null,
     finalText: '', interimText: '', sttServer: false, uploading: false,
     countdown: null, sendTimer: null, noiseFloor: 0 };
+  let wakeLock = null;
+
+  async function keepAwake() {
+    // iOS не поддерживает Wake Lock: там экран не удержать, это просто no-op.
+    if (wakeLock || !('wakeLock' in navigator)) return;
+    try { wakeLock = await navigator.wakeLock.request('screen'); }
+    catch (_) { wakeLock = null; }
+  }
+
+  function releaseWake() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  }
 
   function voiceSetState(state, label) {
     voiceMode.state = state;
@@ -5318,6 +5392,7 @@
 
   function voiceStop() {
     voiceMode.on = false;
+    releaseWake();
     voiceCancelCountdown();
     if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = '0%';
     if (voiceMode.rec) {
@@ -5370,6 +5445,8 @@
     voiceMode.sttServer = useServer;
     voiceMode.finalText = '';
     voiceMode.interimText = '';
+    unlockAudio();                         // жест пользователя: разрешаем звук заранее
+    keepAwake();
     els.composer.classList.add('recording');
     voiceSetState('listening', 'Слушаю…');
     els.input.placeholder = 'Говорите…';
@@ -5625,6 +5702,9 @@
     voiceCancelCountdown();
     voiceSetState('listening', 'Слушаю…');
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && voiceMode.on) keepAwake();
+  });
   els.input.addEventListener('input', () => {
     autoSize();
     updateCounter();
@@ -5733,6 +5813,9 @@
   });
   if (els.voiceAutoSpeak) els.voiceAutoSpeak.addEventListener('change', () => {
     settings.voiceAutoSpeak = els.voiceAutoSpeak.checked; saveSettings();
+  });
+  if (els.voiceFinalOnly) els.voiceFinalOnly.addEventListener('change', () => {
+    settings.ttsFinalOnly = els.voiceFinalOnly.checked; saveSettings();
   });
   if (els.voiceBargeIn) els.voiceBargeIn.addEventListener('change', () => {
     settings.voiceBargeIn = els.voiceBargeIn.checked; saveSettings();
