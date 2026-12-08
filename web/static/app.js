@@ -1666,10 +1666,11 @@
     try {
       const body = { message: text, chat_id: chatKey(s), web: !!settings.webSearch,
         user_msg_id: user.id, assistant_msg_id: bot.id };
-      // Голосовой ход: отдельная (лёгкая) модель и краткий ответ для озвучки.
+      // Голосовой ход: отдельная модель, отключённый reasoning и краткий ответ для озвучки.
       const voiceTurn = !!(voiceMode.on || stage.on);
       const turnModel = voiceTurn && settings.voiceModel ? settings.voiceModel : settings.model;
       if (turnModel) body.model = turnModel;
+      if (voiceTurn) body.voice_mode = true;
       if (voiceTurn && settings.voiceBrief !== false) body.voice = true;
       await streamChat(body, (ev) => {
         if (typeof ev.token === 'string') { bot.text += ev.token; addMetricsText(ev.token); schedulePaint(bot, botIdx); if (stage.on && stage.bot === bot) stageSetReply(bot.text); }
@@ -1734,7 +1735,7 @@
       refreshStatus();
       els.input.focus();
       // Голосовой режим: если ответа для озвучки не было, снова слушаем.
-      if (voiceMode.on && !ttsLive) setTimeout(() => { if (voiceMode.on && !ttsLive) voiceResume(); }, 500);
+      if (voiceMode.on && !ttsBusy()) setTimeout(() => { if (voiceMode.on && !ttsBusy()) voiceResume(); }, 500);
     }
   }
 
@@ -1795,8 +1796,13 @@
   let previewAudio = null;               // сейчас играет пример голоса
   let previewToken = 0;
   let ttsOnDone = null;                   // колбэк окончания очереди (голосовой режим)
+  let legacySpeaking = false;            // сейчас говорит голос браузера (SpeechSynthesis)
   let ttsSharedAudio = null;             // один элемент на все фразы: iOS разрешает звук только после жеста
   let ttsAudioUnlocked = false;
+
+  function ttsBusy() {
+    return !!(ttsLive || speakingBtn || legacySpeaking);
+  }
 
   // iOS/Safari не даёт запускать звук, созданный после ответа сервера. Поэтому
   // элемент разблокируется в первом жесте и дальше переиспользуется.
@@ -1825,9 +1831,12 @@
     return ttsSharedAudio;
   }
   document.addEventListener('pointerdown', () => unlockAudio(), { once: true, capture: true });
-  async function loadTtsStatus(retry) {
+  async function loadTtsStatus(retry, warm) {
     try {
-      const st = await api('GET', '/api/tts/status' + (retry ? '?retry=1' : ''));
+      const query = [];
+      if (retry) query.push('retry=1');
+      if (warm) query.push('warm=1');
+      const st = await api('GET', '/api/tts/status' + (query.length ? '?' + query.join('&') : ''));
       // ready=false до первого синтеза (модель грузится лениво), поэтому смотрим available
       const available = st && (st.available !== undefined ? st.available : (st.enabled && st.ready));
       ttsServer = !!available;
@@ -1893,6 +1902,9 @@
     ttsQueue = [];
     ttsLive = null;
     ttsDone = true;
+    ttsOnDone = null;
+    legacySpeaking = false;
+    voiceMode.duckLevel = 1;
     if (ttsAudio) {
       ttsAudio.volume = 1;
       ttsAudio.pause();
@@ -1949,6 +1961,17 @@
     while ((m = re.exec(rest))) {
       const end = pos + m.index + m[0].length;
       if (speechChunkSafe(text.slice(pos, end))) cut = end;
+    }
+    // Если предложение ещё не закончилось, но уже длинное, режем по запятой:
+    // первая фраза начинает звучать раньше, не дожидаясь всей мысли.
+    if (cut < 0 && rest.length > 110) {
+      const window = rest.slice(0, 170);
+      const soft = /[,;:—–]\s/g;
+      let best = -1;
+      while ((m = soft.exec(window))) {
+        if (m.index + m[0].length >= 70) best = m.index + m[0].length;
+      }
+      if (best > 0 && speechChunkSafe(text.slice(pos, pos + best))) cut = pos + best;
     }
     return cut;
   }
@@ -2033,6 +2056,7 @@
     if (ttsRunToken === token) return;
     ttsRunToken = token;
     let prefetched = null;
+    let playFailed = false;
     const finish = () => {
       if (token !== ttsToken) return;
       if (btn) btn.classList.remove('on');
@@ -2065,7 +2089,14 @@
         toast('Озвучка сервера недоступна' + why + '. Использую голос браузера');
         const rest = [seg, ...ttsQueue].join(' ');
         ttsQueue = [];
-        finish();
+        // Колбэк окончания остаётся у legacySpeak: иначе голосовой режим
+        // не вернётся к прослушиванию после ответа голосом браузера.
+        if (btn) btn.classList.remove('on');
+        if (speakingBtn === btn) speakingBtn = null;
+        if (ttsAudio) ttsAudio.volume = 1;
+        ttsLive = null;
+        ttsAudio = null;
+        ttsRunToken = -1;
         legacySpeak(rest, btn);
         return;
       }
@@ -2080,20 +2111,55 @@
         a.onerror = null;
         a._stop = null;
         a.src = url;
-        a.volume = 1;
+        // Если пользователь говорит поверх ответа, следующая фраза не должна
+        // внезапно заиграть в полную громкость: сохраняем текущее приглушение.
+        a.volume = voiceMode.duckLevel > 0 ? voiceMode.duckLevel : 1;
         ttsAudio = a;
         a.onended = resolve;
         a.onerror = resolve;
         a._stop = resolve;
         voiceMode.speechStartedAt = performance.now();
         a.play().catch(() => {
+          playFailed = true;
           toast('Звук заблокирован браузером: коснитесь экрана и включите озвучку ещё раз');
           resolve();
         });
       });
       URL.revokeObjectURL(url);
+      if (playFailed) { finish(); return; }
     }
     finish();
+  }
+
+  let browserVoiceCache = [];
+  function refreshBrowserVoices() {
+    if (!('speechSynthesis' in window)) return;
+    try { browserVoiceCache = window.speechSynthesis.getVoices() || []; } catch (_) { browserVoiceCache = []; }
+  }
+  if ('speechSynthesis' in window) {
+    refreshBrowserVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', refreshBrowserVoices);
+  }
+
+  function pickBrowserVoice(lang) {
+    const list = browserVoiceCache.length ? browserVoiceCache : (() => {
+      refreshBrowserVoices();
+      return browserVoiceCache;
+    })();
+    if (!list.length) return null;
+    const want = String(lang || 'ru').slice(0, 2).toLowerCase();
+    const score = (v) => {
+      const name = String(v.name || '').toLowerCase();
+      const voiceLang = String(v.lang || '').toLowerCase();
+      let n = voiceLang.startsWith(want) ? 100 : (voiceLang.startsWith('ru') && want === 'ru' ? 90 : 0);
+      if (/\bnatural\b|online \(natural\)|neural/.test(name)) n += 40;
+      if (/google|microsoft/.test(name)) n += 12;
+      if (/premium|enhanced/.test(name)) n += 18;
+      if (v.localService) n += 4;      // локальные голоса не зависят от сети
+      return n;
+    };
+    return list.filter((v) => String(v.lang || '').toLowerCase().startsWith(want))
+      .sort((a, b) => score(b) - score(a))[0] || null;
   }
 
   function legacySpeak(text, btn) {
@@ -2105,11 +2171,18 @@
     if (!('speechSynthesis' in window)) { finishLegacy(); return; }
     const plain = speechPlainText(text);
     if (!plain) { finishLegacy(); return; }
+    const lang = settings.voiceLang === 'en' ? 'en' : 'ru';
     const u = new SpeechSynthesisUtterance(plain);
-    u.lang = 'ru-RU';
-    const ru = window.speechSynthesis.getVoices().find((v) => /^ru/i.test(v.lang || ''));
-    if (ru) u.voice = ru;
+    u.lang = lang === 'en' ? 'en-US' : 'ru-RU';
+    const voice = pickBrowserVoice(lang);
+    if (voice) u.voice = voice;
+    // Чуть быстрее и с ровной высотой: так системный голос звучит живее,
+    // а не как по слогам прочитанный текст.
+    u.rate = 1.02;
+    u.pitch = 1.0;
+    u.volume = 1;
     const done = () => {
+      legacySpeaking = false;
       if (speakingBtn === btn) { if (btn) btn.classList.remove('on'); speakingBtn = null; }
       const cb = ttsOnDone;
       ttsOnDone = null;
@@ -2118,8 +2191,10 @@
     u.onend = done;
     u.onerror = done;
     speakingBtn = btn;
+    legacySpeaking = true;
     if (btn) btn.classList.add('on');
-    window.speechSynthesis.speak(u);
+    try { window.speechSynthesis.speak(u); }
+    catch (_) { done(); }
   }
 
   function actButton(title, icon, onClick) {
@@ -5391,7 +5466,8 @@
     finalText: '', interimText: '', sttServer: false, uploading: false,
     countdown: null, sendTimer: null, noiseFloor: 0,
     level: 0, loudFrames: 0, cooldownUntil: 0, bargeSince: 0, speechStartedAt: 0,
-    duckHoldUntil: 0 };
+    duckHoldUntil: 0, duckLevel: 1, analyserOnly: false, micStarting: null,
+    restartDelay: 250, decodeCtx: null, vadBuf: null, vadLevelAt: 0, pending: false };
   let wakeLock = null;
 
   async function keepAwake() {
@@ -5469,12 +5545,17 @@
     }
     if (voiceMode.vadCtx) { voiceMode.vadCtx.close().catch(() => {}); voiceMode.vadCtx = null; }
     voiceMode.vad = null;
+    voiceMode.vadBuf = null;
+    voiceMode.micStarting = null;
     voiceMode.chunks = [];
     voiceMode.finalText = '';
     voiceMode.interimText = '';
     voiceMode.level = 0;
     voiceMode.loudFrames = 0;
     voiceMode.cooldownUntil = 0;
+    voiceMode.bargeSince = 0;
+    voiceMode.analyserOnly = false;
+    voiceMode.restartDelay = 250;
     voiceDuck(1);
     els.input.value = '';
     els.input.placeholder = 'Напишите сообщение…';
@@ -5485,37 +5566,49 @@
 
   async function voiceToggle() {
     if (voiceMode.on) { voiceStop(); return; }
-    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const source = settings.voiceSttSource || 'auto';
-    let sttServer = false;
+    if (voiceMode.pending) return;
+    voiceMode.pending = true;
     try {
-      const st = await api('GET', '/api/stt/status');
-      sttServer = !!(st && st.available);
-    } catch (_) { sttServer = false; }
-    if (source === 'server' && !sttServer) {
-      toast('Серверный STT не установлен: pip install -r requirements-stt.txt');
-      return;
+      const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const source = settings.voiceSttSource || 'auto';
+      let sttServer = false;
+      try {
+        // warm=1: сервер начнёт грузить модель STT, пока браузер просит микрофон.
+        const st = await api('GET', '/api/stt/status' + (source === 'browser' ? '' : '?warm=1'));
+        sttServer = !!(st && st.available);
+      } catch (_) { sttServer = false; }
+      if (source === 'server' && !sttServer) {
+        toast('Серверный STT не установлен: pip install -r requirements-stt.txt');
+        return;
+      }
+      const useServer = sttServer && source !== 'browser';
+      if (!useServer && !Speech) {
+        toast('Голосовой режим недоступен: нет серверного STT и браузерного распознавания');
+        return;
+      }
+      voiceMode.on = true;
+      voiceMode.sttServer = useServer;
+      voiceMode.analyserOnly = !useServer;
+      voiceMode.finalText = '';
+      voiceMode.interimText = '';
+      unlockAudio();                         // жест пользователя: разрешаем звук заранее
+      loadTtsStatus(false, true);            // прогреваем TTS, пока идёт калибровка микрофона
+      keepAwake();
+      els.composer.classList.add('recording');
+      voiceSetState('listening', 'Слушаю…');
+      els.input.placeholder = 'Говорите…';
+      if (useServer) voiceStartServer();
+      else {
+        voiceStartBrowser();
+        if (stage.on) voiceMicStart(true);
+      }
+    } finally {
+      voiceMode.pending = false;
     }
-    const useServer = sttServer && source !== 'browser';
-    if (!useServer && !Speech) {
-      toast('Голосовой режим недоступен: нет серверного STT и браузерного распознавания');
-      return;
-    }
-    voiceMode.on = true;
-    voiceMode.sttServer = useServer;
-    voiceMode.finalText = '';
-    voiceMode.interimText = '';
-    unlockAudio();                         // жест пользователя: разрешаем звук заранее
-    keepAwake();
-    els.composer.classList.add('recording');
-    voiceSetState('listening', 'Слушаю…');
-    els.input.placeholder = 'Говорите…';
-    if (useServer) voiceStartServer();
-    else voiceStartBrowser();
   }
 
   function voiceResume() {
-    if (!voiceMode.on || ttsLive) return;
+    if (!voiceMode.on || ttsBusy()) return;
     if (voiceMode.sttServer) voiceStartServer();
     else voiceStartBrowser();
   }
@@ -5524,12 +5617,13 @@
 
   function voiceStartBrowser() {
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Speech || voiceMode.rec) return;
+    if (!Speech || voiceMode.rec || !voiceMode.on) return;
     const rec = new Speech();
     rec.lang = settings.voiceLang === 'en' ? 'en-US' : 'ru-RU';
     rec.continuous = true;
     rec.interimResults = true;
     rec.onresult = (ev) => {
+      voiceMode.restartDelay = 250;
       let interim = '';
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const r = ev.results[i];
@@ -5559,11 +5653,20 @@
       if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
         toast('Нет доступа к микрофону');
         voiceStop();
+      } else if (ev.error === 'audio-capture') {
+        toast('Микрофон недоступен');
+        voiceStop();
       }
     };
     rec.onend = () => {
       if (voiceMode.rec === rec) voiceMode.rec = null;
-      if (voiceMode.on && !busy) setTimeout(voiceResume, 300);
+      // Браузерное распознавание завершается само после паузы. Перезапускаем
+      // с нарастающей паузой, чтобы ошибка сети не превратилась в busy-loop.
+      if (voiceMode.on && !busy) {
+        const delay = Math.max(250, voiceMode.restartDelay || 250);
+        voiceMode.restartDelay = Math.min(3000, Math.round(delay * 1.6));
+        setTimeout(() => { if (voiceMode.on && !voiceMode.rec) voiceResume(); }, delay);
+      }
     };
     voiceMode.rec = rec;
     try { rec.start(); } catch (_) { voiceMode.rec = null; }
@@ -5584,33 +5687,86 @@
 
   // ----- серверный STT: MediaRecorder + VAD -----
 
+  // Микрофон и анализатор уровня общие для обоих путей распознавания:
+  // серверному STT нужен MediaRecorder, браузерному — только живой уровень
+  // для сцены и индикатора (silent=true не показывает ошибку и не выключает режим).
+  function voiceMicStart(silent) {
+    if (voiceMode.vad) return Promise.resolve(true);
+    if (voiceMode.micStarting) return voiceMode.micStarting;
+    const p = (async () => {
+      try {
+        voiceMode.media = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch (_) {
+        if (!silent) {
+          toast('Нет доступа к микрофону');
+          voiceStop();
+        }
+        return false;
+      }
+      // Режим успели выключить, пока браузер спрашивал разрешение.
+      if (!voiceMode.on) {
+        voiceMode.media.getTracks().forEach((t) => t.stop());
+        voiceMode.media = null;
+        return false;
+      }
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new Ctx();
+        voiceMode.vadCtx = ctx;
+        const src = ctx.createMediaStreamSource(voiceMode.media);
+        const an = ctx.createAnalyser();
+        an.fftSize = 1024;
+        an.smoothingTimeConstant = 0.6;
+        src.connect(an);
+        voiceMode.vad = an;
+        voiceMode.vadBuf = new Uint8Array(an.fftSize);
+        if (voiceMode.on) voiceSetState('listening', 'Калибрую микрофон…');
+        await voiceCalibrate(an);              // порог VAD подстраивается под фон комнаты
+        if (!voiceMode.on) return false;
+        // В браузерном распознавании анализатор нужен только для уровня сцены,
+        // но цикл всё равно запускаем: он же обновляет индикатор и перебивание.
+        if (!voiceMode.raf) voiceVadLoop();
+        return true;
+      } catch (_) {
+        if (voiceMode.media) {
+          voiceMode.media.getTracks().forEach((t) => t.stop());
+          voiceMode.media = null;
+        }
+        if (!silent) {
+          toast('Не удалось включить микрофон');
+          voiceStop();
+        }
+        return false;
+      }
+    })();
+    voiceMode.micStarting = p;
+    p.finally(() => {
+      if (voiceMode.micStarting === p) voiceMode.micStarting = null;
+    }).catch(() => { /* ошибка уже обработана выше */ });
+    return p;
+  }
+
   async function voiceStartServer() {
-    if (voiceMode.media) return;
-    try {
-      voiceMode.media = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true } });
-    } catch (_) {
-      toast('Нет доступа к микрофону');
-      voiceStop();
-      return;
-    }
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new Ctx();
-    voiceMode.vadCtx = ctx;
-    const src = ctx.createMediaStreamSource(voiceMode.media);
-    const an = ctx.createAnalyser();
-    an.fftSize = 1024;
-    src.connect(an);
-    voiceMode.vad = an;
+    if (!voiceMode.on || voiceMode.recorder) return;
+    voiceMode.analyserOnly = false;
+    if (!(await voiceMicStart(false)) || !voiceMode.on) return;
     voiceMode.chunks = [];
-    voiceSetState('listening', 'Калибрую микрофон…');
-    await voiceCalibrate(an);                // порог VAD подстраивается под фон комнаты
-    const rec = new MediaRecorder(voiceMode.media);
+    voiceSetState('listening', 'Слушаю…');
+    const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    let mime = '';
+    try {
+      mime = preferred.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported &&
+        MediaRecorder.isTypeSupported(m)) || '';
+    } catch (_) { mime = ''; }
+    const rec = mime
+      ? new MediaRecorder(voiceMode.media, { mimeType: mime, audioBitsPerSecond: 48000 })
+      : new MediaRecorder(voiceMode.media);
     rec.ondataavailable = (e) => { if (e.data && e.data.size) voiceMode.chunks.push(e.data); };
     rec.onstop = () => { voiceUpload().finally(() => { if (voiceMode.on) setTimeout(voiceArm, 300); }); };
     voiceMode.recorder = rec;
     voiceMode.lastVoice = 0;
-    voiceVadLoop();
+    if (!voiceMode.raf) voiceVadLoop();
     voiceSetState('listening', 'Слушаю…');
   }
 
@@ -5620,17 +5776,22 @@
 
   async function voiceCalibrate(an) {
     // 0,7 с тишины в начале: медиана RMS становится оценкой шума комнаты.
+    // Ограничение по времени спасает, если вкладка ушла в фон и rAF замер.
     const buf = new Uint8Array(an.fftSize);
     const levels = [];
     const end = performance.now() + 700;
     await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const timer = setTimeout(finish, 1100);
       const tick = () => {
+        if (done) return;
         an.getByteTimeDomainData(buf);
         let sum = 0;
         for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
         levels.push(Math.sqrt(sum / buf.length));
         if (performance.now() < end) requestAnimationFrame(tick);
-        else resolve();
+        else { clearTimeout(timer); finish(); }
       };
       tick();
     });
@@ -5641,27 +5802,36 @@
   // Приглушение озвучки: пока пользователь говорит поверх ответа, своя речь
   // играет тише — её слышно, но микрофон не глушит разговор.
   function voiceDuck(volume) {
-    if (!ttsAudio) return;
     const v = Math.max(0, Math.min(1, Number(volume)));
+    voiceMode.duckLevel = v;
+    if (!ttsAudio) return;
     if (Math.abs((ttsAudio.volume ?? 1) - v) < 0.01) return;
     ttsAudio.volume = v;
   }
 
   function voiceVadLoop() {
     if (!voiceMode.on || !voiceMode.vad) return;
-    const buf = new Uint8Array(voiceMode.vad.fftSize);
+    if (!voiceMode.vadBuf || voiceMode.vadBuf.length !== voiceMode.vad.fftSize) {
+      voiceMode.vadBuf = new Uint8Array(voiceMode.vad.fftSize);
+    }
+    const buf = voiceMode.vadBuf;
     voiceMode.vad.getByteTimeDomainData(buf);
     let sum = 0;
     for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
     const rms = Math.sqrt(sum / buf.length);
     voiceMode.level = rms;
-    if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = Math.min(100, Math.round(rms * 500)) + '%';
     const now = performance.now();
+    // Индикатор в композере не нужно обновлять чаще 20 раз в секунду:
+    // каждый setProperty — пересчёт стилей, а на глаз разницы нет.
+    if (els.voiceMeter && now - voiceMode.vadLevelAt > 50) {
+      voiceMode.vadLevelAt = now;
+      els.voiceMeter.firstElementChild.style.width = Math.min(100, Math.round(rms * 500)) + '%';
+    }
     const rec = voiceMode.recorder;
     const configured = Number(settings.voiceVadThreshold) || 0.02;
     // Калибровка не опускает ручной порог, но поднимает его над шумом комнаты.
     const base = Math.max(configured, Math.min(0.15, voiceMode.noiseFloor * 2.5));
-    const speaking = !!(ttsLive || speakingBtn);
+    const speaking = ttsBusy();
     // Пока говорим сами, микрофон нужен только для перебивания: порог выше,
     // иначе собственный голос из динамиков обрывает ответ.
     const threshold = speaking ? base * 1.9 + 0.012 : base;
@@ -5731,9 +5901,27 @@
   async function blobToWav16k(blob) {
     const buf = await blob.arrayBuffer();
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new Ctx();
+    // Один контекст на сессию: создание AudioContext на каждую фразу —
+    // дорого и упирается в лимит браузера (в Chrome их не больше шести).
+    if (!voiceMode.decodeCtx) voiceMode.decodeCtx = new Ctx();
+    const ctx = voiceMode.decodeCtx;
     const audio = await ctx.decodeAudioData(buf.slice(0));
-    const data = audio.getChannelData(0);
+    let data = audio.getChannelData(0);
+    // Обрезаем тишину по краям: VAD захватывает паузу до 2–3 секунд, а whisper
+    // тратит на неё время. Небольшой запас сохраняет начало и конец фразы.
+    let peak = 0;
+    for (let i = 0; i < data.length; i += 8) peak = Math.max(peak, Math.abs(data[i]));
+    if (peak > 0.006) {
+      const thr = Math.max(0.004, peak * 0.04);
+      const rate = audio.sampleRate;
+      let start = 0;
+      let end = data.length;
+      while (start < end && Math.abs(data[start]) < thr) start++;
+      while (end > start && Math.abs(data[end - 1]) < thr) end--;
+      start = Math.max(0, start - Math.round(rate * 0.08));
+      end = Math.min(data.length, end + Math.round(rate * 0.12));
+      if (end - start > rate * 0.15) data = data.subarray(start, end);
+    }
     const target = 16000;
     const ratio = audio.sampleRate / target;
     const len = Math.max(1, Math.floor(data.length / ratio));
@@ -5742,7 +5930,6 @@
       const v = Math.max(-1, Math.min(1, data[Math.floor(i * ratio)] || 0));
       pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
     }
-    await ctx.close();
     const out = new ArrayBuffer(44 + pcm.length * 2);
     const view = new DataView(out);
     const str = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
@@ -5768,7 +5955,7 @@
 
   function voiceHeard() {
     if (settings.voiceBargeIn === false) return;
-    if (ttsLive || speakingBtn) voiceBargeIn();
+    if (ttsBusy()) voiceBargeIn();
   }
 
   function voiceBargeIn() {
@@ -5777,7 +5964,7 @@
     voiceMode.bargeSince = 0;
     // Не записывать хвост собственной озвучки сразу после её остановки.
     voiceMode.cooldownUntil = performance.now() + 450;
-    if ((settings.voiceBargeInMode || 'cut') === 'finish' && (ttsLive || speakingBtn)) {
+    if ((settings.voiceBargeInMode || 'cut') === 'finish' && ttsBusy()) {
       // Досказать текущую фразу: новые фразы и генерацию закрываем,
       // но уже играющее аудио не обрываем.
       ttsQueue = [];
@@ -5821,6 +6008,11 @@
     wave: null,             // реальная мысль из памяти: шаги активации и путь
     activeEdge: new Map(),   // fact_id → интенсивность 0..1 на этом кадре
     rings: [], sonar: [], lastSonar: 0, thinkToken: 0, resizeTimer: 0,
+    // живость сцены: история громкости, частицы глубины, мягкий акцент
+    levels: [], levelHead: 0, particles: [], sprites: new Map(),
+    hue: 212, cx: 0, cy: 0, coreR: 0, quality: 1, lastFrame: 0, avgFrame: 0,
+    lastCssLevel: -1, lastCssEnergy: -1, lastMeter: -1, mode: '',
+    reduceMotion: false, lastCaption: '', captionTick: 0,
   };
 
   function stageNum(v, fallback) {
@@ -5855,6 +6047,29 @@
     return 178 + (Math.abs(h) % 122);   // сине-голубой…фиолетовый диапазон
   }
 
+  function stageCenter() {
+    // Центр сцены — реальный центр ядра: CSS-позиция ядра меняется на мобильных,
+    // а кольца и волна должны оставаться вокруг него, а не вокруг догадки.
+    const core = els.stageCore;
+    if (core) {
+      const r = core.getBoundingClientRect();
+      if (r.width > 20 && r.height > 20) {
+        return { cx: r.left + r.width / 2, cy: r.top + r.height / 2, r: r.width / 2 };
+      }
+    }
+    return { cx: stage.W / 2, cy: stage.H * 0.45, r: Math.min(stage.W, stage.H) * 0.12 };
+  }
+
+  function stageSeedParticles() {
+    const count = stage.reduceMotion ? 18 : (stage.W < 700 ? 34 : 64);
+    stage.particles = Array.from({ length: count }, () => ({
+      x: Math.random(), y: Math.random(),
+      z: 0.25 + Math.random() * 0.75,         // глубина: скорость и яркость
+      phase: Math.random() * Math.PI * 2,
+      drift: 0.00002 + Math.random() * 0.00006,
+    }));
+  }
+
   function stageResize() {
     const c = els.stageCanvas;
     if (!c) return;
@@ -5868,6 +6083,11 @@
     c.style.height = stage.H + 'px';
     stage.ctx = c.getContext('2d');
     if (stage.ctx) stage.ctx.setTransform(stage.dpr, 0, 0, stage.dpr, 0, 0);
+    const center = stageCenter();
+    stage.cx = center.cx;
+    stage.cy = center.cy;
+    stage.coreR = center.r;
+    if (!stage.particles.length) stageSeedParticles();
     if (stage.raw) stageBuild(stage.raw);   // кольца и радиусы пересчитываются под новый размер
   }
 
@@ -5875,7 +6095,9 @@
     const prev = stage.byId || {};
     const W = stage.W || window.innerWidth || 900;
     const H = stage.H || window.innerHeight || 700;
-    const cx = W / 2, cy = H * 0.45;
+    const cx = stage.cx || W / 2;
+    const cy = stage.cy || H * 0.45;
+    const coreR = stage.coreR || Math.min(W, H) * 0.12;
 
     // Данные с сервера проверяются по одному полю: битый узел не должен ломать сцену.
     const rawNodes = [];
@@ -5908,8 +6130,11 @@
     const ranked = [...rawNodes].sort((a, b) =>
       stageNum(b.degree, deg[b.id] || 0) - stageNum(a.degree, deg[a.id] || 0));
     const rank = new Map(ranked.map((n, i) => [n.id, i]));
-    const minR = Math.max(88, Math.min(W, H) * 0.20);
-    const maxR = Math.min(W, H) * 0.44;
+    // Радиус ограничен ближайшим краем: на телефоне кольца не уходят за экран.
+    const minR = Math.max(coreR + 34, Math.min(W, H) * 0.20);
+    const edgeR = Math.max(coreR + 50, Math.min(W, H) * 0.44);
+    const maxR = Math.max(minR + 20, Math.min(edgeR,
+      Math.min(cx, W - cx, cy - 16, H - cy - 16)));
     stage.rings = [minR, minR + (maxR - minR) * 0.5, maxR];
     const golden = Math.PI * (3 - Math.sqrt(5));
     const nodes = rawNodes.map((n) => {
@@ -5920,9 +6145,9 @@
       const ring = targetR < minR + (maxR - minR) * 0.25 ? 0
         : targetR < minR + (maxR - minR) * 0.75 ? 1 : 2;
       const degree = Math.max(1, stageNum(n.degree, deg[n.id] || 1));
+      const hue = stageHue(n.type || n.id);
       return {
-        id: n.id, type: n.type || '', degree,
-        hue: stageHue(n.type || n.id),
+        id: n.id, type: n.type || '', degree, hue,
         phase: old && Number.isFinite(old.phase) ? old.phase : Math.random() * Math.PI * 2,
         r: 1.6 + Math.min(4.4, Math.sqrt(degree) * 1.2),
         angle: old && Number.isFinite(old.angle) ? old.angle : golden * i,
@@ -5934,6 +6159,10 @@
         age: old ? 1 : 0,
         energy: 0,
         activation: stageClamp(stageNum(n.activation, 0), 0, 1),
+        // Цвета считаем один раз: в кадре меняется только прозрачность.
+        fillBase: 'hsla(' + hue + ', 58%, 66%, 1)',
+        fillHot: 'hsla(' + hue + ', 88%, 80%, 1)',
+        strokeHot: 'hsla(' + hue + ', 88%, 78%, 1)',
       };
     });
     const byId = {};
@@ -5943,11 +6172,14 @@
     for (const e of rawEdges) {
       const a = byId[e.source], b = byId[e.target];
       if (!a || !b) continue;
+      const hue = (a.hue + b.hue) / 2;
       const edge = {
-        id: e.id, a, b, label: e.label || '', hue: (a.hue + b.hue) / 2,
+        id: e.id, a, b, label: e.label || '', hue,
         weight: stageClamp(stageNum(e.weight, 0), 0, 1),
         confidence: stageClamp(stageNum(e.confidence, 0), 0, 1),
         activation: stageClamp(stageNum(e.activation, 0), 0, 1),
+        strokeBase: 'hsla(' + hue.toFixed(0) + ', 50%, 64%, 1)',
+        strokeHot: 'hsla(' + hue.toFixed(0) + ', 82%, 76%, 1)',
       };
       edges.push(edge);
       edgeById.set(edge.id, edge);
@@ -6016,25 +6248,76 @@
     finally { stage.loading = false; }
   }
 
+  function stageSprite(hue) {
+    // Спрайт свечения кэшируется по оттенку: пульс рисуется drawImage,
+    // а не новым radialGradient на каждом кадре.
+    const bucket = Math.round(hue / 12) * 12;
+    const key = ((bucket % 360) + 360) % 360;
+    let sprite = stage.sprites.get(key);
+    if (sprite) return sprite;
+    sprite = document.createElement('canvas');
+    sprite.width = 32;
+    sprite.height = 32;
+    const g = sprite.getContext('2d');
+    const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+    grad.addColorStop(0, 'hsla(' + key + ', 95%, 90%, 1)');
+    grad.addColorStop(0.45, 'hsla(' + key + ', 92%, 78%, 0.55)');
+    grad.addColorStop(1, 'hsla(' + key + ', 90%, 70%, 0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 32, 32);
+    stage.sprites.set(key, sprite);
+    return sprite;
+  }
+
+  function stageAccent(alpha, light) {
+    return 'hsla(' + stage.hue.toFixed(0) + ', 84%, ' + (light || 74) + '%, ' +
+      stageClamp(alpha, 0, 1).toFixed(3) + ')';
+  }
+
   function stageStep() {
     if (!stage.on) return;
     const ctx = stage.ctx;
     if (!ctx || !stage.W || !stage.H) { stage.raf = requestAnimationFrame(stageStep); return; }
     const { W, H, dpr, nodes, edges } = stage;
-    stage.frame++;
     const now = performance.now();
-    const speaking = !!(ttsLive || speakingBtn);
+    // Адаптивное качество: если кадры тяжёлые, убираем частицы и свечение,
+    // но не трогаем саму сцену. Это важнее, чем стабильные 60 fps на слабом GPU.
+    const dt = stage.lastFrame ? Math.min(80, now - stage.lastFrame) : 16.7;
+    stage.lastFrame = now;
+    stage.frame++;
+    const avg = stage.avgFrame ? stage.avgFrame * 0.9 + dt * 0.1 : dt;
+    stage.avgFrame = avg;
+    if (avg > 26) stage.quality = Math.max(0.55, stage.quality - 0.02);
+    else if (avg < 18) stage.quality = Math.min(1, stage.quality + 0.01);
+
+    const speaking = ttsBusy();
     const thinking = busy && !speaking;
     const listening = voiceMode.on && !speaking && !thinking;
-    const cx = W / 2, cy = H * 0.45;
+    const mode = listening ? 'listening' : thinking ? 'thinking' : speaking ? 'speaking' : 'idle';
+    stage.mode = mode;
+    const targetHue = mode === 'listening' ? 196 : mode === 'thinking' ? 266
+      : mode === 'speaking' ? 28 : 215;
+    const dh = ((targetHue - stage.hue + 540) % 360) - 180;
+    stage.hue = (stage.hue + dh * 0.06 + 360) % 360;
+
+    const cx = stage.cx || W / 2;
+    const cy = stage.cy || H * 0.45;
+    const coreR = Math.max(28, stage.coreR || Math.min(W, H) * 0.12);
 
     // --- уровень микрофона и энергия сцены ---
     // В браузерном STT уровня нет, поэтому сцена опирается на состояние разговора.
     const micLevel = stageClamp((voiceMode.level || 0) * 6, 0, 1);
-    stage.level += (micLevel - stage.level) * 0.25;
+    // Быстрая атака, мягкий спад: волна реагирует на голос, но не дёргается.
+    stage.level += (micLevel - stage.level) * (micLevel > stage.level ? 0.35 : 0.08);
     const baseEnergy = listening ? 0.30 : thinking ? 0.45 : speaking ? 0.60 : 0.14;
-    const targetEnergy = Math.max(baseEnergy, stage.level);
-    stage.energy += (targetEnergy - stage.energy) * 0.06;
+    const breath = 0.035 * (0.5 + 0.5 * Math.sin(now * 0.0009));
+    const targetEnergy = Math.max(baseEnergy + breath, stage.level * 1.15);
+    stage.energy += (targetEnergy - stage.energy) * 0.075;
+
+    // история уровня для кольцевой волны вокруг ядра
+    if (!stage.levels.length) stage.levels = new Array(96).fill(0);
+    stage.levels[stage.levelHead] = stage.level;
+    stage.levelHead = (stage.levelHead + 1) % stage.levels.length;
 
     // --- сонар: одно кольцо расходится от ядра и подсвечивает нейроны на пути ---
     const sonarEvery = speaking ? 1500 : thinking ? 1900 : listening ? 2600 : 4200;
@@ -6076,7 +6359,8 @@
     }
 
     // --- орбиты: медленное движение, радиус плавно следует за данными ---
-    const speedUp = 1 + stage.energy * 0.8 + (waveOn ? 0.5 : 0);
+    const motion = stage.reduceMotion ? 0.25 : 1;
+    const speedUp = motion * (1 + stage.energy * 0.8 + (waveOn ? 0.5 : 0));
     for (const n of nodes) {
       n.angle += n.speed * speedUp;
       n.orbitR += (n.targetR - n.orbitR) * 0.035;
@@ -6087,7 +6371,7 @@
         if (d < 46) boost = Math.max(boost, s.a * (1 - d / 46));
       }
       n.energy = boost;
-      const wob = Math.sin(stage.frame * 0.012 + n.phase) * (1 + stage.energy * 1.6);
+      const wob = Math.sin(stage.frame * 0.012 + n.phase) * motion * (1 + stage.energy * 1.6);
       n.x = cx + Math.cos(n.angle) * (n.orbitR + wob);
       n.y = cy + Math.sin(n.angle) * (n.orbitR + wob);
     }
@@ -6104,11 +6388,30 @@
     // чистая перерисовка: без накопленного следа и лишнего шума
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // --- частицы глубины: медленный дрейф, ярче при голосе ---
+    if (stage.quality > 0.55) {
+      ctx.save();
+      ctx.fillStyle = '#d7e6ff';
+      for (const p of stage.particles) {
+        const t = stage.reduceMotion ? p.phase : now * p.drift;
+        const x = (p.x * W + Math.sin(t + p.phase) * 26 * p.z + W) % W;
+        const y = (p.y * H + Math.cos(t * 0.8 + p.phase) * 20 * p.z + H) % H;
+        const twinkle = stage.reduceMotion ? 0.7 : 0.5 + 0.5 * Math.sin(now * 0.0012 + p.phase);
+        ctx.globalAlpha = (0.03 + 0.11 * p.z * twinkle) * (0.45 + stage.energy);
+        ctx.beginPath();
+        ctx.arc(x, y, 0.6 + p.z * 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
 
     // кольца-ориентиры и расходящийся сонар
     ctx.save();
     ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(166, 191, 224, 0.05)';
+    ctx.strokeStyle = stageAccent(0.05, 72);
     ctx.setLineDash([2, 14]);
     ctx.lineDashOffset = -stage.frame * 0.12;
     for (const r of stage.rings || []) {
@@ -6117,9 +6420,64 @@
     ctx.setLineDash([]);
     for (const s of sonar) {
       if (s.a <= 0.01) continue;
-      ctx.strokeStyle = 'rgba(166, 191, 224, ' + (s.a * 0.16).toFixed(3) + ')';
+      if (stage.quality > 0.6) {
+        const band = Math.max(6, maxR * 0.02);
+        const g = ctx.createRadialGradient(cx, cy, Math.max(0, s.r - band),
+          cx, cy, s.r + band);
+        g.addColorStop(0, stageAccent(0, 74));
+        g.addColorStop(0.5, stageAccent(s.a * 0.26, 76));
+        g.addColorStop(1, stageAccent(0, 74));
+        ctx.strokeStyle = g;
+        ctx.lineWidth = band * 1.4;
+      } else {
+        ctx.strokeStyle = stageAccent(s.a * 0.16, 74);
+        ctx.lineWidth = 1;
+      }
       ctx.beginPath(); ctx.arc(cx, cy, s.r, 0, Math.PI * 2); ctx.stroke();
     }
+    ctx.restore();
+
+    // --- аура ядра и кольцевая волна голоса ---
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const haloR = Math.max(coreR * 1.6, (stage.rings[0] || coreR * 3) * 1.08);
+    const halo = ctx.createRadialGradient(cx, cy, coreR * 0.35, cx, cy, haloR);
+    halo.addColorStop(0, stageAccent(0.16 + stage.energy * 0.22, 76));
+    halo.addColorStop(0.55, stageAccent(0.06 + stage.energy * 0.10, 70));
+    halo.addColorStop(1, stageAccent(0, 68));
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(cx, cy, haloR, 0, Math.PI * 2); ctx.fill();
+
+    // Волна повторяет историю громкости: замкнутая «дорожка» вокруг шара.
+    // Во время речи добавляем мягкую пульсацию, чтобы волна жила и в наушниках,
+    // когда микрофон не слышит собственные динамики.
+    const waveR = coreR * 1.12;
+    const speechPulse = speaking
+      ? 0.06 + 0.10 * Math.abs(Math.sin(now * 0.012)) * (0.65 + 0.35 * Math.sin(now * 0.005))
+      : 0;
+    const waveAmp = coreR * (0.30 + stage.energy * 0.22 + speechPulse);
+    const levels = stage.levels;
+    const head = stage.levelHead;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(now * 0.00012 * motion);
+    ctx.beginPath();
+    for (let i = 0; i < levels.length; i++) {
+      const v = levels[(head + i) % levels.length] || 0;
+      const a = (i / levels.length) * Math.PI * 2;
+      const ripple = Math.sin(now * 0.002 + i * 0.55) * motion * (0.6 + stage.energy * 1.8);
+      const r = waveR + v * waveAmp + ripple;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = stageAccent(0.32 + stage.level * 0.5, 78);
+    ctx.lineWidth = 1.1 + stage.level * 1.8;
+    ctx.shadowColor = stageAccent(0.65, 74);
+    ctx.shadowBlur = (10 + stage.level * 22) * stage.quality;
+    ctx.stroke();
+    ctx.restore();
     ctx.restore();
 
     // связи: тихие по весу, яркие только там, где идёт мысль или сонар
@@ -6133,8 +6491,8 @@
       if (act > 0.2) hotEdges.push({ e, act });
       const ctrl = stageEdgeCtrl(e, cx, cy);
       const hot = act > 0.05;
-      ctx.strokeStyle = 'hsla(' + e.hue.toFixed(0) + ', ' + (hot ? 80 : 50) + '%, ' +
-        (hot ? 76 : 64) + '%, ' + (0.02 + w * 0.06 + act * 0.5).toFixed(3) + ')';
+      ctx.strokeStyle = hot ? e.strokeHot : e.strokeBase;
+      ctx.globalAlpha = 0.02 + w * 0.06 + act * 0.5;
       ctx.lineWidth = 0.35 + w * 0.7 + act * 1.8;
       if (act > 0.15) {
         ctx.setLineDash([3, 7]);
@@ -6146,7 +6504,18 @@
       ctx.moveTo(e.a.x, e.a.y);
       ctx.quadraticCurveTo(ctrl.x, ctrl.y, e.b.x, e.b.y);
       ctx.stroke();
+      // мягкое свечение поверх самой горячей связи: глубина без лишних точек
+      if (act > 0.35 && stage.quality > 0.6) {
+        ctx.setLineDash([]);
+        ctx.globalAlpha = act * 0.14;
+        ctx.lineWidth = 3 + act * 4;
+        ctx.beginPath();
+        ctx.moveTo(e.a.x, e.a.y);
+        ctx.quadraticCurveTo(ctrl.x, ctrl.y, e.b.x, e.b.y);
+        ctx.stroke();
+      }
     }
+    ctx.globalAlpha = 1;
     ctx.setLineDash([]);
 
     // импульсы: только по реально активным связям, редкие и короткие
@@ -6156,18 +6525,38 @@
         strength: Math.min(1, 0.45 + pick.act) });
     }
     stage.pulses = stage.pulses.filter((p) => now - p.t0 < p.dur);
-    for (const p of stage.pulses) {
-      const t = (now - p.t0) / p.dur;
-      const k = t * t * (3 - 2 * t);
-      const ctrl = stageEdgeCtrl(p.e, cx, cy);
-      const mt = 1 - k;
-      const x = mt * mt * p.e.a.x + 2 * mt * k * ctrl.x + k * k * p.e.b.x;
-      const y = mt * mt * p.e.a.y + 2 * mt * k * ctrl.y + k * k * p.e.b.y;
-      const g = ctx.createRadialGradient(x, y, 0, x, y, 6);
-      g.addColorStop(0, 'hsla(' + p.e.hue.toFixed(0) + ', 90%, 84%, ' + (0.4 + 0.45 * p.strength).toFixed(2) + ')');
-      g.addColorStop(1, 'hsla(' + p.e.hue.toFixed(0) + ', 90%, 72%, 0)');
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill();
+    if (stage.pulses.length) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (const p of stage.pulses) {
+        const t = (now - p.t0) / p.dur;
+        const k = t * t * (3 - 2 * t);
+        const ctrl = stageEdgeCtrl(p.e, cx, cy);
+        const mt = 1 - k;
+        const x = mt * mt * p.e.a.x + 2 * mt * k * ctrl.x + k * k * p.e.b.x;
+        const y = mt * mt * p.e.a.y + 2 * mt * k * ctrl.y + k * k * p.e.b.y;
+        const size = 14 + p.strength * 10;
+        ctx.globalAlpha = 0.35 + 0.5 * p.strength;
+        ctx.drawImage(stageSprite(p.e.hue), x - size / 2, y - size / 2, size, size);
+      }
+      ctx.restore();
+    }
+
+    // «мышление»: три медленных дуги вокруг ядра, без текста и суеты
+    if (mode === 'thinking' && stage.quality > 0.55) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(now * 0.0004 * motion);
+      for (let arm = 0; arm < 3; arm++) {
+        const r = waveR + 12 + arm * 9;
+        const start = arm * 2.1;
+        ctx.strokeStyle = stageAccent(0.10 + arm * 0.03, 80);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, start, start + 1.15);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     // нейроны: мягкое свечение без подписей и лишних обводок
@@ -6175,34 +6564,58 @@
       const act = Math.max(nodeAct.get(n.id) || 0, n.activation * (0.3 + stage.energy * 0.4), n.energy * 0.8);
       const glow = 0.5 + 0.5 * Math.sin(stage.frame * 0.03 + n.phase);
       const alpha = Math.min(1, (0.26 + 0.18 * glow) * n.age + act * 0.6);
-      ctx.fillStyle = 'hsla(' + n.hue + ', ' + (act > 0.05 ? 82 : 58) + '%, ' +
-        (62 + glow * 8 + act * 10).toFixed(0) + '%, ' + alpha.toFixed(3) + ')';
       const rr = (n.r + glow * 0.5) * (1 + act * 0.5 + stage.energy * 0.08);
+      if (act > 0.35 && stage.quality > 0.55) {
+        const size = rr * 6;
+        ctx.globalAlpha = Math.min(0.55, act * 0.45) * n.age;
+        ctx.drawImage(stageSprite(n.hue), n.x - size / 2, n.y - size / 2, size, size);
+      }
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = act > 0.25 ? n.fillHot : n.fillBase;
       ctx.beginPath(); ctx.arc(n.x, n.y, rr, 0, Math.PI * 2); ctx.fill();
       if (act > 0.3) {
-        ctx.strokeStyle = 'hsla(' + n.hue + ', 85%, 78%, ' + (0.12 + act * 0.35).toFixed(2) + ')';
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = n.strokeHot;
+        ctx.globalAlpha = 0.12 + act * 0.35;
         ctx.lineWidth = 0.8;
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4 + act * 4, 0, Math.PI * 2); ctx.stroke();
       }
     }
+    ctx.globalAlpha = 1;
 
-    // ядро дышит вместе со сценой, полоса показывает уровень микрофона
-    if (els.voiceStage) {
-      els.voiceStage.style.setProperty('--level', stage.level.toFixed(3));
-      els.voiceStage.style.setProperty('--energy', stage.energy.toFixed(3));
+    // ядро дышит вместе со сценой, полоса показывает уровень микрофона.
+    // DOM обновляем реже кадра: setProperty каждый кадр — лишний пересчёт стилей.
+    if (els.voiceStage && stage.frame % 3 === 0) {
+      const lv = Math.round(stage.level * 100) / 100;
+      const en = Math.round(stage.energy * 100) / 100;
+      if (lv !== stage.lastCssLevel) {
+        els.voiceStage.style.setProperty('--level', lv.toFixed(2));
+        stage.lastCssLevel = lv;
+      }
+      if (en !== stage.lastCssEnergy) {
+        els.voiceStage.style.setProperty('--energy', en.toFixed(2));
+        stage.lastCssEnergy = en;
+      }
     }
-    if (els.stageMeterFill) els.stageMeterFill.style.width = Math.round(stage.level * 100) + '%';
+    if (els.stageMeterFill && stage.frame % 3 === 0) {
+      const meter = Math.round(stage.level * 100);
+      if (meter !== stage.lastMeter) {
+        els.stageMeterFill.style.width = meter + '%';
+        stage.lastMeter = meter;
+      }
+    }
 
-    const heard = els.input ? els.input.value.trim() : '';
-    if (heard !== stage.heard) stageSetHeard(heard);
+    if (stage.frame % 6 === 0) {
+      const heard = els.input ? els.input.value.trim() : '';
+      if (heard !== stage.heard) stageSetHeard(heard);
+    }
     const base = listening ? 'слушаю' : thinking ? 'думаю' : speaking ? 'говорю'
       : voiceMode.on ? 'пауза' : 'голосовой контур';
     if (base !== stage.label) {
       stage.label = base;
-      stageSetState(base, listening ? 'listening'
-        : thinking ? 'thinking' : speaking ? 'speaking' : '');
+      stageSetState(base, mode === 'idle' ? '' : mode);
     }
-    if (els.stageMicBtn) {
+    if (els.stageMicBtn && stage.frame % 30 === 0) {
       const on = voiceMode.on ? 'true' : 'false';
       if (els.stageMicBtn.getAttribute('aria-pressed') !== on) {
         els.stageMicBtn.setAttribute('aria-pressed', on);
@@ -6221,10 +6634,21 @@
     stage.on = true;
     stage.lastLoad = 0;
     stage.lastSonar = 0;
+    stage.lastFrame = 0;
     stage.frame = 0;
+    stage.quality = 1;
+    stage.avgFrame = 0;
+    stage.levels = [];
+    stage.levelHead = 0;
+    stage.mode = '';
+    stage.lastCssLevel = -1;
+    stage.lastCssEnergy = -1;
+    stage.lastMeter = -1;
+    stage.reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     els.voiceStage.hidden = false;
     document.body.classList.add('stage-open');
     stageResize();
+    stageSeedParticles();
     stageLoadGraph(true);
     clearInterval(stage.loadTimer);
     stage.loadTimer = setInterval(() => {
@@ -6236,6 +6660,10 @@
     const lastBot = [...list].reverse().find((m) => m.role === 'assistant' && m.text);
     stageSetReply(lastBot ? lastBot.text : '');
     if (!voiceMode.on) voiceToggle();
+    else {
+      loadTtsStatus(false, true);          // сцена уже открыта — прогреваем TTS
+      if (!voiceMode.sttServer) voiceMicStart(true);
+    }
   }
 
   function closeStage() {
@@ -6246,8 +6674,12 @@
     stage.activeEdge.clear();
     stage.pulses = [];
     stage.sonar = [];
+    stage.levels = [];
+    stage.levelHead = 0;
+    stage.particles = [];
     stage.level = 0;
     stage.energy = 0;
+    stage.lastFrame = 0;
     stage.label = '';
     if (els.voiceStage) els.voiceStage.hidden = true;
     document.body.classList.remove('stage-open');
@@ -6276,9 +6708,19 @@
       cancelAnimationFrame(stage.raf);
       stage.raf = 0;
     } else if (!stage.raf) {
+      stage.lastFrame = 0;              // не считаем огромный dt после паузы
       stage.raf = requestAnimationFrame(stageStep);
     }
   });
+  if (window.matchMedia) {
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onMotion = () => {
+      stage.reduceMotion = !!motionQuery.matches;
+      if (stage.on) stageSeedParticles();
+    };
+    if (motionQuery.addEventListener) motionQuery.addEventListener('change', onMotion);
+    else if (motionQuery.addListener) motionQuery.addListener(onMotion);
+  }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && stage.on && !(els.voiceDialog && els.voiceDialog.open)) closeStage();
   });

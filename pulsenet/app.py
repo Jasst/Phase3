@@ -94,8 +94,10 @@ ASSISTANT_PERSONA = (
 # Голосовой ход: ответ читают вслух. Инструменты остаются доступными, но итог
 # короткий: длинный markdown-ответ бесполезен в озвучке и долго генерируется.
 VOICE_MODE_RULES = (
-    "Сейчас голосовой диалог: ответ будет прочитан вслух. Отвечай коротко и естественно — "
-    "1–3 предложения простой речью, без markdown, списков, таблиц, кода и ссылок. "
+    "Сейчас голосовой диалог: ответ будет прочитан вслух. Говори как в живом разговоре — "
+    "короткими фразами, с естественными паузами, без канцелярита. Достаточно 1–3 предложений "
+    "простой речью: без markdown, списков, таблиц, кода и ссылок. Не начинай каждый ответ "
+    "с вводных вроде «Конечно» или «Конечно же»; сразу переходи к сути. "
     "Инструменты (поиск в интернете, память, файлы) по-прежнему доступны: если нужны свежие "
     "данные, сначала вызови их, затем дай короткий итог. Главное называй сразу, детали "
     "опускай, уточнение предлагай одной фразой."
@@ -1138,18 +1140,19 @@ class App:
         return self._chains.for_uid(key).to_dict()
 
     def _run_subagent(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
-                      on_delta, cancelled, origin: str = "") -> Outcome:
+                      on_delta, cancelled, origin: str = "", reasoning_effort=None) -> Outcome:
         """Субагент: отдельный короткий цикл с тем же LLM. Его вызовы видны в трассе (поле sub).
         Ошибка модели или инструмента не роняет родительский ход: возвращается как результат."""
         try:
-            return self._run_subagent_impl(task, tools, names, requested, on_delta, cancelled, origin)
+            return self._run_subagent_impl(task, tools, names, requested, on_delta, cancelled, origin,
+                                           reasoning_effort=reasoning_effort)
         except Exception as exc:                  # noqa: BLE001
             self.log_error("субагент", exc)
             return Outcome(False, f"Субагент не выполнил задачу: {exc}. Сделай это сам или ответь по имеющемуся.",
                            label=f"Субагент: «{_preview(task, 60)}»", detail="ошибка")
 
     def _run_subagent_impl(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
-                           on_delta, cancelled, origin: str = "") -> Outcome:
+                           on_delta, cancelled, origin: str = "", reasoning_effort=None) -> Outcome:
         allowed = [n for n in names if n not in SUBAGENT_DENY]
         if requested:
             allowed = [n for n in allowed if n in requested] or allowed
@@ -1165,6 +1168,8 @@ class App:
         has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sp.values())
         stream_kwargs = ({"max_tokens": lim["agent_max_tokens"]}
                          if has_kwargs or "max_tokens" in sp else {})
+        if reasoning_effort and (has_kwargs or "reasoning_effort" in sp):
+            stream_kwargs["reasoning_effort"] = reasoning_effort
         specs = tools.specs(allowed)
         if lim["native_max"]:
             native_names = allowed[:lim["native_max"]]
@@ -1622,7 +1627,7 @@ class App:
 
     def chat(self, message: str, chat_id: str, on_delta: Callable[[str, object], None],
              cancelled: Optional[Callable[[], bool]] = None, web: bool = False, model: str = "",
-             uid: Optional[str] = None, voice: bool = False) -> str:
+             uid: Optional[str] = None, voice: bool = False, voice_mode: bool = False) -> str:
         """Ход чата. Пока он идёт, индексация ждёт: модель занята ответом."""
         self._limbic_user(uid, message)
         with self._busy_cv:
@@ -1632,7 +1637,8 @@ class App:
             token_reset = self._mcp.set_token(self._mcp_token_for_uid(uid))
             try:
                 return self._chat_impl(message, chat_id, on_delta, cancelled=cancelled, web=web,
-                                       model=model, uid=uid, stop_epoch=stop_epoch, voice=voice)
+                                       model=model, uid=uid, stop_epoch=stop_epoch, voice=voice,
+                                       voice_mode=voice_mode)
             finally:
                 self._mcp.reset_token(token_reset)
         finally:
@@ -1642,7 +1648,8 @@ class App:
 
     def _chat_impl(self, message: str, chat_id: str, on_delta: Callable[[str, object], None],
                    cancelled: Optional[Callable[[], bool]] = None, web: bool = False, model: str = "",
-                   uid: Optional[str] = None, stop_epoch: int = 0, voice: bool = False) -> str:
+                   uid: Optional[str] = None, stop_epoch: int = 0, voice: bool = False,
+                   voice_mode: bool = False) -> str:
         """Ход чата с инструментами.
 
         on_delta(kind, payload):
@@ -1730,7 +1737,8 @@ class App:
         # Подключаем до available(): иначе инструмент subagent не попадёт в каталог.
         names = tools.available(web=web, memory=self.memory_enabled)
         tools.set_subagent(lambda task, requested: self._run_subagent(
-            task, tools, names, requested, on_delta, is_cancelled, origin=message))
+            task, tools, names, requested, on_delta, is_cancelled, origin=message,
+            reasoning_effort="none" if voice or voice_mode else None))
         names = tools.available(web=web, memory=self.memory_enabled)
         specs = tools.specs(names)
         if resume_plan and tools.todos:           # интерфейс сразу видит восстановленный план
@@ -1906,6 +1914,8 @@ class App:
                     kwargs = {"cancelled": is_cancelled}
                     if supported("max_tokens"):
                         kwargs["max_tokens"] = gen_tokens
+                    if (voice or voice_mode) and supported("reasoning_effort"):
+                        kwargs["reasoning_effort"] = "none"
                     if tool_list and supported("tools"):
                         kwargs["tools"] = tool_list
                     self.backend.stream(rel, msgs, sink, **kwargs)

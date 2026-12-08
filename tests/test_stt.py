@@ -51,6 +51,10 @@ def test_transcribe_with_fake_engine():
     class Model:
         def transcribe(self, pcm, **kw):
             assert kw["language"] == "ru"
+            # Скорость важнее красоты: один луч, VAD и без таймстемпов.
+            assert kw["beam_size"] == 1 and kw["vad_filter"] is True
+            assert kw["condition_on_previous_text"] is False
+            assert kw["without_timestamps"] is True and kw["temperature"] == 0.0
             return [Seg()], None
 
     stt._model = Model()

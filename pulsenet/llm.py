@@ -119,11 +119,13 @@ class OpenAICompat:
     name = ""
 
     def stream(self, model, messages, on_delta, cancelled, temperature=0.7, max_tokens=1024,
-               tools=None):
+               tools=None, reasoning_effort=None):
         """on_delta(kind, payload): 'token'/'reasoning' — текст, 'native_tool_calls' — список вызовов.
 
         tools — схемы в формате OpenAI. Если сервер не поддерживает function calling
         (400/404/422), запрос повторяется без tools: чат продолжает на <tool_call>.
+        reasoning_effort — необязательный уровень рассуждений; ``"none"`` отключает его,
+        если сервер поддерживает этот параметр. Без значения поле не отправляется.
         """
         # Флаг отражает ТОЛЬКО последний запрос. Иначе после одного отката он оставался
         # true навсегда и заставлял следующий ход зря переключаться на текстовый протокол.
@@ -133,6 +135,8 @@ class OpenAICompat:
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
         req = urllib.request.Request(self.base_url + "/chat/completions",
                                      data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"}, method="POST")
@@ -140,13 +144,22 @@ class OpenAICompat:
             resp = urllib.request.urlopen(req, timeout=600)
         except urllib.error.HTTPError as exc:        # сервер ответил, но с ошибкой
             detail = _error_detail(exc)
-            # Переполнение контекста — не «нет tools»: откат скрыл бы настоящую причину.
-            # Остальные коды означают, что сервер не принял unfamiliar поля запроса.
-            if exc.code in (400, 404, 422) and tools and not _is_overflow(detail):
+            rejected_optional = exc.code in (400, 404, 422) and not _is_overflow(detail)
+            if rejected_optional and reasoning_effort:
+                # LM Studio поддерживает reasoning_effort, но не во всех версиях/моделях.
+                # Не ломаем голос из-за необязательного ускорения: повторяем без поля,
+                # сохраняя tools. Если сервер отверг tools, следующий откат снимет их.
+                return self.stream(model, messages, on_delta, cancelled,
+                                   temperature, max_tokens, tools=tools,
+                                   reasoning_effort=None)
+            if rejected_optional and tools:
+                # Переполнение контекста — не «нет tools»: откат скрыл бы настоящую причину.
+                # Остальные коды означают, что сервер не принял необязательные поля запроса.
                 # Флаг вместо on_delta: слушатель ждёт только токены и native_tool_calls.
                 try:
                     return self.stream(model, messages, on_delta, cancelled,
-                                       temperature, max_tokens, tools=None)
+                                       temperature, max_tokens, tools=None,
+                                       reasoning_effort=None)
                 finally:
                     # Вложенный вызов сбросил флаг в начале stream() — восстанавливаем.
                     self.last_native_unsupported = True

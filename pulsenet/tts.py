@@ -19,13 +19,17 @@ import re
 import threading
 import urllib.request
 import wave
-from typing import List
+from collections import OrderedDict
+from typing import List, Optional
 
 import numpy as np
 
 SAMPLE_RATE = 48000
 SPEAKERS_RU = ("aidar", "baya", "kseniya", "xenia", "eugene")
 DEFAULT_SPEAKER = "xenia"
+# Silero v5 звучит заметно живее v4 (ударения в омографах, больше данных),
+# поэтому при пустом SILERO_MODEL_PATH сначала ищем v5, затем v4.
+SILERO_MODEL_NAMES = ("v5_ru.pt", "v4_ru.pt")
 # Подписи и короткие фразы для прослушивания в выпадающем списке голосов.
 VOICE_INFO = {
     "aidar": {"label": "Айдар", "description": "низкий мужской",
@@ -104,12 +108,121 @@ _TOOL_BLOCK = re.compile(r"<(tool_call|tool_result)\b[^>]*>.*?</\1>", re.S | re.
 _TOOL_TAG = re.compile(r"</?(?:tool_call|tool_result|tool|function_call)\b[^>]*>", re.I)
 _OPEN_FENCE = re.compile(r"```.*$", re.S)
 _SOURCE_REF = re.compile(r"\[\d+\]")
+# Silero молча пропускает цифры. Нормализуем их в слова до отправки в модель.
+_NUMBER_RE = re.compile(
+    r"(?<![\d_])(?<![\d_][.,])[-+]?[0-9]+(?:[.,][0-9]+)?(?![\d_])(?!\.[0-9])"
+)
+_VERSION_RE = re.compile(r"(?<![\d_])[0-9]+(?:\.[0-9]+){2,}(?![\d_])")
+_TIME_RE = re.compile(r"(?<!\d)([0-9]{1,2}):([0-9]{2})(?!\d)")
+_DIGIT_WORDS_RU = ("ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять")
 # Знаки, которые Silero не произнесёт как слова.
 _SYMBOLS = (("%", " процентов"), ("₽", " рублей"), ("&", " и "), ("№", "номер "))
+# Пиктограммы и служебные стрелки вслух не нужны: они только сбивают интонацию.
+_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF"
+    "\u2190-\u21FF\u2B00-\u2BFF\uFE0F\u200D]+"
+)
+_BULLET = re.compile(r"^\s*[•·▪◦‣∙]\s*", re.M)
+# Частые сокращения: живая речь произносит их словами, а не буквами.
+_SPEECH_FIXES = (
+    (re.compile(r"\bт\.\s*д\.", re.I), "так далее"),
+    (re.compile(r"\bт\.\s*п\.", re.I), "тому подобное"),
+    (re.compile(r"\bт\.\s*е\.", re.I), "то есть"),
+    (re.compile(r"\bт\.\s*к\.", re.I), "так как"),
+    (re.compile(r"\bдр\.", re.I), "другие"),
+    (re.compile(r"\bим\.", re.I), "имени"),
+    (re.compile(r"\bул\.", re.I), "улица"),
+    (re.compile(r"\bруб\.", re.I), "рублей"),
+    (re.compile(r"\bкоп\.", re.I), "копеек"),
+    (re.compile(r"\bмлн\b", re.I), "миллионов"),
+    (re.compile(r"\bмлрд\b", re.I), "миллиардов"),
+    (re.compile(r"\bтыс\.", re.I), "тысяч"),
+    (re.compile(r"(\d{4})\s*г\.", re.I), r"\1 года"),
+    (re.compile(r"\bг\.\s*([А-ЯЁA-Z])"), r"город \1"),
+)
+# Паузы для естественной интонации: тире, двоеточие и точка с запятой
+# превращаются в запятые, а не читаются как знаки. Двоеточие между цифрами
+# (12:30) не трогаем — это время, а не пауза.
+_PAUSE_MARKS = re.compile(
+    r"\s*[—–]\s*|(?<=[^\s])\s*;\s*|(?<!\d)(?<!\d\s)\s*:\s*(?!\d)(?!\s*\d)")
+
+
+def _pause_repl(m) -> str:
+    """Тире и точка с запятой — пауза; двоеточие перед заглавной — конец фразы."""
+    if ":" in m.group(0):
+        tail = m.string[m.end():].lstrip()
+        if tail[:1].isupper():
+            return ". "
+    return ", "
+
+
+def _fallback_digit_words(text: str) -> str:
+    """Минимальный fallback без num2words: по крайней мере не теряем цифры."""
+    prefix = ""
+    if text[:1] in ("-", "+"):
+        prefix = "минус " if text[0] == "-" else "плюс "
+        text = text[1:]
+    return prefix + " ".join(_DIGIT_WORDS_RU[int(ch)] for ch in text if ch in "0123456789")
+
+
+def _number_to_words(raw: str) -> str:
+    """Число → русские слова; лидирующие нули читаем по цифрам (коды, номера)."""
+    prefix = ""
+    number = raw
+    if number[:1] in ("-", "+"):
+        prefix = "минус " if number[0] == "-" else "плюс "
+        number = number[1:]
+    if not number:
+        return raw
+
+    try:
+        from num2words import num2words
+    except ImportError:
+        return _fallback_digit_words(raw)
+
+    # 007, 0123 как номер/код: «ноль ноль семь», а не «семь».
+    # Обычные лидирующие нули целого числа не меняют его значение, но для произношения
+    # лучше сохранить написанные цифры. num2words применяем к обычным числам.
+    if number.startswith("0") and len(number) > 1 and number.isdigit():
+        return prefix + " ".join(_DIGIT_WORDS_RU[int(ch)] for ch in number)
+
+    try:
+        if "," in number or "." in number:
+            # num2words принимает Decimal, не теряем лишние знаки через float.
+            from decimal import Decimal
+            value = Decimal(number.replace(",", "."))
+            spoken = num2words(value, lang="ru")
+        else:
+            spoken = num2words(int(number), lang="ru")
+    except (ValueError, ArithmeticError):
+        return _fallback_digit_words(raw)
+    return prefix + str(spoken)
+
+
+def _version_to_words(m) -> str:
+    return " точка ".join(_number_to_words(part) for part in m.group(0).split("."))
+
+
+def _time_to_words(m) -> str:
+    hour = _number_to_words(str(int(m.group(1))))
+    minute = _number_to_words(m.group(2))
+    return hour + " " + minute
+
+
+def _expand_numbers(text: str) -> str:
+    """Разворачивает цифры в слова; цифры внутри уже удалённого кода/ссылок сюда не попадают."""
+    text = _TIME_RE.sub(_time_to_words, text)
+    text = _VERSION_RE.sub(_version_to_words, text)
+    return _NUMBER_RE.sub(lambda m: _number_to_words(m.group(0)), text)
 
 
 def clean_for_speech(text: str) -> str:
-    """Оставляет только текст, который осмысленно читать вслух."""
+    """Оставляет только текст, который осмысленно читать вслух.
+
+    Кроме разметки приводит текст к «речевой» форме: сокращения раскрываются,
+    тире и двоеточия становятся паузами, эмодзи убираются. Так синтезатор
+    читает фразу слитнее и с естественной интонацией.
+    """
     t = str(text or "")[:MAX_TEXT * 2]
     t = _CODE_BLOCK.sub(" ", t)
     # Оборванный стримом код и служебные теги инструментов вслух не читаются.
@@ -124,10 +237,27 @@ def clean_for_speech(text: str) -> str:
     t = _TOOL_NOTE.sub(" ", t)
     t = _TOOL_TAG.sub(" ", t)
     t = _SOURCE_REF.sub("", t)          # [1], [2] — номера источников
+    t = _EMOJI.sub(" ", t)
+    t = _BULLET.sub("", t)
+    for pattern, spoken in _SPEECH_FIXES:
+        t = pattern.sub(spoken, t)
     t = _MARKS.sub(" ", t)
+    # Время «9 : 00» и «12:30» читается слитно, без паузы посреди чисел.
+    t = re.sub(r"(?<=\d)\s*:\s*(?=\d)", ":", t)
+    t = _PAUSE_MARKS.sub(_pause_repl, t)
     for sym, spoken in _SYMBOLS:
         t = t.replace(sym, spoken)
-    t = re.sub(r"\s+", " ", t).strip()
+    # «...» синтезатор иногда читает как отдельные точки — используем многоточие.
+    t = t.replace("...", "…")
+    t = re.sub(r"\s+", " ", t)
+    # Пробелы перед знаками и двойные запятые после замены тире/двоеточий.
+    t = re.sub(r"\s+([,!.?…])", r"\1", t)
+    t = re.sub(r",\s*,+", ",", t)
+    t = re.sub(r"([,!.?…])(?=[А-Яа-яЁёA-Za-z])", r"\1 ", t)
+    t = t.strip(" ,")
+    # Завершённая интонация: синтезатор не «обрывает» последнюю фразу.
+    if t and t[-1] not in ".!?…":
+        t += "."
     return t[:MAX_TEXT]
 
 
@@ -184,6 +314,65 @@ def pcm_to_wav(samples, rate: int = SAMPLE_RATE) -> bytes:
     return buf.getvalue()
 
 
+def default_model_path(data_dir: str) -> str:
+    """Лучшая доступная модель Silero в каталоге данных.
+
+    v5_ru.pt звучит живее и умеет ударения в омографах; если её нет,
+    остаётся v4_ru.pt — прежнее поведение.
+    """
+    tts_dir = os.path.join(data_dir, "tts")
+    for name in SILERO_MODEL_NAMES:
+        path = os.path.join(tts_dir, name)
+        if os.path.isfile(path):
+            return path
+    return os.path.join(tts_dir, SILERO_MODEL_NAMES[-1])
+
+
+# ---------- кэш готовых фраз ----------
+
+class TTSCache:
+    """Небольшой LRU-кэш WAV для повторяющихся фраз.
+
+    В голосовом режиме часто звучат «Да.», «Готово.», «Слушаю.» и другие
+    короткие реплики. Синтез на CPU занимает заметное время, поэтому готовый
+    звук выгодно держать в памяти. Ограничение по размеру защищает от роста
+    памяти на длинных ответах.
+    """
+
+    def __init__(self, max_items: int = 64, max_bytes: int = 24 * 1024 * 1024):
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max(64 * 1024, int(max_bytes))
+        self._items: "OrderedDict[tuple, bytes]" = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> Optional[bytes]:
+        with self._lock:
+            data = self._items.get(key)
+            if data is None:
+                return None
+            self._items.move_to_end(key)
+            return data
+
+    def put(self, key: tuple, data: bytes) -> None:
+        if not data:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old)
+            self._items[key] = data
+            self._bytes += len(data)
+            while len(self._items) > self.max_items or self._bytes > self.max_bytes:
+                _, removed = self._items.popitem(last=False)
+                self._bytes -= len(removed)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+
 # ---------- Silero ----------
 
 class SileroTTS:
@@ -198,7 +387,7 @@ class SileroTTS:
         self.device = str(env.get("SILERO_DEVICE", "cpu")).strip() or "cpu"
         self.autodownload = str(env.get("SILERO_AUTODOWNLOAD", "0")).strip() == "1"
         self.model_path = (env.get("SILERO_MODEL_PATH") or "").strip() or \
-            os.path.join(data_dir, "tts", "v4_ru.pt")
+            default_model_path(data_dir)
         self._model = None
         self._homograph_support = None
         self._lock = threading.Lock()
@@ -218,6 +407,32 @@ class SileroTTS:
     def reset_error(self) -> None:
         """Сбросить старую ошибку: зависимость или модель могли починить без перезапуска сервера."""
         self.error = ""
+
+    def warmup(self) -> bool:
+        """Загрузить модель заранее, чтобы первая фраза не ждала веса.
+
+        Возвращает True, если загрузка запущена или модель уже готова.
+        """
+        if self.ready:
+            return True
+        if not self.enabled:
+            return False
+        if not (os.path.isfile(self.model_path) or self.autodownload):
+            return False
+        if getattr(self, "_warm_thread", None) and self._warm_thread.is_alive():
+            return True
+
+        def run() -> None:
+            try:
+                self.load()
+            except TTSError:
+                pass                       # причина уже в self.error
+            except Exception as exc:       # прогревание не должно ронять поток
+                self.error = "не удалось загрузить Silero: " + str(exc)
+
+        self._warm_thread = threading.Thread(target=run, name="tts-warmup", daemon=True)
+        self._warm_thread.start()
+        return True
 
     def status(self) -> dict:
         model_exists = os.path.isfile(self.model_path)
@@ -283,7 +498,7 @@ class SileroTTS:
 
     def synth(self, text: str, speaker: str | None = None) -> bytes:
         """WAV для одной фразы. Голос можно передать в запросе — он не меняет общий self.speaker."""
-        clean = clean_for_speech(text)
+        clean = _expand_numbers(clean_for_speech(text))
         if not clean:
             raise TTSError("нечего озвучивать")
         voice = normalize_speaker(speaker, self.speaker)  # неизвестный голос → ValueError → 400

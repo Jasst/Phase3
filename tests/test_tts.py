@@ -14,7 +14,7 @@ import pytest
 
 from pulsenet.app import App
 from pulsenet.server import make_server
-from pulsenet.tts import (SPEAKERS_RU, TTSError, SileroTTS, clean_for_speech, pcm_to_wav,
+from pulsenet.tts import (SPEAKERS_RU, TTSError, SileroTTS, _expand_numbers, clean_for_speech, pcm_to_wav,
                           split_segments)
 
 
@@ -32,6 +32,28 @@ def test_markdown_marks_and_tool_trace_removed():
     out = clean_for_speech("## Итог\n**важно** и _курсив_ [инструменты: skill_read✓] (model_done)")
     assert "#" not in out and "*" not in out and "инструменты" not in out
     assert "Итог" in out and "важно" in out
+
+
+def test_numbers_are_expanded_to_russian_words():
+    out = _expand_numbers(clean_for_speech("Вам 123 рубля. Код 007, температура -5, скидка 50%."))
+    assert not any(ch.isdigit() for ch in out)
+    assert "сто двадцать три" in out
+    assert "ноль ноль семь" in out
+    assert "минус пять" in out
+    assert "пятьдесят процентов" in out
+
+
+def test_decimal_version_and_leading_zero_numbers_are_not_dropped():
+    out = _expand_numbers(clean_for_speech("Версия 1.2.3, значение 1,5, номер 0123."))
+    assert not any(ch.isdigit() for ch in out)
+    assert "один точка два точка три" in out
+    assert "одна целая пять десятых" in out
+    assert "ноль один два три" in out
+
+
+def test_source_reference_numbers_are_removed_not_read_as_content():
+    out = _expand_numbers(clean_for_speech("Источник [1].")).lower()
+    assert "ноль" not in out and "один" not in out
 
 
 def test_unclosed_code_and_tool_tags_are_not_spoken():
@@ -123,6 +145,14 @@ def test_synth_returns_wav_and_uses_speaker_and_rate(tmp_path):
     text, speaker, rate = tts._model.calls[0]
     assert speaker == "baya" and rate == 48000
     assert "код" in text and "**" not in text
+
+
+def test_silero_receives_numbers_as_words(tmp_path):
+    tts = _stub_tts(tmp_path)
+    tts.synth("Вам 123 рубля.")
+    text = tts._model.calls[0][0]
+    assert "123" not in text
+    assert "сто двадцать три" in text
 
 
 def test_synth_uses_requested_voice_without_changing_default(tmp_path):
@@ -267,6 +297,17 @@ def test_speak_route_accepts_voice_and_rejects_unknown(server):
     assert status == 400 and "неизвестный голос" in json.loads(data).get("error", "")
 
 
+def test_speak_route_caches_repeated_phrase(server):
+    port, app = server
+    text = "Повторная фраза для проверки кэша."
+    before = len(app.tts._model.calls)
+    for _ in range(2):
+        status, ctype, data = _req(port, "POST", "/api/tts", {"text": text})
+        assert status == 200 and ctype == "audio/wav" and data[:4] == b"RIFF"
+    # Второй запрос той же фразы отдаётся из кэша: синтез вызывается один раз.
+    assert len(app.tts._model.calls) == before + 1
+
+
 def test_speak_route_unavailable_is_503_not_crash(tmp_path):
     env = {"LLM_BACKEND": "lmstudio", "TRIPLEX_EXTRACT": "0", "AUTH_DISABLED": "1",
            "AGENT_WORKSPACE_DIR": str(tmp_path / "data_unified")}
@@ -290,6 +331,16 @@ def test_default_model_path_is_next_to_agent_data(tmp_path):
     assert app.tts.model_path == os.path.join(str(tmp_path / "data_unified"), "tts", "v4_ru.pt")
 
 
+def test_v5_model_is_preferred_when_present(tmp_path):
+    tts_dir = os.path.join(str(tmp_path), "tts")
+    os.makedirs(tts_dir)
+    for name in ("v4_ru.pt", "v5_ru.pt"):
+        with open(os.path.join(tts_dir, name), "wb") as fh:
+            fh.write(b"stub")
+    tts = SileroTTS({"SILERO_ENABLED": "1", "TTS_ENGINE": "silero"}, str(tmp_path))
+    assert tts.model_path.endswith("v5_ru.pt")
+
+
 def test_synth_asks_silero_for_stress_and_yo(tmp_path):
     tts = _stub_tts(tmp_path)
     tts.synth("Всё готово, ёлка горит.")
@@ -301,3 +352,11 @@ def test_speech_reads_common_symbols_as_words():
     out = clean_for_speech("Рост 15% и цена 300 ₽ — №5 & кто-то")
     assert "процентов" in out and "рублей" in out and "номер" in out and " и " in out
     assert "%" not in out and "₽" not in out and "&" not in out and "№" not in out
+
+
+def test_speech_expands_abbreviations_and_keeps_time():
+    from pulsenet.tts import clean_for_speech
+    out = _expand_numbers(clean_for_speech("Встреча в 12:30, т. е. поздно; рост 15%, и т. д."))
+    assert "двенадцать тридцать" in out
+    assert "то есть" in out and "так далее" in out and "процентов" in out
+    assert out.endswith(".")

@@ -90,6 +90,32 @@ class LocalSTT:
     def reset_error(self) -> None:
         self.error = ""
 
+    def warmup(self) -> bool:
+        """Заранее загрузить модель в фоне, чтобы первая фраза не ждала веса.
+
+        Вызывается, когда интерфейс включает голосовой режим. Возвращает True,
+        если загрузка действительно запущена (или модель уже готова). Ошибки
+        остаются в status(), но не ломают запрос.
+        """
+        if self.ready:
+            return True
+        if not self._can_attempt():
+            return False
+        if getattr(self, "_warm_thread", None) and self._warm_thread.is_alive():
+            return True
+
+        def run() -> None:
+            try:
+                self._load()
+            except STTError:
+                pass                       # причина уже в self.error
+            except Exception as exc:       # прогревание не должно ронять поток
+                self.error = "STT не загрузился: " + str(exc)
+
+        self._warm_thread = threading.Thread(target=run, name="stt-warmup", daemon=True)
+        self._warm_thread.start()
+        return True
+
     _MODULES = {"faster-whisper": "faster_whisper", "vosk": "vosk", "whisper": "whisper"}
 
     def _can_attempt(self) -> bool:
@@ -189,7 +215,9 @@ class LocalSTT:
         try:
             if self.engine == "faster-whisper":
                 segments, info = self._model.transcribe(
-                    pcm, language=language, vad_filter=True, beam_size=1)
+                    pcm, language=language, vad_filter=True, beam_size=1,
+                    condition_on_previous_text=False, without_timestamps=True,
+                    temperature=0.0)
                 text = " ".join(s.text.strip() for s in segments if s.text.strip())
             elif self.engine == "vosk":
                 import json

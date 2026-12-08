@@ -84,7 +84,7 @@ class ChatJob:
 
     def __init__(self, chat_id: str, message: str, web: bool = False, model: str = "",
                  uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-                 assistant_msg_id: str = "", voice: bool = False):
+                 assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False):
         self.chat_id = chat_id
         self.message = message
         self.created = time.time()
@@ -93,6 +93,7 @@ class ChatJob:
         self.model = model
         # Голосовой ход: краткий ответ и инструкция для озвучки (инструменты остаются).
         self.voice = voice
+        self.voice_mode = voice_mode         # голосовой режим; voice отдельно включает краткий ответ
         # Для синхронизации чатов между устройствами: сервер сам дописывает
         # вопрос и готовый ответ, даже если браузер, который их отправил, закрылся.
         self.uid = uid
@@ -218,7 +219,7 @@ class ChatJobs:
 
     def start(self, chat_id: str, message: str, web: bool = False, model: str = "",
               uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-              assistant_msg_id: str = "", voice: bool = False):
+              assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False):
         with self._lock:
             self._evict_locked()
             current = self._jobs.get(chat_id)
@@ -226,7 +227,7 @@ class ChatJobs:
                 return current, False
             job = ChatJob(chat_id, message, web=web, model=model, uid=uid,
                           raw_chat_id=raw_chat_id, user_msg_id=user_msg_id,
-                          assistant_msg_id=assistant_msg_id, voice=voice)
+                          assistant_msg_id=assistant_msg_id, voice=voice, voice_mode=voice_mode)
             self._jobs[chat_id] = job
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return job, True
@@ -248,7 +249,7 @@ class ChatJobs:
         try:
             answer = self.app.chat(job.message, job.chat_id, job.add_delta,
                                    cancelled=job.cancelled.is_set, web=job.web, model=job.model,
-                                   uid=job.uid, voice=job.voice)
+                                   uid=job.uid, voice=job.voice, voice_mode=job.voice_mode)
             job.complete(answer, self.app.index_pending(),
                          "stopped" if job.cancelled.is_set() else "done")
         except Exception as exc:                  # noqa: BLE001
@@ -624,7 +625,7 @@ def _chat(h, b, _q):
         uid=uid, raw_chat_id=raw_chat_id,
         user_msg_id=str(b.get("user_msg_id") or ""),
         assistant_msg_id=str(b.get("assistant_msg_id") or ""),
-        voice=bool(b.get("voice")))
+        voice=bool(b.get("voice")), voice_mode=bool(b.get("voice_mode")))
     if not created and job.message != message:
         return h.send_json({"error": "в этом чате ещё генерируется ответ"}, 409)
     h.stream_job(job)
@@ -1016,10 +1017,40 @@ def _settings_put(h, b, _q):
 
 
 def _tts_status(h, _b, q):
+    params = q or {}
     # ?retry=1 — пользователь нажал «Озвучить»: пробуем ещё раз после исправления окружения
-    if str((q or {}).get("retry", [""])[0]).lower() in ("1", "true", "yes"):
+    if str(params.get("retry", [""])[0]).lower() in ("1", "true", "yes"):
         h.app.tts.reset_error()
+    # ?warm=1 — интерфейс включает голосовой режим: грузим модель в фоне,
+    # чтобы первая озвученная фраза не ждала веса.
+    if str(params.get("warm", [""])[0]).lower() in ("1", "true", "yes"):
+        warm = getattr(h.app.tts, "warmup", None)
+        if callable(warm):
+            warm()
     h.send_json(h.app.tts.status())
+
+
+_TTS_CACHE = None
+_TTS_CACHE_LOCK = threading.Lock()
+
+
+def _tts_cache():
+    """Кэш WAV создаётся при первом обращении: не тянет numpy при старте сервера."""
+    global _TTS_CACHE
+    if _TTS_CACHE is None:
+        with _TTS_CACHE_LOCK:
+            if _TTS_CACHE is None:
+                from .tts import TTSCache
+                _TTS_CACHE = TTSCache()
+    return _TTS_CACHE
+
+
+def _tts_cache_key(tts, text: str, speaker) -> tuple:
+    """Ключ учитывает движок и голос: смена настроек не отдаёт чужой звук."""
+    engine = str(getattr(tts, "engine", "") or "")
+    model = str(getattr(tts, "model_path", "") or getattr(tts, "model_name", "") or "")
+    sample = str(getattr(tts, "speaker_wav", "") or "")
+    return (engine, model, sample, str(speaker or ""), text)
 
 
 def _tts_segments(h, b, _q):
@@ -1036,16 +1067,29 @@ def _tts_speak(h, b, _q):
         raise ValueError("пустой текст для озвучки")
     raw = b.get("speaker")
     speaker = h.app.tts.normalize_speaker(raw) if raw not in (None, "") else None
-    try:
-        data = h.app.tts.synth(text, speaker)
-    except TTSError as exc:
-        return h.send_json({"error": "tts_unavailable", "message": str(exc)}, 503)
+    cache = _tts_cache()
+    key = _tts_cache_key(h.app.tts, text, speaker)
+    data = cache.get(key) if getattr(h.app.tts, "enabled", False) else None
+    if data is None:
+        try:
+            data = h.app.tts.synth(text, speaker)
+        except TTSError as exc:
+            return h.send_json({"error": "tts_unavailable", "message": str(exc)}, 503)
+        if getattr(h.app.tts, "enabled", False):
+            cache.put(key, data)
     h.send_bytes(data, "audio/wav")
 
 
 def _stt_status(h, _b, q):
-    if str((q or {}).get("retry", [""])[0]).lower() in ("1", "true", "yes"):
+    params = q or {}
+    if str((params.get("retry", [""])[0])).lower() in ("1", "true", "yes"):
         h.app.stt.reset_error()
+    # ?warm=1 — интерфейс включил голосовой режим: грузим модель в фоне,
+    # пока браузер просит микрофон и калибрует порог.
+    if str((params.get("warm", [""])[0])).lower() in ("1", "true", "yes"):
+        warm = getattr(h.app.stt, "warmup", None)
+        if callable(warm):
+            warm()
     h.send_json(h.app.stt.status())
 
 
