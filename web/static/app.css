@@ -1134,6 +1134,9 @@ input[type="text"], input[type="search"], .inline-form input {
 /* ---------- голосовая сцена: живой граф памяти и голосовой диалог ---------- */
 body.stage-open { overflow: hidden; }
 .voice-stage {
+  --stage-accent: #a6bfe0;
+  --stage-accent-soft: rgba(166, 191, 224, .34);
+  --stage-accent-strong: #dbe8ff;
   position: fixed; inset: 0; z-index: 70;
   display: flex; flex-direction: column;
   background:
@@ -1143,90 +1146,204 @@ body.stage-open { overflow: hidden; }
   overflow: hidden;
 }
 .voice-stage[hidden] { display: none; }
-#stageCanvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .9; }
+/* цвет сцены следует за состоянием разговора */
+.voice-stage[data-state="listening"] { --stage-accent: #7fd8ff; --stage-accent-soft: rgba(127, 216, 255, .38); --stage-accent-strong: #dff4ff; }
+.voice-stage[data-state="thinking"] { --stage-accent: #b9a0ff; --stage-accent-soft: rgba(185, 160, 255, .36); --stage-accent-strong: #e9e0ff; }
+.voice-stage[data-state="speaking"] { --stage-accent: #ffd0a0; --stage-accent-soft: rgba(255, 208, 160, .34); --stage-accent-strong: #fff0dc; }
+#stageCanvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .85; }
+
+/* аврора и виньетка: глубина сцены и читаемость нижней панели */
+.stage-aurora { position: absolute; inset: -12%; z-index: 0; pointer-events: none; filter: blur(60px); opacity: .6; }
+.stage-aurora i {
+  position: absolute; border-radius: 50%;
+  background: radial-gradient(circle, var(--stage-accent-soft), transparent 68%);
+  animation: stageAurora 26s ease-in-out infinite alternate;
+  will-change: transform;
+}
+.stage-aurora i:nth-child(1) { width: 48vw; height: 48vw; left: 4%; top: 6%; animation-duration: 30s; }
+.stage-aurora i:nth-child(2) { width: 40vw; height: 40vw; right: 2%; top: 26%; animation-duration: 24s; animation-delay: -8s; opacity: .8; }
+.stage-aurora i:nth-child(3) { width: 36vw; height: 36vw; left: 30%; bottom: -6%; animation-duration: 34s; animation-delay: -16s; opacity: .7; }
+@keyframes stageAurora {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(4vw, -3vh, 0) scale(1.12); }
+  100% { transform: translate3d(-3vw, 4vh, 0) scale(.94); }
+}
+.stage-vignette {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(4, 5, 9, .5), transparent 18%, transparent 62%, rgba(4, 5, 9, .72)),
+    radial-gradient(ellipse at 50% 45%, transparent 38%, rgba(4, 5, 9, .55) 100%);
+}
 
 .stage-top {
-  position: relative; z-index: 2; display: flex; align-items: center; justify-content: space-between;
+  position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between;
   padding: max(14px, env(safe-area-inset-top)) 20px 0;
 }
 .stage-brand {
   display: flex; align-items: center; gap: 10px; font-weight: 650;
   letter-spacing: .12em; text-transform: uppercase; font-size: 12.5px; color: var(--text-secondary);
 }
-.stage-mark { color: var(--accent-light); text-shadow: 0 0 16px rgba(219, 232, 255, .6); }
+.stage-mark { color: var(--stage-accent-strong); text-shadow: 0 0 16px var(--stage-accent-soft); }
 .stage-state {
-  padding: 5px 14px; border-radius: 999px; border: 1px solid rgba(166, 191, 224, .22);
-  background: rgba(12, 15, 22, .55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
-  font-size: 11.5px; letter-spacing: .14em; text-transform: uppercase;
-  color: var(--accent-hover); white-space: nowrap;
+  position: relative; overflow: hidden; max-width: 100%;
+  padding: 6px 16px 8px; border-radius: 999px; border: 1px solid var(--stage-accent-soft);
+  background: linear-gradient(180deg, rgba(18, 22, 32, .72), rgba(9, 11, 17, .58));
+  backdrop-filter: blur(14px) saturate(150%); -webkit-backdrop-filter: blur(14px) saturate(150%);
+  font-size: 11px; font-weight: 600; letter-spacing: .16em; text-transform: uppercase;
+  color: var(--stage-accent); white-space: nowrap; text-overflow: ellipsis;
+  text-shadow: 0 0 12px var(--stage-accent-soft);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .05);
+  transition: color .3s, border-color .3s, box-shadow .3s;
 }
 .stage-state::before {
   content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px;
-  border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor;
-  animation: stageDot 1.8s ease-in-out infinite;
+  border-radius: 50%; background: currentColor; box-shadow: 0 0 10px currentColor;
+  animation: stageDot 1.8s ease-in-out infinite; vertical-align: 1px;
+}
+.stage-state-fill {
+  position: absolute; left: 0; bottom: 0; height: 2px; width: 0;
+  background: var(--stage-accent); box-shadow: 0 0 10px var(--stage-accent);
+  transition: width .08s linear;
 }
 @keyframes stageDot { 50% { opacity: .25; } }
 .stage-top-actions { display: flex; gap: 8px; }
 .stage-top-actions .icon-btn {
-  width: 38px; height: 38px; border-radius: 50%;
+  width: 38px; height: 38px; border-radius: 50%; color: var(--text-secondary);
   background: rgba(16, 18, 26, .62); border: 1px solid var(--glass-border);
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  transition: color var(--transition-fast), border-color var(--transition-fast), background var(--transition-fast);
+}
+.stage-top-actions .icon-btn:hover {
+  color: var(--stage-accent-strong); border-color: var(--stage-accent-soft);
+  background: rgba(24, 30, 42, .8);
 }
 
 /* ядро: кольца вращаются, шар дышит и реагирует на громкость микрофона */
 .stage-core {
-  position: absolute; left: 50%; top: 41%; width: 230px; height: 230px;
-  transform: translate(-50%, -50%); pointer-events: none; --level: 0;
+  position: absolute; left: 50%; top: 41%; width: 240px; height: 240px; z-index: 2;
+  transform: translate(-50%, -50%); pointer-events: none;
 }
-.core-ring { position: absolute; inset: 0; border-radius: 50%; border: 1px solid rgba(166, 191, 224, .22); }
-.ring-1 { border-style: dashed; animation: stageSpin 16s linear infinite; }
-.ring-2 { inset: 18px; border-color: rgba(166, 191, 224, .16); animation: stageSpin 11s linear infinite reverse; }
-.ring-3 { inset: 40px; border-color: rgba(200, 170, 255, .18); animation: stageSpin 24s linear infinite; }
+.core-ring {
+  position: absolute; inset: 0; border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0 58%, var(--stage-accent-soft) 72%,
+              rgba(255, 255, 255, .5) 79%, transparent 90%);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1.5px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1.5px));
+  opacity: .75;
+}
+.ring-1 { animation: stageSpin 16s linear infinite; }
+.ring-2 { inset: 18px; animation: stageSpin 11s linear infinite reverse; opacity: .55; }
+.ring-3 {
+  inset: 40px; animation: stageSpin 24s linear infinite; opacity: .9;
+  background: conic-gradient(from 90deg, transparent 0 60%, var(--stage-accent-soft) 74%, transparent 88%);
+}
 .core-orb {
-  position: absolute; inset: 66px; border-radius: 50%;
-  background: radial-gradient(circle at 38% 32%, #eaf3ff, #a6bfe0 38%, #46688f 70%, #141b29 100%);
-  box-shadow: 0 0 60px rgba(166, 191, 224, .35), inset 0 0 30px rgba(255, 255, 255, .28);
-  transform: scale(calc(.9 + var(--level) * .3));
-  transition: transform .12s linear, box-shadow .2s linear;
+  position: absolute; inset: 64px; border-radius: 50%;
+  background:
+    radial-gradient(circle at 36% 30%, rgba(255, 255, 255, .95) 0 3%, rgba(234, 243, 255, .55) 12%, transparent 34%),
+    radial-gradient(circle at 42% 38%, #eaf3ff, #a6bfe0 36%, #46688f 70%, #141b29 100%);
+  box-shadow:
+    0 0 70px var(--stage-accent-soft),
+    inset -14px -18px 34px rgba(4, 8, 16, .65),
+    inset 10px 12px 28px rgba(255, 255, 255, .28);
+  transform: scale(calc(.9 + var(--energy, 0) * .22));
+  transition: transform .12s linear, box-shadow .3s linear;
   animation: stageBreathe 5s ease-in-out infinite;
 }
-.stage-core[data-state="listening"] .core-orb { box-shadow: 0 0 90px rgba(127, 216, 255, .5), inset 0 0 30px rgba(255, 255, 255, .3); }
+.core-orb::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background: radial-gradient(circle at 30% 24%, rgba(255, 255, 255, .9), transparent 32%);
+  mix-blend-mode: screen; pointer-events: none;
+}
+.stage-core[data-state="listening"] .core-orb {
+  box-shadow: 0 0 100px var(--stage-accent-soft),
+    inset -14px -18px 34px rgba(4, 8, 16, .6), inset 10px 12px 28px rgba(255, 255, 255, .32);
+}
 .stage-core[data-state="thinking"] .core-orb { animation-duration: 1.6s; }
 .stage-core[data-state="thinking"] .ring-2 { animation-duration: 3.5s; }
-.stage-core[data-state="speaking"] .core-orb { animation-duration: 2.4s; box-shadow: 0 0 80px rgba(200, 170, 255, .45), inset 0 0 30px rgba(255, 255, 255, .3); }
+.stage-core[data-state="speaking"] .core-orb {
+  animation-duration: 2.4s;
+  box-shadow: 0 0 90px var(--stage-accent-soft),
+    inset -14px -18px 34px rgba(4, 8, 16, .6), inset 10px 12px 28px rgba(255, 255, 255, .32);
+}
 .stage-core[data-state="speaking"] .ring-1 { animation-duration: 6s; }
 
-/* текст ответа в сцене не показывается: интерфейс голосовой */
+/* распознанная фраза и ответ ассистента: капшены сцены */
 
 .stage-controls {
-  position: absolute; left: 50%; bottom: max(34px, env(safe-area-inset-bottom));
-  transform: translateX(-50%); z-index: 2;
-  display: flex; flex-direction: column; align-items: center; gap: 18px;
+  position: absolute; left: 50%; bottom: max(26px, env(safe-area-inset-bottom));
+  transform: translateX(-50%); z-index: 3;
+  display: flex; flex-direction: column; align-items: center; gap: 13px;
+  width: min(760px, 92vw);
 }
+.stage-caption {
+  width: 100%; display: flex; flex-direction: column; align-items: center; gap: 5px;
+  text-align: center; pointer-events: none;
+}
+.stage-heard, .stage-reply { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
+.stage-heard {
+  font-size: clamp(14px, 1.6vw, 17px); font-weight: 550; color: var(--text-main);
+  text-shadow: 0 2px 20px rgba(0, 0, 0, .9);
+  display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden;
+}
+.stage-heard::before { content: "«"; color: var(--stage-accent); }
+.stage-heard::after { content: "»"; color: var(--stage-accent); }
+.stage-heard:empty { display: none; }
+.stage-reply {
+  font-size: 13px; line-height: 1.55; color: var(--text-secondary);
+  text-shadow: 0 2px 14px rgba(0, 0, 0, .9);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.stage-reply:empty { display: none; }
+
 .stage-mic {
   position: relative; width: 86px; height: 86px; border-radius: 50%;
   display: grid; place-items: center; padding: 0;
-  border: 1px solid rgba(166, 191, 224, .35);
-  background: radial-gradient(circle at 50% 35%, rgba(40, 52, 72, .9), rgba(10, 13, 20, .92));
-  color: var(--accent-light);
+  border: 1px solid var(--stage-accent-soft);
+  background:
+    radial-gradient(circle at 50% 30%, var(--stage-accent-soft), transparent 62%),
+    radial-gradient(circle at 50% 120%, rgba(26, 34, 50, .95), rgba(8, 10, 16, .96));
+  color: var(--stage-accent-strong);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, .5), 0 0 30px var(--stage-accent-soft),
+              inset 0 1px 0 rgba(255, 255, 255, .08);
+  transition: border-color .2s, box-shadow .2s, transform .2s, color .2s;
 }
-.stage-mic:hover { border-color: var(--accent-hover); transform: scale(1.04); }
+.stage-mic::before, .stage-mic::after {
+  content: ""; position: absolute; inset: -4px; border-radius: 50%;
+  border: 1px solid var(--stage-accent-soft); opacity: 0; pointer-events: none;
+}
+.stage-mic[aria-pressed="true"]::before { animation: stageMicPulse 2.6s ease-out infinite; }
+.stage-mic[aria-pressed="true"]::after { animation: stageMicPulse 2.6s ease-out 1.3s infinite; }
+@keyframes stageMicPulse {
+  0% { transform: scale(.96); opacity: .6; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
+.stage-mic:hover {
+  border-color: var(--stage-accent); transform: scale(1.05);
+  box-shadow: 0 16px 46px rgba(0, 0, 0, .55), 0 0 44px var(--stage-accent-soft),
+              inset 0 1px 0 rgba(255, 255, 255, .1);
+}
 .stage-mic:active { transform: scale(.97); }
-.stage-mic svg { width: 30px; height: 30px; }
+.stage-mic svg { width: 30px; height: 30px; filter: drop-shadow(0 0 10px var(--stage-accent-soft)); }
 .stage-mic[aria-pressed="true"] {
-  border-color: rgba(127, 216, 255, .6);
-  box-shadow: 0 0 34px rgba(127, 216, 255, .25), inset 0 0 22px rgba(127, 216, 255, .12);
-  color: #dff4ff;
+  border-color: var(--stage-accent); color: #fff;
+  box-shadow: 0 0 44px var(--stage-accent-soft), inset 0 0 24px var(--stage-accent-soft);
 }
 .mic-ring {
   position: absolute; inset: -9px; border-radius: 50%;
-  background: conic-gradient(from -90deg, rgba(127, 216, 255, .95) calc(var(--level, 0) * 1turn),
+  background: conic-gradient(from -90deg, var(--stage-accent) calc(var(--level, 0) * 1turn),
               rgba(166, 191, 224, .07) 0);
   -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
           mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
   transition: background .08s linear;
+}
+.mic-ring-outer {
+  inset: -16px; opacity: .55;
+  background: conic-gradient(from -90deg, var(--stage-accent-soft) calc(var(--level, 0) * 1turn),
+              transparent 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1px), #000 calc(100% - 1px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 1px), #000 calc(100% - 1px));
 }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -1237,13 +1354,21 @@ body.stage-open { overflow: hidden; }
 @keyframes stageBreathe { 0%, 100% { filter: brightness(.9); } 50% { filter: brightness(1.18); } }
 
 @media (max-width: 600px) {
-  .stage-core { width: 180px; height: 180px; top: 38%; }
+  .stage-core { width: 190px; height: 190px; top: 36%; }
   .core-orb { inset: 52px; }
   .stage-brand { font-size: 11px; }
   .stage-mic { width: 76px; height: 76px; }
+  .stage-controls { bottom: max(18px, env(safe-area-inset-bottom)); gap: 10px; }
+  .stage-reply { -webkit-line-clamp: 2; }
+}
+@media (max-height: 560px) {
+  .stage-core { width: 160px; height: 160px; top: 32%; }
+  .core-orb { inset: 44px; }
+  .stage-caption { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .core-ring, .core-orb { animation: none; }
+  .core-ring, .core-orb, .stage-aurora i, .stage-state::before { animation: none; }
+  .stage-mic[aria-pressed="true"]::before, .stage-mic[aria-pressed="true"]::after { animation: none; }
 }
 
 /* ---------- окно «Голосовой режим»: карточки вместо простыни текста ---------- */

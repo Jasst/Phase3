@@ -111,7 +111,8 @@
     voiceModel: $('voiceModel'), voiceTts: $('voiceTts'), voiceBrief: $('voiceBrief'),
     voiceCancelBtn: $('voiceCancelBtn'), voiceMeter: $('voiceMeter'),
     stageBtn: $('stageBtn'), voiceStage: $('voiceStage'), stageCanvas: $('stageCanvas'),
-    stageCore: $('stageCore'), stageState: $('stageState'), stageHeard: $('stageHeard'),
+    stageCore: $('stageCore'), stageState: $('stageState'), stageStateLabel: $('stageStateLabel'),
+    stageHeard: $('stageHeard'),
     stageReply: $('stageReply'), stageMicBtn: $('stageMicBtn'), stageMicLabel: $('stageMicLabel'),
     stageMeterFill: $('stageMeterFill'), stageSettingsBtn: $('stageSettingsBtn'),
     stageCloseBtn: $('stageCloseBtn'),
@@ -5815,19 +5816,31 @@
   const stage = {
     on: false, raf: 0, ctx: null, W: 0, H: 0, dpr: 1, frame: 0,
     nodes: [], edges: [], byId: {}, edgeById: new Map(), pulses: [],
-    lastLoad: 0, loadTimer: 0, bot: null, heard: '', label: '', level: 0,
+    lastLoad: 0, loadTimer: 0, loading: false, raw: null,
+    bot: null, heard: '', label: '', level: 0, energy: 0,
     wave: null,             // реальная мысль из памяти: шаги активации и путь
     activeEdge: new Map(),   // fact_id → интенсивность 0..1 на этом кадре
-    rings: [],
+    rings: [], sonar: [], lastSonar: 0, thinkToken: 0, resizeTimer: 0,
   };
 
+  function stageNum(v, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function stageClamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
   function stageSetState(label, cls) {
-    if (els.stageState) els.stageState.textContent = label;
+    if (els.stageStateLabel) els.stageStateLabel.textContent = label;
+    if (els.stageState) els.stageState.dataset.state = cls || '';
     if (els.stageCore) els.stageCore.dataset.state = cls || '';
+    if (els.voiceStage) els.voiceStage.dataset.state = cls || '';
   }
 
   function stageSetReply(text) {
-    if (els.stageReply) els.stageReply.textContent = String(text || '') || 'Скажите что-нибудь — я слушаю.';
+    if (els.stageReply) els.stageReply.textContent = String(text || '');
   }
 
   function stageSetHeard(text) {
@@ -5845,54 +5858,82 @@
   function stageResize() {
     const c = els.stageCanvas;
     if (!c) return;
-    stage.dpr = window.devicePixelRatio || 1;
-    stage.W = window.innerWidth;
-    stage.H = window.innerHeight;
+    // DPR выше 2 не даёт видимой разницы, но заметно нагружает canvas.
+    stage.dpr = Math.min(2, window.devicePixelRatio || 1);
+    stage.W = Math.max(320, window.innerWidth || 0);
+    stage.H = Math.max(320, window.innerHeight || 0);
     c.width = Math.round(stage.W * stage.dpr);
     c.height = Math.round(stage.H * stage.dpr);
     c.style.width = stage.W + 'px';
     c.style.height = stage.H + 'px';
     stage.ctx = c.getContext('2d');
+    if (stage.ctx) stage.ctx.setTransform(stage.dpr, 0, 0, stage.dpr, 0, 0);
+    if (stage.raw) stageBuild(stage.raw);   // кольца и радиусы пересчитываются под новый размер
   }
 
   function stageBuild(data) {
-    const prev = stage.byId;
+    const prev = stage.byId || {};
     const W = stage.W || window.innerWidth || 900;
     const H = stage.H || window.innerHeight || 700;
     const cx = W / 2, cy = H * 0.45;
-    const rawNodes = (data.nodes || []).slice(0, 160);
+
+    // Данные с сервера проверяются по одному полю: битый узел не должен ломать сцену.
+    const rawNodes = [];
+    const seenNode = new Set();
+    for (const n of (Array.isArray(data && data.nodes) ? data.nodes : [])) {
+      if (!n || typeof n.id !== 'string' || !n.id || seenNode.has(n.id)) continue;
+      seenNode.add(n.id);
+      rawNodes.push(n);
+      if (rawNodes.length >= 140) break;
+    }
     const ids = new Set(rawNodes.map((n) => n.id));
-    const rawEdges = (data.edges || []).filter((e) => ids.has(e.source) && ids.has(e.target));
+    const rawEdges = [];
+    const seenEdge = new Set();
+    for (const e of (Array.isArray(data && data.edges) ? data.edges : [])) {
+      if (!e || !ids.has(e.source) || !ids.has(e.target) || e.source === e.target) continue;
+      const id = String(e.id || e.fact_id || (e.source + '->' + e.target + ':' + (e.label || '')));
+      if (seenEdge.has(id)) continue;
+      seenEdge.add(id);
+      rawEdges.push({ ...e, id });
+      if (rawEdges.length >= 220) break;
+    }
+
     const deg = {};
-    for (const e of rawEdges) { deg[e.source] = (deg[e.source] || 0) + 1; deg[e.target] = (deg[e.target] || 0) + 1; }
+    for (const e of rawEdges) {
+      deg[e.source] = (deg[e.source] || 0) + 1;
+      deg[e.target] = (deg[e.target] || 0) + 1;
+    }
+
     // Круговой «мозг»: сильные нейроны ближе к ядру, остальные расходятся кольцами.
     const ranked = [...rawNodes].sort((a, b) =>
-      (b.degree || deg[b.id] || 0) - (a.degree || deg[a.id] || 0));
+      stageNum(b.degree, deg[b.id] || 0) - stageNum(a.degree, deg[a.id] || 0));
     const rank = new Map(ranked.map((n, i) => [n.id, i]));
-    const minR = Math.max(96, Math.min(W, H) * 0.22);
-    const maxR = Math.min(W, H) * 0.46;
-    stage.rings = [];
-    for (let i = 0; i < 5; i++) stage.rings.push(minR + (maxR - minR) * (i / 4));
+    const minR = Math.max(88, Math.min(W, H) * 0.20);
+    const maxR = Math.min(W, H) * 0.44;
+    stage.rings = [minR, minR + (maxR - minR) * 0.5, maxR];
     const golden = Math.PI * (3 - Math.sqrt(5));
     const nodes = rawNodes.map((n) => {
       const old = prev[n.id];
       const i = rank.get(n.id) || 0;
-      const frac = i / Math.max(1, rawNodes.length);
+      const frac = i / Math.max(1, rawNodes.length - 1);
       const targetR = minR + (maxR - minR) * Math.sqrt(frac);
-      const ring = Math.max(0, Math.min(4,
-        Math.round((targetR - minR) / Math.max(1, (maxR - minR) / 4))));
-      const degree = n.degree || deg[n.id] || 1;
+      const ring = targetR < minR + (maxR - minR) * 0.25 ? 0
+        : targetR < minR + (maxR - minR) * 0.75 ? 1 : 2;
+      const degree = Math.max(1, stageNum(n.degree, deg[n.id] || 1));
       return {
         id: n.id, type: n.type || '', degree,
-        hue: stageHue(n.type || n.id), phase: old ? old.phase : Math.random() * Math.PI * 2,
-        r: 2 + Math.min(6, Math.sqrt(Math.max(1, degree)) * 1.6),
-        angle: old ? old.angle : golden * i,
+        hue: stageHue(n.type || n.id),
+        phase: old && Number.isFinite(old.phase) ? old.phase : Math.random() * Math.PI * 2,
+        r: 1.6 + Math.min(4.4, Math.sqrt(degree) * 1.2),
+        angle: old && Number.isFinite(old.angle) ? old.angle : golden * i,
         orbitR: old && Number.isFinite(old.orbitR) ? old.orbitR : targetR,
         targetR, ring,
-        speed: (ring % 2 ? 1 : -1) * (0.00009 + ring * 0.00003),
+        speed: (ring % 2 ? 1 : -1) * (0.00005 + ring * 0.00002),
         x: old && Number.isFinite(old.x) ? old.x : cx,
         y: old && Number.isFinite(old.y) ? old.y : cy,
         age: old ? 1 : 0,
+        energy: 0,
+        activation: stageClamp(stageNum(n.activation, 0), 0, 1),
       };
     });
     const byId = {};
@@ -5903,10 +5944,10 @@
       const a = byId[e.source], b = byId[e.target];
       if (!a || !b) continue;
       const edge = {
-        id: e.id || e.fact_id || (e.source + '->' + e.target + ':' + (e.label || '')),
-        a, b, label: e.label || '', hue: (a.hue + b.hue) / 2,
-        weight: Number(e.weight) || 0, confidence: Number(e.confidence) || 0,
-        activation: Number(e.activation) || 0,
+        id: e.id, a, b, label: e.label || '', hue: (a.hue + b.hue) / 2,
+        weight: stageClamp(stageNum(e.weight, 0), 0, 1),
+        confidence: stageClamp(stageNum(e.confidence, 0), 0, 1),
+        activation: stageClamp(stageNum(e.activation, 0), 0, 1),
       };
       edges.push(edge);
       edgeById.set(edge.id, edge);
@@ -5915,53 +5956,70 @@
     stage.edges = edges;
     stage.byId = byId;
     stage.edgeById = edgeById;
+    stage.pulses = [];   // старые импульсы ссылались на прежние узлы
   }
 
   // Реальная мысль из памяти: шаги активации и итоговый путь для анимации.
   async function stageThink(query) {
     const text = String(query || '').trim();
     if (!text || !stage.on) return;
+    const token = ++stage.thinkToken;   // ответ на старый вопрос не перебивает новый
     try {
       const data = await api('POST', '/api/memory/search',
         { query: text, k: 8, activate: true, remember_thought: false });
+      if (!stage.on || token !== stage.thinkToken) return;
       const th = data && data.thought;
-      if (th && stage.on) stageWave(th);
-    } catch (_) { /* память недоступна: остаётся дыхание графа */ }
+      if (th) stageWave(th);
+    } catch (_) { /* память недоступна: граф живёт дыханием и сонаром */ }
   }
 
   function stageWave(thought) {
-    const steps = ((thought && thought.steps) || []).map((s) => {
-      const top = ((s && s.top) || []).filter((x) => x && x.fact_id);
-      const max = top.reduce((m, x) => Math.max(m, Number(x.activation) || 0), 0) || 1;
-      return { top, max };
-    }).filter((s) => s.top.length);
-    const firstPath = ((thought && thought.paths) || [])[0];
-    const path = ((firstPath && firstPath.ids) ||
-      ((thought && thought.path) || []).map((x) => (typeof x === 'string' ? x : x && x.fact_id)) || [])
-      .filter(Boolean);
+    if (!thought || typeof thought !== 'object') return;
+    const steps = [];
+    for (const s of (Array.isArray(thought.steps) ? thought.steps : [])) {
+      const top = (Array.isArray(s && s.top) ? s.top : [])
+        .filter((x) => x && typeof x.fact_id === 'string' && x.fact_id);
+      if (!top.length) continue;
+      const max = top.reduce((m, x) => Math.max(m, stageNum(x.activation, 0)), 0) || 1;
+      steps.push({ top, max });
+    }
+    const firstPath = Array.isArray(thought.paths) ? thought.paths[0] : null;
+    const rawPath = (firstPath && Array.isArray(firstPath.ids)) ? firstPath.ids
+      : (Array.isArray(thought.path)
+        ? thought.path.map((x) => (typeof x === 'string' ? x : x && x.fact_id)) : []);
+    const path = [];
+    const seen = new Set();
+    for (const id of rawPath) {
+      if (typeof id === 'string' && id && !seen.has(id)) { seen.add(id); path.push(id); }
+    }
     if (!steps.length && !path.length) return;
-    stage.wave = { steps, path, t0: performance.now(), stepMs: 1100 };
+    stage.wave = { steps, path, t0: performance.now(), stepMs: 900 };
   }
 
   function stageEdgeCtrl(e, cx, cy) {
     const mx = (e.a.x + e.b.x) / 2, my = (e.a.y + e.b.y) / 2;
-    return { x: mx + (cx - mx) * 0.28, y: my + (cy - my) * 0.28 };
+    return { x: mx + (cx - mx) * 0.22, y: my + (cy - my) * 0.22 };
   }
 
   async function stageLoadGraph(force) {
     const now = performance.now();
-    if (!force && now - stage.lastLoad < 9000) return;
+    if (stage.loading) return;                       // один запрос за раз
+    if (!force && now - stage.lastLoad < 8000) return;
     stage.lastLoad = now;
+    stage.loading = true;
     try {
       const data = await api('GET', '/api/memory/graph?limit=180');
-      if (stage.on) stageBuild(data);
+      if (!stage.on || !data || typeof data !== 'object') return;
+      stage.raw = data;
+      stageBuild(data);
     } catch (_) { /* граф недоступен: сцена продолжает работать */ }
+    finally { stage.loading = false; }
   }
 
   function stageStep() {
     if (!stage.on) return;
     const ctx = stage.ctx;
-    if (!ctx) { stage.raf = requestAnimationFrame(stageStep); return; }
+    if (!ctx || !stage.W || !stage.H) { stage.raf = requestAnimationFrame(stageStep); return; }
     const { W, H, dpr, nodes, edges } = stage;
     stage.frame++;
     const now = performance.now();
@@ -5970,9 +6028,31 @@
     const listening = voiceMode.on && !speaking && !thinking;
     const cx = W / 2, cy = H * 0.45;
 
+    // --- уровень микрофона и энергия сцены ---
+    // В браузерном STT уровня нет, поэтому сцена опирается на состояние разговора.
+    const micLevel = stageClamp((voiceMode.level || 0) * 6, 0, 1);
+    stage.level += (micLevel - stage.level) * 0.25;
+    const baseEnergy = listening ? 0.30 : thinking ? 0.45 : speaking ? 0.60 : 0.14;
+    const targetEnergy = Math.max(baseEnergy, stage.level);
+    stage.energy += (targetEnergy - stage.energy) * 0.06;
+
+    // --- сонар: одно кольцо расходится от ядра и подсвечивает нейроны на пути ---
+    const sonarEvery = speaking ? 1500 : thinking ? 1900 : listening ? 2600 : 4200;
+    if (now - stage.lastSonar > sonarEvery) {
+      stage.lastSonar = now;
+      stage.sonar.push({ t0: now, strength: 0.45 + stage.energy * 0.55 });
+      if (stage.sonar.length > 4) stage.sonar.shift();
+    }
+    stage.sonar = stage.sonar.filter((s) => now - s.t0 < 5200);
+    const maxR = (stage.rings && stage.rings[stage.rings.length - 1]) || Math.min(W, H) * 0.44;
+    const sonar = stage.sonar.map((s) => {
+      const t = (now - s.t0) / 5200;
+      return { r: t * maxR * 1.25, a: (1 - t) * (1 - t) * s.strength };
+    });
+
     // --- реальная мысль из памяти: шаги активации → интенсивность связей ---
     stage.activeEdge.clear();
-    let waveLabel = '';
+    let waveOn = false;
     if (stage.wave) {
       const w = stage.wave;
       const elapsed = now - w.t0;
@@ -5980,28 +6060,34 @@
       if (stepIdx < w.steps.length) {
         const st = w.steps[stepIdx];
         for (const item of st.top) {
-          const v = Math.min(1, (Number(item.activation) || 0) / st.max);
+          const v = stageClamp(stageNum(item.activation, 0) / st.max, 0, 1);
           stage.activeEdge.set(item.fact_id, Math.max(stage.activeEdge.get(item.fact_id) || 0, v));
         }
-        waveLabel = ' · шаг ' + (stepIdx + 1) + '/' + w.steps.length + ' · max ' + st.max.toFixed(2);
+        waveOn = true;
       } else if (w.path.length) {
-        const pathIdx = Math.floor((elapsed - w.steps.length * w.stepMs) / 650);
+        const pathIdx = Math.floor((elapsed - w.steps.length * w.stepMs) / 600);
         w.path.forEach((fid, i) => { if (i <= pathIdx) stage.activeEdge.set(fid, 1); });
-        waveLabel = ' · путь ' + Math.min(w.path.length, pathIdx + 1) + '/' + w.path.length;
+        waveOn = pathIdx < w.path.length;
         if (pathIdx >= w.path.length &&
-            elapsed > w.steps.length * w.stepMs + w.path.length * 650 + 2200) stage.wave = null;
-      } else if (elapsed > w.steps.length * w.stepMs + 2500) {
+            elapsed > w.steps.length * w.stepMs + w.path.length * 600 + 1800) stage.wave = null;
+      } else if (elapsed > w.steps.length * w.stepMs + 2000) {
         stage.wave = null;
       }
     }
 
-    // --- орбиты: нейроны ходят по кольцам, радиус плавно следует за данными ---
-    const speedUp = stage.wave ? 1.7 : speaking ? 1.25 : 1;
+    // --- орбиты: медленное движение, радиус плавно следует за данными ---
+    const speedUp = 1 + stage.energy * 0.8 + (waveOn ? 0.5 : 0);
     for (const n of nodes) {
       n.angle += n.speed * speedUp;
-      n.orbitR += (n.targetR - n.orbitR) * 0.03;
-      n.age = Math.min(1, n.age + 0.02);
-      const wob = Math.sin(stage.frame * 0.008 + n.phase) * 5;
+      n.orbitR += (n.targetR - n.orbitR) * 0.035;
+      n.age = Math.min(1, n.age + 0.025);
+      let boost = 0;
+      for (const s of sonar) {
+        const d = Math.abs(n.orbitR - s.r);
+        if (d < 46) boost = Math.max(boost, s.a * (1 - d / 46));
+      }
+      n.energy = boost;
+      const wob = Math.sin(stage.frame * 0.012 + n.phase) * (1 + stage.energy * 1.6);
       n.x = cx + Math.cos(n.angle) * (n.orbitR + wob);
       n.y = cy + Math.sin(n.angle) * (n.orbitR + wob);
     }
@@ -6015,34 +6101,44 @@
       nodeAct.set(e.b.id, Math.max(nodeAct.get(e.b.id) || 0, v));
     }
 
-    // полупрозрачная заливка вместо очистки: движение оставляет светящийся след
+    // чистая перерисовка: без накопленного следа и лишнего шума
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = 'rgba(7, 8, 12, 0.34)';
-    ctx.fillRect(0, 0, W, H);
+    ctx.clearRect(0, 0, W, H);
 
-    // концентрические кольца-ориентиры
+    // кольца-ориентиры и расходящийся сонар
     ctx.save();
-    ctx.strokeStyle = 'rgba(166, 191, 224, 0.055)';
     ctx.lineWidth = 1;
-    ctx.setLineDash([2, 12]);
-    ctx.lineDashOffset = -stage.frame * 0.15;
+    ctx.strokeStyle = 'rgba(166, 191, 224, 0.05)';
+    ctx.setLineDash([2, 14]);
+    ctx.lineDashOffset = -stage.frame * 0.12;
     for (const r of stage.rings || []) {
       ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
     }
+    ctx.setLineDash([]);
+    for (const s of sonar) {
+      if (s.a <= 0.01) continue;
+      ctx.strokeStyle = 'rgba(166, 191, 224, ' + (s.a * 0.16).toFixed(3) + ')';
+      ctx.beginPath(); ctx.arc(cx, cy, s.r, 0, Math.PI * 2); ctx.stroke();
+    }
     ctx.restore();
 
-    // связи: яркость и толщина от реального веса, поверх — активация мысли
+    // связи: тихие по весу, яркие только там, где идёт мысль или сонар
+    const hotEdges = [];
     for (const e of edges) {
-      const w = Math.min(1, e.weight * (0.4 + 0.6 * e.confidence));
-      const act = Math.max(stage.activeEdge.get(e.id) || 0, e.activation * 0.8);
-      const hot = act > 0.05;
+      const w = Math.min(1, e.weight * (0.35 + 0.65 * e.confidence));
+      const waveAct = stage.activeEdge.get(e.id) || 0;
+      const sonarAct = (e.a.energy + e.b.energy) * 0.5;
+      const ambientAct = e.activation * (0.35 + stage.energy * 0.45);
+      const act = Math.max(waveAct, ambientAct, sonarAct * 0.7);
+      if (act > 0.2) hotEdges.push({ e, act });
       const ctrl = stageEdgeCtrl(e, cx, cy);
-      ctx.strokeStyle = 'hsla(' + e.hue.toFixed(0) + ', ' + (hot ? 85 : 55) + '%, ' +
-        (hot ? 78 : 66) + '%, ' + (0.035 + w * 0.09 + act * 0.55).toFixed(3) + ')';
-      ctx.lineWidth = 0.45 + w * 0.9 + act * 2.2;
-      if (hot) {
-        ctx.setLineDash([4, 6]);
-        ctx.lineDashOffset = -stage.frame * (1 + act * 2);
+      const hot = act > 0.05;
+      ctx.strokeStyle = 'hsla(' + e.hue.toFixed(0) + ', ' + (hot ? 80 : 50) + '%, ' +
+        (hot ? 76 : 64) + '%, ' + (0.02 + w * 0.06 + act * 0.5).toFixed(3) + ')';
+      ctx.lineWidth = 0.35 + w * 0.7 + act * 1.8;
+      if (act > 0.15) {
+        ctx.setLineDash([3, 7]);
+        ctx.lineDashOffset = -stage.frame * (0.6 + act * 1.6);
       } else {
         ctx.setLineDash([]);
       }
@@ -6053,21 +6149,11 @@
     }
     ctx.setLineDash([]);
 
-    // импульсы: по сильным или реально активированным связям, а не случайная картинка
-    if (edges.length && stage.frame % 5 === 0) {
-      let best = null;
-      let bestScore = -1;
-      for (let i = 0; i < 4; i++) {
-        const e = edges[(Math.random() * edges.length) | 0];
-        const score = (stage.activeEdge.get(e.id) || 0) * 3 +
-          Math.min(1, e.weight * (0.4 + 0.6 * e.confidence)) + Math.random() * 0.2;
-        if (score > bestScore) { bestScore = score; best = e; }
-      }
-      if (best) {
-        stage.pulses.push({ e: best, t0: now, dur: 900 + Math.random() * 600,
-          strength: 0.4 + (stage.activeEdge.get(best.id) || 0) });
-        if (stage.pulses.length > 60) stage.pulses.shift();
-      }
+    // импульсы: только по реально активным связям, редкие и короткие
+    if (hotEdges.length && stage.frame % 18 === 0 && stage.pulses.length < 10) {
+      const pick = hotEdges[(Math.random() * hotEdges.length) | 0];
+      stage.pulses.push({ e: pick.e, t0: now, dur: 1100 + Math.random() * 500,
+        strength: Math.min(1, 0.45 + pick.act) });
     }
     stage.pulses = stage.pulses.filter((p) => now - p.t0 < p.dur);
     for (const p of stage.pulses) {
@@ -6077,54 +6163,44 @@
       const mt = 1 - k;
       const x = mt * mt * p.e.a.x + 2 * mt * k * ctrl.x + k * k * p.e.b.x;
       const y = mt * mt * p.e.a.y + 2 * mt * k * ctrl.y + k * k * p.e.b.y;
-      const g = ctx.createRadialGradient(x, y, 0, x, y, 8);
-      g.addColorStop(0, 'hsla(' + p.e.hue.toFixed(0) + ', 92%, 84%, ' + (0.5 + 0.5 * p.strength).toFixed(2) + ')');
-      g.addColorStop(1, 'hsla(' + p.e.hue.toFixed(0) + ', 92%, 72%, 0)');
+      const g = ctx.createRadialGradient(x, y, 0, x, y, 6);
+      g.addColorStop(0, 'hsla(' + p.e.hue.toFixed(0) + ', 90%, 84%, ' + (0.4 + 0.45 * p.strength).toFixed(2) + ')');
+      g.addColorStop(1, 'hsla(' + p.e.hue.toFixed(0) + ', 90%, 72%, 0)');
       ctx.fillStyle = g;
-      ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill();
     }
 
-    // нейроны: свечение и число активации, если оно реальное
-    if (!stage.font) stage.font = getComputedStyle(document.body).fontFamily || 'monospace';
-    const breathe = 0.5 + 0.5 * Math.sin(stage.frame * 0.05);
+    // нейроны: мягкое свечение без подписей и лишних обводок
     for (const n of nodes) {
-      const glow = 0.5 + 0.5 * Math.sin(stage.frame * 0.06 + n.phase);
-      const act = nodeAct.get(n.id) || 0;
-      const alpha = (0.3 + 0.28 * glow) * n.age + act * 0.55;
-      ctx.fillStyle = 'hsla(' + n.hue + ', ' + (act > 0.05 ? 90 : 62) + '%, ' +
-        (60 + glow * 12 + act * 12).toFixed(0) + '%, ' + Math.min(1, alpha).toFixed(3) + ')';
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, (n.r + breathe * 0.6) * (1 + act * 0.7), 0, Math.PI * 2);
-      ctx.fill();
-      if (act > 0.35) {
-        ctx.strokeStyle = 'hsla(' + n.hue + ', 90%, 80%, ' + (0.2 + act * 0.5).toFixed(2) + ')';
-        ctx.lineWidth = 0.9;
-        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 5 + act * 5, 0, Math.PI * 2); ctx.stroke();
-        ctx.fillStyle = 'hsla(' + n.hue + ', 90%, 86%, ' + (0.35 + act * 0.5).toFixed(2) + ')';
-        ctx.font = '9px ' + stage.font;
-        ctx.fillText(act.toFixed(2), n.x + n.r + 6, n.y - 4);
-      } else if (n.degree >= 5) {
-        ctx.strokeStyle = 'hsla(' + n.hue + ', 80%, 75%, .18)';
+      const act = Math.max(nodeAct.get(n.id) || 0, n.activation * (0.3 + stage.energy * 0.4), n.energy * 0.8);
+      const glow = 0.5 + 0.5 * Math.sin(stage.frame * 0.03 + n.phase);
+      const alpha = Math.min(1, (0.26 + 0.18 * glow) * n.age + act * 0.6);
+      ctx.fillStyle = 'hsla(' + n.hue + ', ' + (act > 0.05 ? 82 : 58) + '%, ' +
+        (62 + glow * 8 + act * 10).toFixed(0) + '%, ' + alpha.toFixed(3) + ')';
+      const rr = (n.r + glow * 0.5) * (1 + act * 0.5 + stage.energy * 0.08);
+      ctx.beginPath(); ctx.arc(n.x, n.y, rr, 0, Math.PI * 2); ctx.fill();
+      if (act > 0.3) {
+        ctx.strokeStyle = 'hsla(' + n.hue + ', 85%, 78%, ' + (0.12 + act * 0.35).toFixed(2) + ')';
         ctx.lineWidth = 0.8;
-        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4 + glow * 3, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4 + act * 4, 0, Math.PI * 2); ctx.stroke();
       }
     }
 
-    // ядро дышит вместе с голосом, полоса показывает уровень микрофона
-    const level = Math.max(0, Math.min(1, (voiceMode.level || 0) * 6));
-    stage.level += (level - stage.level) * 0.25;
-    if (els.voiceStage) els.voiceStage.style.setProperty('--level', stage.level.toFixed(3));
+    // ядро дышит вместе со сценой, полоса показывает уровень микрофона
+    if (els.voiceStage) {
+      els.voiceStage.style.setProperty('--level', stage.level.toFixed(3));
+      els.voiceStage.style.setProperty('--energy', stage.energy.toFixed(3));
+    }
     if (els.stageMeterFill) els.stageMeterFill.style.width = Math.round(stage.level * 100) + '%';
 
     const heard = els.input ? els.input.value.trim() : '';
     if (heard !== stage.heard) stageSetHeard(heard);
     const base = listening ? 'слушаю' : thinking ? 'думаю' : speaking ? 'говорю'
       : voiceMode.on ? 'пауза' : 'голосовой контур';
-    const label = base + waveLabel;
-    if (label !== stage.label) {
-      stage.label = label;
-      stageSetState(label, listening ? 'listening'
-        : (thinking || waveLabel) ? 'thinking' : speaking ? 'speaking' : '');
+    if (base !== stage.label) {
+      stage.label = base;
+      stageSetState(base, listening ? 'listening'
+        : thinking ? 'thinking' : speaking ? 'speaking' : '');
     }
     if (els.stageMicBtn) {
       const on = voiceMode.on ? 'true' : 'false';
@@ -6143,12 +6219,17 @@
   function openStage() {
     if (stage.on || !els.voiceStage) return;
     stage.on = true;
+    stage.lastLoad = 0;
+    stage.lastSonar = 0;
+    stage.frame = 0;
     els.voiceStage.hidden = false;
     document.body.classList.add('stage-open');
     stageResize();
     stageLoadGraph(true);
     clearInterval(stage.loadTimer);
-    stage.loadTimer = setInterval(() => stageLoadGraph(true), 12000);
+    stage.loadTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') stageLoadGraph(true);
+    }, 12000);
     stage.raf = requestAnimationFrame(stageStep);
     const s = currentSession();
     const list = s ? (messages[s.id] || []) : [];
@@ -6161,7 +6242,13 @@
     if (!stage.on) return;
     stage.on = false;
     stage.wave = null;
+    stage.thinkToken++;
     stage.activeEdge.clear();
+    stage.pulses = [];
+    stage.sonar = [];
+    stage.level = 0;
+    stage.energy = 0;
+    stage.label = '';
     if (els.voiceStage) els.voiceStage.hidden = true;
     document.body.classList.remove('stage-open');
     cancelAnimationFrame(stage.raf);
@@ -6178,7 +6265,20 @@
     voiceLoadSttStatus();
     els.voiceDialog.showModal();
   });
-  window.addEventListener('resize', () => { if (stage.on) stageResize(); });
+  window.addEventListener('resize', () => {
+    if (!stage.on) return;
+    clearTimeout(stage.resizeTimer);
+    stage.resizeTimer = setTimeout(() => { if (stage.on) stageResize(); }, 140);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!stage.on) return;
+    if (document.visibilityState === 'hidden') {
+      cancelAnimationFrame(stage.raf);
+      stage.raf = 0;
+    } else if (!stage.raf) {
+      stage.raf = requestAnimationFrame(stageStep);
+    }
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && stage.on && !(els.voiceDialog && els.voiceDialog.open)) closeStage();
   });

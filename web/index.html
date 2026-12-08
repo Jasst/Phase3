@@ -160,6 +160,8 @@
 
 <section class="voice-stage" id="voiceStage" hidden aria-label="Голосовой интерфейс">
   <canvas id="stageCanvas" aria-hidden="true"></canvas>
+  <div class="stage-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+  <div class="stage-vignette" aria-hidden="true"></div>
   <header class="stage-top">
     <div class="stage-brand"><span class="stage-mark">✦</span> ТРИПЛЕКСИЯ</div>
     <div class="stage-top-actions">
@@ -176,10 +178,15 @@
     <span class="core-orb"></span>
   </div>
   <div class="stage-controls">
-    <div class="stage-state" id="stageState" aria-live="polite">голосовой контур</div>
+    <div class="stage-caption" aria-hidden="true">
+      <p class="stage-heard" id="stageHeard"></p>
+      <p class="stage-reply" id="stageReply"></p>
+    </div>
+    <div class="stage-state" id="stageState" aria-live="polite"><span id="stageStateLabel">голосовой контур</span><i class="stage-state-fill" id="stageMeterFill" aria-hidden="true"></i></div>
     <button class="stage-mic" id="stageMicBtn" type="button" aria-pressed="false"
             aria-label="Начать разговор" title="Начать разговор">
       <span class="mic-ring" aria-hidden="true"></span>
+      <span class="mic-ring mic-ring-outer" aria-hidden="true"></span>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
       <span class="sr-only" id="stageMicLabel">Начать разговор</span>
     </button>
