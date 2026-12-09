@@ -19,6 +19,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import llm
 from .mcp_client import MCPClient, MemoryUnavailable, RemoteMemory
@@ -91,6 +92,75 @@ ASSISTANT_PERSONA = (
     "Итоговый ответ давай только текстом, когда всё нужное собрано и проверено."
 )
 
+CURRENT_TIME_RULES = (
+    "В отдельном системном блоке `[CURRENT_TIME]` сервер передаёт свежие текущие дату, время, "
+    "день недели, часовой пояс, локальное время сервера и UTC. Используй этот блок, а не память "
+    "обучения или устаревшие факты, для вопросов «сейчас», «сегодня», «завтра», «вчера», «через N …», "
+    "«какая дата» и «какое время». Вычисляй относительные даты и время от переданного снимка. "
+    "Если пользователь просит UTC, используй UTC; иначе отвечай в локальном часовом поясе сервера "
+    "и называй его. Не используй интернет-поиск только чтобы узнать текущие дату или время; "
+    "интернет-поиск нужен для внешних актуальных данных. Если часовой пояс пользователя влияет на "
+    "результат и не указан, коротко уточни его."
+)
+
+_WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def current_time_context(env: Optional[dict] = None, now=None) -> str:
+    """Свежий системный блок с временем сервера; `now` — для детерминированных тестов."""
+    if now is None:
+        utc_now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        utc_now = now.replace(tzinfo=timezone.utc)
+    else:
+        utc_now = now.astimezone(timezone.utc)
+
+    env = env or {}
+    configured_zone = str(env.get("PULSENET_TIMEZONE") or "").strip()
+    local_tz = None
+    if configured_zone:
+        try:
+            local_tz = ZoneInfo(configured_zone)
+        except ZoneInfoNotFoundError:
+            local_tz = None
+
+    if local_tz is not None:
+        local = utc_now.astimezone(local_tz)
+        timezone_label = configured_zone
+    else:
+        local = utc_now.astimezone()
+        timezone_label = "системный часовой пояс"
+
+    local_date = local.date().isoformat()
+    weekday = _WEEKDAYS_RU[local.weekday()]
+    raw_offset = local.strftime("%z") or "+0000"
+    utc_offset = raw_offset[:3] + ":" + raw_offset[3:]
+    return "\n".join((
+        "[CURRENT_TIME]",
+        f"Локальное время сервера: {local.isoformat(timespec='seconds')}",
+        f"UTC: {utc_now.isoformat(timespec='seconds')}",
+        f"Локальная дата: {local_date}",
+        f"День недели: {weekday}",
+        f"Часовой пояс: {timezone_label}",
+        f"Смещение UTC: {utc_offset}",
+        "Это снимок времени на момент отправки текущего запроса к модели.",
+    ))
+
+
+def messages_with_current_time(messages: List[dict], env: Optional[dict] = None) -> List[dict]:
+    """Добавить свежий `[CURRENT_TIME]` в системный блок каждого LLM-запроса, не меняя историю."""
+    result = list(messages)
+    time_block = CURRENT_TIME_RULES + "\n\n" + current_time_context(env)
+    if result and result[0].get("role") == "system":
+        first = dict(result[0])
+        existing = str(first.get("content") or "").rstrip()
+        first["content"] = existing + ("\n\n" if existing else "") + time_block
+        result[0] = first
+    else:
+        result.insert(0, {"role": "system", "content": time_block})
+    return result
+
+
 # Голосовой ход: ответ читают вслух. Инструменты остаются доступными, но итог
 # короткий: длинный markdown-ответ бесполезен в озвучке и долго генерируется.
 VOICE_MODE_RULES = (
@@ -98,9 +168,12 @@ VOICE_MODE_RULES = (
     "короткими фразами, с естественными паузами, без канцелярита. Достаточно 1–3 предложений "
     "простой речью: без markdown, списков, таблиц, кода и ссылок. Не начинай каждый ответ "
     "с вводных вроде «Конечно» или «Конечно же»; сразу переходи к сути. "
-    "Инструменты (поиск в интернете, память, файлы) по-прежнему доступны: если нужны свежие "
-    "данные, сначала вызови их, затем дай короткий итог. Главное называй сразу, детали "
-    "опускай, уточнение предлагай одной фразой."
+    "Инструменты (поиск в интернете, память, файлы, действия) по-прежнему доступны. "
+    "Краткость относится к итогу, а не к запрету вызывать инструменты. Если пользователь явно "
+    "просит найти, проверить, посмотреть, записать, изменить или выполнить, сначала вызови "
+    "подходящий инструмент, затем дай короткий итог; не имитируй результат и не говори «не могу», "
+    "если инструмент есть. Если нужны свежие данные, сначала вызови поиск. Главное называй сразу, "
+    "детали опускай, уточнение предлагай одной фразой."
 )
 
 
@@ -1235,7 +1308,8 @@ class App:
                     native_calls.extend(text)
 
             with self._llm_slot:
-                self.backend.stream(target, messages, tok, cancelled=cancelled, **stream_kwargs)
+                self.backend.stream(target, messages_with_current_time(messages, self.env), tok,
+                                    cancelled=cancelled, **stream_kwargs)
             if getattr(self.backend, "last_native_unsupported", False) and native_tools is not None:
                 native_tools = None
                 stream_kwargs.pop("tools", None)
@@ -1918,7 +1992,7 @@ class App:
                         kwargs["reasoning_effort"] = "none"
                     if tool_list and supported("tools"):
                         kwargs["tools"] = tool_list
-                    self.backend.stream(rel, msgs, sink, **kwargs)
+                    self.backend.stream(rel, messages_with_current_time(msgs, self.env), sink, **kwargs)
                     if getattr(self.backend, "last_native_unsupported", False):
                         flags["native_unsupported"] = True
                     err = None

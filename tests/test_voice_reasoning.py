@@ -4,6 +4,7 @@ import json
 
 import pulsenet.llm as llm
 from pulsenet.app import VOICE_MODE_RULES
+from pulsenet.tools import Outcome
 from tests.test_model_stability import _app
 
 
@@ -42,6 +43,42 @@ def test_voice_mode_disables_reasoning_without_forcing_brief_answers(tmp_path):
     assert seen[0][1]["reasoning_effort"] == "none"
     system = next(m["content"] for m in seen[0][0] if m["role"] == "system")
     assert VOICE_MODE_RULES not in system
+
+
+def test_voice_mode_does_not_remove_tool_catalog(tmp_path):
+    app = _app(tmp_path)
+    app.mcp_tools_enabled = False
+    app.memory_enabled = False
+    app.selfdev_enabled = False
+    app.env["TOOL_NATIVE"] = "1"
+    app.limits["native_max"] = 0
+    sent_tools = []
+    executed_tools = []
+
+    def script(model, messages, on_delta, cancelled, **kwargs):
+        sent_tools.append(kwargs.get("tools") or [])
+        if len(sent_tools) == 1:
+            on_delta("native_tool_calls", [{
+                "id": "call1", "name": "web_search", "arguments": {"query": "проверка"},
+            }])
+        else:
+            on_delta("token", "ok")
+
+    def run_tool(tools, name, args, on_delta, step=0):
+        executed_tools.append(name)
+        return Outcome(True, "результат поиска", label="Поиск")
+
+    app.backend.stream = script
+    app._call_tool = run_tool
+    app.chat("найди последние новости", "voice-tools", lambda kind, payload: None,
+             web=True, voice=True, voice_mode=True)
+
+    tool_names = {
+        item.get("function", {}).get("name")
+        for item in sent_tools[0]
+    }
+    assert "web_search" in tool_names
+    assert executed_tools == ["web_search"]
 
 
 def test_stream_reasoning_effort_is_optional(monkeypatch):
