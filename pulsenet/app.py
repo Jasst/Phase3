@@ -31,6 +31,8 @@ from .triplex.limbic import LimbicStore
 from .triplex import voice as graph_voice
 from .triplex import chain as graph_chain
 from .triplex.chain import ChainState, ChainStore
+from .triplex import trajectory as conversation_trajectory
+from .triplex.trajectory import ConversationTrajectory
 from .selfdev import Episode, EpisodeStore, SkillLedger, run_debate
 from .selfdev.consensus import as_system_block
 from .toolcalls import (COMMANDS, MAX_CALLS_PER_STEP, ToolCallFilter, agent_limits, find_bare_call,
@@ -328,6 +330,10 @@ class App:
         # RAM-копия не должна расти вместе со всей перепиской пользователя.
         self.history_max = int(_env_num(self.env, "AGENT_HISTORY_TURNS", 40, 4, 5000))
         self.history_lock = threading.Lock()
+        # Phase6: явное состояние траектории каждой беседы. Ключ — (uid, chat_id);
+        # новейшая реплика пользователя может в любой момент перестроить маршрут.
+        self._trajectories: Dict[tuple, ConversationTrajectory] = {}
+        self._trajectory_lock = threading.Lock()
         # Подключается сервером (make_server): источник полной истории для гидратации
         # RAM-контекста после перезапуска процесса.
         self.chat_store = None
@@ -1471,13 +1477,15 @@ class App:
                 used += len(part) + 2
         return "\n\n".join(kept)
 
-    def memory_context(self, message: str) -> str:
+    def memory_context(self, message: str, query: Optional[str] = None) -> str:
+        """Добавить релевантную память; ``query`` может учитывать контекст беседы/смену фокуса."""
         if not self.memory_enabled:
             return ""
         if time.monotonic() < self._mcp_cool_until:
             return ""                             # сервер памяти недавно не отвечал: не ждём его каждый ход
+        recall_query = (query or message or "").strip() or message
         try:
-            ctx = self.memory.recall(message, remember_thought=False)["context"]
+            ctx = self.memory.recall(recall_query, remember_thought=False)["context"]
         except Exception as exc:                  # noqa: BLE001
             if isinstance(exc, MemoryUnavailable):
                 self._mcp_cool_until = time.monotonic() + self.limits["mcp_cooldown"]
@@ -1486,6 +1494,7 @@ class App:
         if not ctx:
             return ""
         return ("Факты и фрагменты из памяти пользователя (используй, только если относятся к вопросу; "
+                "текущая реплика и смена фокуса пользователя важнее старого контекста; "
                 "источники указаны):\n" + ctx)
 
     def _tool_recall(self, query: str, k: int, scope: str = "", remember_thought: bool = True) -> dict:
@@ -1541,6 +1550,13 @@ class App:
 
     # ---------- чат ----------
 
+    def get_trajectory(self, uid: Optional[str], chat_id: str) -> dict:
+        """Текущее объяснимое состояние траектории беседы (без скрытых рассуждений)."""
+        key = self._task_key(uid, chat_id)
+        with self._trajectory_lock:
+            trajectory = self._trajectories.get(key)
+            return trajectory.to_dict() if trajectory else ConversationTrajectory(conversation_id=":".join(key)).to_dict()
+
     # ---------- durable-план ----------
 
     @staticmethod
@@ -1573,8 +1589,18 @@ class App:
             self.log_error("задачи: чтение", exc)
             return []
 
+    def _task_reset(self, uid: Optional[str], chat_id: str, goal: str = "") -> None:
+        """Очистить старый маршрут при смене траектории, не удаляя артефакты/историю."""
+        if self.tasks is None:
+            return
+        key_uid, key_chat = self._task_key(uid, chat_id)
+        try:
+            self.tasks.reset(key_uid, key_chat, goal=goal)
+        except Exception as exc:                  # noqa: BLE001 — чат не зависит от durable-плана
+            self.log_error("план задачи: сброс траектории", exc)
+
     def _task_saver(self, uid: Optional[str], chat_id: str, goal: str,
-                    current: Optional[dict]) -> Callable[[List[dict]], None]:
+                    current: Optional[dict], reset: bool = False) -> Callable[[List[dict]], None]:
         """Замкнуть todo_write на TaskStore: каждый вызов плана сразу durable."""
         key_uid, key_chat = self._task_key(uid, chat_id)
         state = {"rec": current}
@@ -1584,9 +1610,14 @@ class App:
                 return
             done = bool(items) and all(str(i.get("status") or "") == "done" for i in items)
             rec = state["rec"] or {}
-            # Продолжение активной задачи не переписывает её цель словом «продолжай».
-            new_goal = (rec.get("goal") or "") if rec.get("status") == "active" and not done \
-                else (goal or rec.get("goal") or "")
+            if reset:
+                # Пользователь сменил траекторию: старая цель не защищается от замены.
+                new_goal = goal or rec.get("goal") or ""
+            elif rec.get("status") == "active" and not done:
+                # Продолжение активной задачи не переписывает её цель словом «продолжай».
+                new_goal = rec.get("goal") or ""
+            else:
+                new_goal = goal or rec.get("goal") or ""
             try:
                 state["rec"] = self.tasks.save(key_uid, key_chat, goal=new_goal, plan=items,
                                                status="done" if done else "active")
@@ -1792,11 +1823,27 @@ class App:
         # Инструменты: локальные + динамический каталог MCP (image_generate, triplex_*, ...).
         mcp_specs = self._mcp_tool_specs()
         memory_scope = f"chat:{uid or 'anon'}:{chat_id or 'default'}"
+
+        # Phase6: на каждом ходу пересматриваем траекторию. Явная пользовательская
+        # смена курса отменяет старый маршрут; память и выбор инструментов идут по новому фокусу.
+        trajectory_key = self._task_key(uid, chat_id)
+        history_before = self._history(chat_id, uid=uid)
+        with self._trajectory_lock:
+            previous_trajectory = self._trajectories.get(trajectory_key)
+            trajectory = conversation_trajectory.advance(
+                previous_trajectory, message, history_before, conversation_id=":".join(trajectory_key))
+            self._trajectories[trajectory_key] = trajectory
+        trajectory_changed = trajectory.transition in ("pivot", "reset")
+        trajectory_goal = trajectory.goal or message
+
         # Durable-план: незавершённая задача прошлого хода поднимается и в tools.todos,
         # и в системный контекст, чтобы модель продолжала, а не начинала заново.
         plan_rec = self._task_get(uid, chat_id)
+        if trajectory_changed and plan_rec and plan_rec.get("status") == "active":
+            self._task_reset(uid, chat_id, goal=trajectory.goal)
+            plan_rec = self._task_get(uid, chat_id)
         resume_plan = plan_rec if plan_rec and plan_rec.get("status") == "active" else None
-        plan_save = self._task_saver(uid, chat_id, message, plan_rec)
+        plan_save = self._task_saver(uid, chat_id, trajectory_goal, plan_rec, reset=trajectory_changed)
         tools = ChatTools(recall=lambda q, k: self._tool_recall(q, k, scope=memory_scope, remember_thought=True),
                           remember=lambda text: self._tool_remember(text, chat_id, uid=uid),
                           mcp_call=self._mcp_tool_call if self.mcp_tools_enabled else None,
@@ -1843,7 +1890,8 @@ class App:
                     plan_text = " ".join([str(resume_plan.get("goal") or "")] + [
                         str(i.get("text") or "") for i in resume_plan.get("plan") or []
                         if isinstance(i, dict)])
-                native_names = select_tools(message + " " + plan_text, names, specs,
+                tool_query = " ".join(x for x in (message, trajectory.goal, trajectory.focus, plan_text) if x)
+                native_names = select_tools(tool_query, names, specs,
                                             limit=tool_budget, usage=self._tool_usage_snapshot())
             native_tools = [{"type": "function", "function": {
                 "name": n,
@@ -1885,13 +1933,15 @@ class App:
         ident = self._identity_context(uid)
         if ident:
             system.append(ident)
+        trajectory_query = conversation_trajectory.memory_query(user_text, history_before, trajectory)
         # Оставляем место персоне, инструкциям инструментов и протоколу оркестрации.
-        rules = self._agent_context(user_text, names,
+        rules = self._agent_context(trajectory_query, names,
                                     budget=lim["system_max"] - 2600, plan=resume_plan,
                                     tools=tools)
         if rules:
             system.append(rules)
-        mem = self.memory_context(user_text)
+        system.append(conversation_trajectory.system_block(trajectory))
+        mem = self.memory_context(user_text, query=trajectory_query)
         if mem:
             system.append(mem)
         if names:
@@ -1913,7 +1963,7 @@ class App:
             system_text = _fit_text(system_text, system_cap)
             fit_notes.append(f"системный контекст сокращён: {before} → {len(system_text)} симв.")
         messages: List[dict] = [{"role": "system", "content": system_text}] if system_text else []
-        messages += self._history(chat_id, uid=uid)
+        messages += history_before
         content = user_text + ("\n\n" + note if note else "")
         messages.append({"role": "user", "content": content})
         # История — самое дешёвое, что можно убрать без потери текущего вопроса.

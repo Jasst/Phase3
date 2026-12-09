@@ -121,6 +121,21 @@ class TaskStore:
                 "SELECT * FROM tasks WHERE uid = ? AND chat_id = ?", (uid, chat_id)).fetchone()
             return self._row(row)
 
+    def reset(self, uid: str, chat_id: str, *, goal: str = "") -> Optional[dict]:
+        """Очистить маршрут/цель при смене траектории; артефакты и журнал шагов не удаляем."""
+        uid, chat_id = uid or "", chat_id or ""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM tasks WHERE uid = ? AND chat_id = ?", (uid, chat_id)).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE tasks SET goal = ?, plan = '[]', status = 'active', "
+                "version = version + 1, updated_at = ? WHERE task_id = ?",
+                (goal or "", time.time(), row["task_id"]))
+            self._db.commit()
+            return self.get(uid, chat_id)
+
     def add_step(self, uid: str, chat_id: str, step: dict) -> Optional[dict]:
         """Дописать запись о ходе. Хранится только хвост, чтобы база не росла вечно."""
         with self._lock:
