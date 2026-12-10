@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import ast
 import glob
 import os
 import re
@@ -30,6 +31,101 @@ DENY_NAME = re.compile(
     r"(^\.|secret|passw|credential|^id_rsa|\.pem$|\.key$|"
     r"^tokens?\.sqlite|^mcp_token\.key$|^auth\.db$)", re.I)
 HISTORY_DIR = ".file_history"
+MAX_OUTLINE_SYMBOLS = 200
+
+# Универсальный outline для языков без AST: только объявления верхнего уровня,
+# чтобы карта файла оставалась компактной и не заменяла чтение тела.
+_RE_JS = (
+    (re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)"), "function"),
+    (re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)"), "class"),
+    (re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*="), "const"),
+)
+# Запасной путь для Python с синтаксической ошибкой: AST недоступен, но def/class видны.
+_RE_PY = (
+    (re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)"), "function"),
+    (re.compile(r"^\s*class\s+([A-Za-z_]\w*)"), "class"),
+)
+_RE_MD = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_RE_SECTION = re.compile(r"^\s*(?:\[[^\]]+\]|[A-Za-z_][\w.-]*:)\s*\S")
+
+
+class _OutlineVisitor(ast.NodeVisitor):
+    """Компактный список определений Python: классы, функции и импорты верхнего уровня."""
+
+    def __init__(self) -> None:
+        self.out: List[dict] = []
+        self.stack: List[str] = []
+
+    def _add(self, node: ast.AST, kind: str, name: str, signature: str = "") -> None:
+        start = min([d.lineno for d in getattr(node, "decorator_list", ()) if hasattr(d, "lineno")]
+                    + ([node.lineno] if hasattr(node, "lineno") else [1]))
+        self.out.append({"kind": kind, "name": name, "qualname": ".".join(self.stack + [name]),
+                         "line": start, "start": start,
+                         "end": getattr(node, "end_lineno", None) or start,
+                         "signature": signature})
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        bases = ", ".join(ast.unparse(b) if hasattr(ast, "unparse") else getattr(b, "id", "?")
+                          for b in node.bases)
+        self._add(node, "class", node.name, f"({bases})" if bases else "")
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    def _visit_def(self, node: ast.AST) -> None:
+        sig = ""
+        if hasattr(ast, "unparse"):
+            try:
+                sig = f"({ast.unparse(node.args)})"  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 — сигнатура не критична для карты
+                sig = "(...)"
+        self._add(node, "function", node.name, sig)
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        if not self.stack:
+            self._add(node, "import", ", ".join(
+                a.name + (f" as {a.asname}" if a.asname else "") for a in node.names))
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if not self.stack:
+            names = ", ".join(a.name + (f" as {a.asname}" if a.asname else "")
+                              for a in node.names)
+            self._add(node, "import", f"{node.module or '.'}: {names}")
+
+
+def _regex_outline(text: str, ext: str) -> List[dict]:
+    out: List[dict] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if ext == ".md":
+            m = _RE_MD.match(line)
+            if m:
+                out.append({"kind": "heading", "name": m.group(2).strip(),
+                            "qualname": m.group(2).strip(), "line": n, "start": n, "end": n,
+                            "signature": f" (h{len(m.group(1))})"})
+            continue
+        if ext in (".js", ".jsx", ".ts", ".tsx", ".vue", ".py", ".pyi"):
+            # Без AST для Python definitions всё равно полезнее, чем пустая карта.
+            for rx, kind in (_RE_PY if ext.startswith(".py") else _RE_JS):
+                m = rx.match(line)
+                if m:
+                    out.append({"kind": kind, "name": m.group(1), "qualname": m.group(1),
+                                "line": n, "start": n, "end": n, "signature": ""})
+                    break
+            continue
+        if _RE_SECTION.match(line):
+            out.append({"kind": "section", "name": line.strip()[:80],
+                        "qualname": line.strip()[:80], "line": n, "start": n, "end": n,
+                        "signature": ""})
+    return out
 
 
 class FileError(ValueError):
@@ -184,6 +280,65 @@ class FileSandbox:
                 break
         return {"status": "ok", "hits": hits, "truncated": extra}
 
+    def outline(self, path: str, limit: int = MAX_OUTLINE_SYMBOLS) -> dict:
+        """Карта файла: определения и заголовки с номерами строк.
+
+        Это дешёвый способ понять структуру, не читая файл целиком: модель
+        выбирает нужный символ и запрашивает только его через file_symbol.
+        Для Python используется AST, для остальных языков — компактные regex.
+        """
+        name, full, rel = self.resolve(path)
+        if not os.path.isfile(full):
+            raise FileError(f"файл не найден: {rel}")
+        if os.path.getsize(full) > MAX_READ_BYTES:
+            raise FileError(f"файл больше {MAX_READ_BYTES} байт")
+        with open(full, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        ext = os.path.splitext(full)[1].lower()
+        symbols: List[dict] = []
+        if ext in (".py", ".pyi"):
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                pass
+            else:
+                visitor = _OutlineVisitor()
+                visitor.visit(tree)
+                symbols = visitor.out
+        if not symbols:
+            symbols = _regex_outline(text, ext)
+        limit = max(1, min(int(limit), MAX_OUTLINE_SYMBOLS))
+        return {"status": "ok", "root": name, "path": rel, "abs_path": full,
+                "lines_total": len(text.splitlines()), "symbols": symbols[:limit],
+                "matched": len(symbols), "truncated": len(symbols) > limit}
+
+    def symbol(self, path: str, symbol: str, context: int = 2) -> dict:
+        """Фрагмент файла по имени символа из outline: строки start-context..end+context."""
+        needle = (symbol or "").strip()
+        if not needle:
+            raise FileError("пустое имя символа")
+        data = self.outline(path, limit=MAX_OUTLINE_SYMBOLS)
+        items = data["symbols"]
+        exact = [s for s in items if s.get("name") == needle
+                 or s.get("qualname", "").split(".")[-1] == needle]
+        if not exact:
+            exact = [s for s in items if needle.lower() in str(s.get("name") or "").lower()]
+        if not exact:
+            names = ", ".join(str(s.get("name")) for s in items[:12]) or "нет определений"
+            raise FileError(f"символ «{needle}» не найден. В файле: {names}")
+        chosen = exact[0]
+        name, full, rel = self.resolve(path)
+        if os.path.getsize(full) > MAX_READ_BYTES:
+            raise FileError(f"файл больше {MAX_READ_BYTES} байт")
+        with open(full, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        context = max(0, min(int(context), 10))
+        start = max(1, int(chosen.get("start") or chosen.get("line") or 1) - context)
+        end = min(len(lines), int(chosen.get("end") or chosen.get("line") or start) + context)
+        return {"status": "ok", "root": name, "path": rel, "abs_path": full,
+                "symbol": chosen, "lines_total": len(lines), "from": start, "to": end,
+                "text": "\n".join(f"{i:5d}  {lines[i - 1]}" for i in range(start, end + 1))}
+
     # ---------- запись ----------
 
     def _backup(self, base: str, rel: str, full: str) -> str:
@@ -197,26 +352,10 @@ class FileSandbox:
             dst.write(src.read())
         return dest
 
-    def write(self, path: str, content: str, patch: bool = False,
-              old: str = "", new: str = "") -> dict:
-        name, full, rel = self.resolve(path, write=True)
-        if os.path.isdir(full):
-            raise FileError("путь указывает на каталог")
-        if os.path.splitext(full)[1].lower() not in TEXT_EXT:
-            raise FileError("расширение не входит в разрешённые текстовые файлы")
+    def _save(self, name: str, full: str, rel: str, text: str) -> dict:
+        """Атомарная запись в разрешённый корень с бэкапом прежней версии."""
         base = self.write_roots[name]
         existed = os.path.isfile(full)
-        if patch:
-            if not existed:
-                raise FileError(f"файл не найден: {rel}")
-            with open(full, "r", encoding="utf-8", errors="replace") as fh:
-                body = fh.read()
-            count = body.count(old or "")
-            if not old or count != 1:
-                raise FileError(f"фрагмент встречается {count} раз(а); нужен ровно один")
-            text = body.replace(old, new, 1)
-        else:
-            text = str(content or "")
         if len(text.encode("utf-8")) > MAX_WRITE_BYTES:
             raise FileError(f"содержимое больше {MAX_WRITE_BYTES} байт")
         backup = self._backup(base, rel, full) if existed else ""
@@ -228,3 +367,56 @@ class FileSandbox:
         return {"status": "ok", "root": name, "path": rel, "abs_path": full,
                 "existed": existed, "bytes": len(text.encode("utf-8")),
                 "backup": os.path.relpath(backup, base).replace("\\", "/") if backup else ""}
+
+    def write(self, path: str, content: str, patch: bool = False,
+              old: str = "", new: str = "") -> dict:
+        name, full, rel = self.resolve(path, write=True)
+        if os.path.isdir(full):
+            raise FileError("путь указывает на каталог")
+        if os.path.splitext(full)[1].lower() not in TEXT_EXT:
+            raise FileError("расширение не входит в разрешённые текстовые файлы")
+        if patch:
+            if not os.path.isfile(full):
+                raise FileError(f"файл не найден: {rel}")
+            with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                body = fh.read()
+            count = body.count(old or "")
+            if not old or count != 1:
+                raise FileError(f"фрагмент встречается {count} раз(а); нужен ровно один")
+            text = body.replace(old, new, 1)
+        else:
+            text = str(content or "")
+        return self._save(name, full, rel, text)
+
+    def multi_patch(self, path: str, edits: List[dict]) -> dict:
+        """Несколько точечных замен за один вызов и одну атомарную запись.
+
+        Все фрагменты проверяются до записи: если хотя бы один не найден или
+        встречается больше одного раза, файл остаётся нетронутым. Это дешевле,
+        чем серия file_patch, и не оставляет промежуточных состояний.
+        """
+        if not isinstance(edits, list) or not edits:
+            raise FileError("edits: нужен непустой список {old, new}")
+        name, full, rel = self.resolve(path, write=True)
+        if os.path.isdir(full):
+            raise FileError("путь указывает на каталог")
+        if os.path.splitext(full)[1].lower() not in TEXT_EXT:
+            raise FileError("расширение не входит в разрешённые текстовые файлы")
+        if not os.path.isfile(full):
+            raise FileError(f"файл не найден: {rel}")
+        with open(full, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        for n, item in enumerate(edits, 1):
+            if not isinstance(item, dict):
+                raise FileError(f"edits[{n}]: нужен объект {{old, new}}")
+            old = str(item.get("old") or "")
+            new = str(item.get("new") or "")
+            if not old:
+                raise FileError(f"edits[{n}]: пустой old")
+            count = text.count(old)
+            if count != 1:
+                raise FileError(f"edits[{n}]: фрагмент встречается {count} раз(а); нужен ровно один")
+            text = text.replace(old, new, 1)
+        out = self._save(name, full, rel, text)
+        out["edits"] = len(edits)
+        return out

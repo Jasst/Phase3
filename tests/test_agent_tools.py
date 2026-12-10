@@ -54,11 +54,13 @@ def test_agent_limits_defaults_and_overrides():
     lim = agent_limits({})
     assert (lim["max_rounds"], lim["hard_cap"], lim["max_calls"]) == (6, 8, 12)
     assert lim["reflection_budget"] == 2 and lim["result_chars"] == 1200
+    assert lim["sub_timeout"] == 180
     lim = agent_limits({"AGENT_MAX_ROUNDS": "9", "AGENT_MAX_CALLS": "3",
-                        "TOOL_RESULT_CONTEXT_CHARS": "50"})
+                        "TOOL_RESULT_CONTEXT_CHARS": "50", "SUBAGENT_TIMEOUT_SECONDS": "30"})
     assert lim["max_rounds"] == 7          # потолок параметра
     assert lim["hard_cap"] >= lim["max_rounds"]
     assert lim["max_calls"] == 3 and lim["result_chars"] == 200
+    assert lim["sub_timeout"] == 30
 
 
 def test_agent_limits_zero_means_unlimited():

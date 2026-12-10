@@ -35,15 +35,16 @@ from .triplex import trajectory as conversation_trajectory
 from .triplex.trajectory import ConversationTrajectory
 from .selfdev import Episode, EpisodeStore, SkillLedger, run_debate
 from .selfdev.consensus import as_system_block
-from .toolcalls import (COMMANDS, MAX_CALLS_PER_STEP, ToolCallFilter, agent_limits, find_bare_call,
+from .toolcalls import (COMMANDS, ToolCallFilter, agent_limits, find_bare_call,
                          find_bare_call_span, compact_model_text, parse_calls, parse_command,
                          strip_native_calls, tool_result_block)
-from .tools import (SEQUENTIAL_TOOLS, SUBAGENT_DENY, ChatTools, Outcome, catalog,
-                    instructions, select_tools)
+from .tools import (SEQUENTIAL_TOOLS, SUBAGENT_DENY, SUBAGENT_PROFILES, ChatTools, Outcome,
+                    catalog, instructions, profile_tools, select_agent_profile, select_tools,
+                    subagent_catalog)
 from .task_store import TaskStore
 from .unified_mcp.store import IdentityStore
 from .tts import make_tts
-from .stt import STTError, make_stt
+from .stt import make_stt
 from .workspace import Workspace
 from .filetools import FileSandbox, parse_roots as parse_file_roots
 
@@ -67,7 +68,7 @@ CYCLE_ROUNDS = 3
 TOOL_LOOP_ARGS = ("text", "query", "url", "prompt", "message", "task", "goal", "question")
 # Сколько символов рабочего пространства можно отдать системе: длинный скил не должен
 # вытеснять персону и инструкции инструментов при общей обрезке system_max.
-AGENT_CONTEXT_MAX = 8000
+AGENT_CONTEXT_MAX = 10000
 
 
 def tool_loop_signature(name: str, args: dict) -> str:
@@ -179,12 +180,13 @@ VOICE_MODE_RULES = (
 )
 
 
-WORKSPACE_TOOLS_NAMES = ("skill_list", "skill_read", "skill_write", "skill_patch",
+WORKSPACE_TOOLS_NAMES = ("skill_list", "skill_search", "skill_read", "skill_write", "skill_patch",
                          "note_write", "note_append", "note_read", "note_list", "todo_write")
 PLAN_TOOL_NAME = "todo_write"
 WORKFLOW_HINT = (
     "Как работать с навыками и заметками: "
     "1) перед задачей, похожей на навык из списка ниже, загрузи его через skill_read и следуй шагам; "
+    "если имя навыка неизвестно, сначала skill_search по задаче; "
     "2) если нашёл последовательность, которая сработала и повторяется, сохрани её навыком через "
     "skill_write (короткие шаги, без личных данных и секретов); если навык устарел — skill_patch; "
     "3) заметки для себя о работе и о пользователе, а также выводы из ошибок — note_write с kind=self; "
@@ -267,6 +269,22 @@ def _msg_size(msg: dict) -> int:
     return size
 
 
+def _shorten_old_result(body: str, keep: int = 600) -> str:
+    """Старый результат инструмента: сохранить начало, конец и пометку об архиве.
+
+    Раньше оставались только первые 300 символов, поэтому хвост с итогом и
+    ``tool_result_read id=...`` терялся. Теперь середина заменяется пометкой,
+    а конец (вывод и id архива) остаётся доступным модели.
+    """
+    body = str(body or "")
+    if len(body) <= keep:
+        return body
+    marker = "\n…(старый результат сокращён; начало и конец сохранены, полный — в архиве)…\n"
+    head = max(160, keep * 3 // 5)
+    tail = max(120, keep - head - len(marker))
+    return body[:head] + marker + body[-tail:]
+
+
 def _fit_messages(messages: List[dict], limit: int) -> List[str]:
     """Держит запрос в бюджете символов (AGENT_CONTEXT_MAX_CHARS) перед каждым запросом к модели.
 
@@ -284,13 +302,13 @@ def _fit_messages(messages: List[dict], limit: int) -> List[str]:
         if size <= limit:
             break
         body = str(m.get("content") or "")
-        if m.get("role") == "user" and "<tool_result" in body and len(body) > 400:
-            short = body[:300] + "\n…(старый результат сокращён)"
+        if m.get("role") == "user" and "<tool_result" in body and len(body) > 600:
+            short = _shorten_old_result(body)
             size -= len(body) - len(short)
             m["content"] = short
             notes.append("старые результаты инструментов сокращены")
-        elif m.get("role") == "tool" and len(body) > 400:
-            short = body[:300] + "\n…(старый результат сокращён)"
+        elif m.get("role") == "tool" and len(body) > 600:
+            short = _shorten_old_result(body)
             size -= len(body) - len(short)
             m["content"] = short
             notes.append("старые native-результаты инструментов сокращены")
@@ -1219,23 +1237,41 @@ class App:
         return self._chains.for_uid(key).to_dict()
 
     def _run_subagent(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
-                      on_delta, cancelled, origin: str = "", reasoning_effort=None) -> Outcome:
+                      on_delta, cancelled, origin: str = "", reasoning_effort=None,
+                      profile: str = "auto") -> Outcome:
         """Субагент: отдельный короткий цикл с тем же LLM. Его вызовы видны в трассе (поле sub).
         Ошибка модели или инструмента не роняет родительский ход: возвращается как результат."""
         try:
             return self._run_subagent_impl(task, tools, names, requested, on_delta, cancelled, origin,
-                                           reasoning_effort=reasoning_effort)
+                                           reasoning_effort=reasoning_effort, profile=profile)
         except Exception as exc:                  # noqa: BLE001
             self.log_error("субагент", exc)
             return Outcome(False, f"Субагент не выполнил задачу: {exc}. Сделай это сам или ответь по имеющемуся.",
                            label=f"Субагент: «{_preview(task, 60)}»", detail="ошибка")
 
     def _run_subagent_impl(self, task: str, tools: ChatTools, names: List[str], requested: List[str],
-                           on_delta, cancelled, origin: str = "", reasoning_effort=None) -> Outcome:
-        allowed = [n for n in names if n not in SUBAGENT_DENY]
-        if requested:
-            allowed = [n for n in allowed if n in requested] or allowed
+                           on_delta, cancelled, origin: str = "", reasoning_effort=None,
+                           profile: str = "auto") -> Outcome:
         sid = "s" + uuid.uuid4().hex[:6]
+        # Профиль выбирает вызывающий агент; auto — эвристика по тексту подзадачи.
+        # Ограничение профиля — это не только промпт: недоступные инструменты
+        # действительно не попадают в каталог субагента.
+        available = [n for n in names if n not in SUBAGENT_DENY]
+        if profile in ("", "auto"):
+            profile = select_agent_profile(task, available)
+        if profile not in SUBAGENT_PROFILES:
+            profile = "general"
+        allowed = profile_tools(profile, available)
+        if requested:
+            narrowed = [n for n in allowed if n in requested]
+            allowed = narrowed or allowed
+        if not allowed:
+            return Outcome(False, "Субагенту не доступен ни один инструмент.", label="Субагент")
+        profile_persona = str((SUBAGENT_PROFILES.get(profile) or {}).get("persona") or "")
+        deadline = time.monotonic() + float(self.limits["sub_timeout"])
+
+        def sub_cancelled() -> bool:
+            return bool(cancelled and cancelled()) or time.monotonic() > deadline
         lim = self.limits
         sub_rounds = lim["sub_rounds"]          # 0 — пока не вернёт текст
         per_step = lim["calls_per_step"] or 10 ** 6
@@ -1275,7 +1311,9 @@ class App:
                 primary[_n] = _req[0]
             elif "query" in ((_s.get("parameters") or {}).get("properties") or {}):
                 primary[_n] = "query"
-        system = SUBAGENT_PERSONA
+        system = SUBAGENT_PERSONA + f"\nПрофиль: {profile}."
+        if profile_persona:
+            system += "\n" + profile_persona
         if origin:
             system += f"\n\nОбщий вопрос пользователя (для контекста, не отвечай на него целиком): {_preview(origin, 600)}"
         ins = instructions(allowed, specs, native=bool(native_tools))
@@ -1299,7 +1337,7 @@ class App:
 
         calls = 0
         final = ""
-        while not cancelled():
+        while not sub_cancelled():
             emit_sub_step("start", "running", f"Субагент · шаг {rnd + 1}",
                           f"подзадача: {_preview(task, 120)}")
             _fit_messages(messages, lim["context_max"])
@@ -1315,7 +1353,7 @@ class App:
 
             with self._llm_slot:
                 self.backend.stream(target, messages_with_current_time(messages, self.env), tok,
-                                    cancelled=cancelled, **stream_kwargs)
+                                    cancelled=sub_cancelled, **stream_kwargs)
             if getattr(self.backend, "last_native_unsupported", False) and native_tools is not None:
                 native_tools = None
                 stream_kwargs.pop("tools", None)
@@ -1391,12 +1429,23 @@ class App:
                     except Exception as exc:          # noqa: BLE001 — сбой инструмента не срывает субагента
                         out = Outcome(False, f"Ошибка инструмента {name}: {exc}", label="Инструмент",
                                       detail=_preview(str(exc), 120))
-                body, truncated, _ = compact_model_text(out.text, lim["result_chars"])
+                result_cap = lim["result_chars"]
+                if name == "tool_result_read":
+                    try:
+                        requested_cap = int((args or {}).get("limit") or 4000)
+                    except (TypeError, ValueError):
+                        requested_cap = 4000
+                    result_cap = max(result_cap, min(8000, requested_cap))
+                body, truncated, _ = compact_model_text(out.text, result_cap)
+                note = ""
+                if truncated and name != "tool_result_read":
+                    rid = tools.archive_result(name, out.text)
+                    note = f"…(полный результат: tool_result_read id={rid})"
                 if use_native:
-                    tool_msgs.append({"role": "tool",
-                                      "tool_call_id": call.get("id") or "", "content": body})
+                    tool_msgs.append({"role": "tool", "tool_call_id": call.get("id") or "",
+                                      "content": body + (f"\n{note}" if note else "")})
                 else:
-                    blocks.append(tool_result_block(name, body, lim["result_chars"]))
+                    blocks.append(tool_result_block(name, body, result_cap, note=note))
             if use_native:
                 messages.extend(tool_msgs)
             else:
@@ -1405,10 +1454,16 @@ class App:
                           f"вызовов: {len(normalized)}, результатов: "
                           f"{len(tool_msgs) if use_native else len(blocks)}")
             rnd += 1
+        timed_out = time.monotonic() > deadline
+        if timed_out:
+            emit_sub_step("end", "error", "Субагент", "остановлен по таймауту")
+            return Outcome(False, f"Субагент не уложился в {int(self.limits['sub_timeout'])} с "
+                                  f"(профиль {profile}). Сделай эту часть сам или уточни подзадачу.",
+                           label=f"Субагент: «{_preview(task, 60)}»", detail="таймаут")
         if cancelled():
             emit_sub_step("end", "done", "Субагент", "остановлен")
         return Outcome(True, final or "Субагент не дал ответа.", label=f"Субагент: «{_preview(task, 60)}»",
-                       detail=f"вызовов: {calls}")
+                       detail=f"вызовов: {calls} · профиль {profile}")
 
     def _agent_context(self, message: str, names: List[str], budget: Optional[int] = None,
                        plan: Optional[dict] = None, tools=None) -> str:
@@ -1857,9 +1912,9 @@ class App:
         # Субагент получает инструменты текущего хода (без записи и без рекурсии).
         # Подключаем до available(): иначе инструмент subagent не попадёт в каталог.
         names = tools.available(web=web, memory=self.memory_enabled)
-        tools.set_subagent(lambda task, requested: self._run_subagent(
+        tools.set_subagent(lambda task, requested, profile="auto": self._run_subagent(
             task, tools, names, requested, on_delta, is_cancelled, origin=message,
-            reasoning_effort="none" if voice or voice_mode else None))
+            reasoning_effort="none" if voice or voice_mode else None, profile=profile))
         names = tools.available(web=web, memory=self.memory_enabled)
         specs = tools.specs(names)
         if resume_plan and tools.todos:           # интерфейс сразу видит восстановленный план
@@ -1952,7 +2007,11 @@ class App:
             "чтобы осознанно усилить или ослабить конкретный факт. "
             "при необходимости запускай независимые инструменты параллельно в одном шаге. "
             "Если задача распадается на независимые подзадачи, используй subagent и затем синтезируй один ответ. "
+            "Если результат инструмента обрезан, дочитай его через tool_result_read по id из пометки. "
+            "Для кода сначала file_outline/file_grep, затем file_symbol — не читай файл целиком без нужды. "
             "Не имитируй параллельную работу текстом; финальный ответ должен быть согласованным.")
+        if "subagent" in names:
+            system.append(subagent_catalog())
         system_text = "\n\n".join(system)
         # Системное сообщение _fit_messages не трогает, поэтому его бюджет должен
         # считаться и от context_max: иначе длинный каталог инструментов вытесняет
@@ -2396,14 +2455,30 @@ class App:
                     return Outcome(False, f"Ошибка инструмента {it['name']}: {exc}",
                                    label="Инструмент", detail=_preview(str(exc), 120))
 
-            if len(to_run) > 1 and not any(it["name"] in SEQUENTIAL_TOOLS for it in to_run):
-                with ThreadPoolExecutor(max_workers=min(len(to_run), lim["parallel"])) as pool:
-                    futures = [pool.submit(exec_item, it) for it in to_run]
-                    for it, fut in zip(to_run, futures):
+            def exec_batch(batch: List[dict]) -> None:
+                if not batch:
+                    return
+                if len(batch) == 1:
+                    batch[0]["out"] = exec_item(batch[0])
+                    return
+                with ThreadPoolExecutor(max_workers=min(len(batch), lim["parallel"])) as pool:
+                    futures = [pool.submit(exec_item, it) for it in batch]
+                    for it, fut in zip(batch, futures):
                         it["out"] = fut.result()
-            else:
-                for it in to_run:
+
+            # Независимые чтения идут параллельно, записи — строго по очереди,
+            # сохраняя порядок вызовов: всё, что стоит до записи, завершается
+            # раньше неё, всё после — позже. Раньше одна запись в шаге
+            # сериализовала весь батч, включая поиски.
+            pending: List[dict] = []
+            for it in to_run:
+                if it["name"] in SEQUENTIAL_TOOLS:
+                    exec_batch(pending)
+                    pending = []
                     it["out"] = exec_item(it)
+                else:
+                    pending.append(it)
+            exec_batch(pending)
             for it in items:
                 if "dup" in it:
                     it["out"] = items[it["dup"]]["out"]
@@ -2422,8 +2497,19 @@ class App:
                 if not out.ok and not skipped:
                     failures += 1
                     had_error = True
-                body, truncated, _ = compact_model_text(out.text, lim["result_chars"])
-                blocks.append(tool_result_block(name, body, lim["result_chars"]))
+                result_cap = lim["result_chars"]
+                if name == "tool_result_read":
+                    try:
+                        requested_cap = int((it.get("args") or {}).get("limit") or 4000)
+                    except (TypeError, ValueError):
+                        requested_cap = 4000
+                    result_cap = max(result_cap, min(8000, requested_cap))
+                body, truncated, _ = compact_model_text(out.text, result_cap)
+                note = ""
+                if truncated and name != "tool_result_read":
+                    rid = tools.archive_result(name, out.text)
+                    note = f"…(полный результат: tool_result_read id={rid})"
+                blocks.append(tool_result_block(name, body, result_cap, note=note))
                 if "dup" in it:
                     status = "dup"
                 elif it.get("cache"):
@@ -2442,7 +2528,7 @@ class App:
                 if native_mode and idx < len(accepted_calls):
                     native_msgs.append({"role": "tool",
                                         "tool_call_id": accepted_calls[idx]["id"],
-                                        "content": body})
+                                        "content": body + (f"\n{note}" if note else "")})
 
             # Прогресс: раунд без новых выполнений (одни повторы и кэш) — холостой.
             idle_rounds = 0 if any(it.get("run") for it in items) else idle_rounds + 1

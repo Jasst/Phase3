@@ -146,6 +146,19 @@ def test_fit_messages_keeps_tool_pairs_valid():
     assert msgs[0]["role"] == "system" and msgs[-1]["content"] == "последний вопрос"
 
 
+def test_fit_messages_keeps_tail_and_archive_note():
+    body = ('<tool_result name="file_read">\n' + "A" * 2000 + "\nTAIL-END\n</tool_result>\n"
+            "…(полный результат: tool_result_read id=r7)")
+    msgs = [{"role": "system", "content": "s" * 100},
+            {"role": "user", "content": body},
+            {"role": "assistant", "content": "промежуточный ответ"},
+            {"role": "user", "content": "последний вопрос"}]
+    _fit_messages(msgs, 900)
+    short = msgs[1]["content"]
+    assert "TAIL-END" in short and "tool_result_read id=r7" in short
+    assert "старый результат сокращён" in short
+
+
 # ---------- повторы, кэш, счётчики ----------
 
 def test_cached_error_stays_an_error(tmp_path):

@@ -133,6 +133,17 @@ def test_skill_match_uses_triggers_with_double_weight(tmp_path):
     assert ws.skill_match("проверка") == []
 
 
+def test_skill_search_finds_rare_body_term_and_returns_snippet(tmp_path):
+    ws = _ws(tmp_path)
+    ws.skill_write("pdf-extract", "Работа с документами", "Для извлечения текста вызови pdftotext.")
+    hits = ws.skill_search("pdftotext")
+    assert [h["name"] for h in hits] == ["pdf-extract"]
+    assert "pdftotext" in hits[0]["snippet"]
+    tools = _tools(ws)
+    out = tools.run("skill_search", {"query": "pdftotext"})
+    assert out.ok and "pdf-extract" in out.text and "pdftotext" in out.text
+
+
 def test_agent_context_marks_activated_skills_as_used(tmp_path):
     app = _app(tmp_path, [])
     app.workspace.skill_write("deploy-check", "Проверка деплоя nginx после выката",
@@ -194,8 +205,8 @@ def test_workspace_tools_offered_and_routed(tmp_path):
     events = []
     tools = _tools(ws, on_event=lambda k, p: events.append((k, p)))
     names = tools.available(web=False, memory=False)
-    for n in ("skill_list", "skill_read", "skill_write", "skill_patch",
-              "note_write", "note_read", "note_list", PLAN_TOOL):
+    for n in ("skill_list", "skill_search", "skill_read", "skill_write", "skill_patch",
+              "note_write", "note_read", "note_list", PLAN_TOOL, "tool_result_read"):
         assert n in names
     out = tools.run("skill_write", {"name": "greet", "description": "Как здороваться с пользователем",
                                     "body": "Коротко и тепло."})

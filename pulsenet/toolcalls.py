@@ -62,8 +62,11 @@ def agent_limits(env: Optional[dict] = None) -> dict:
         # Отдельный лимит генерации на шаг агента: 1024 не хватало на JSON <tool_call>
         "agent_max_tokens": _env_int(env, "AGENT_MAX_TOKENS", 2048, 512, 8192),
         # Потолки системного промпта и всего запроса, чтобы локальная модель не обрезалась
-        "system_max": _env_int(env, "AGENT_SYSTEM_MAX_CHARS", 6000, 1000, 30000),
-        "context_max": _env_int(env, "AGENT_CONTEXT_MAX_CHARS", 20000, 4000, 60000),
+        # Больше места системному блоку и всему запросу: расширенные инструменты
+        # (архив результатов, outline кода, профили субагентов) не должны вытеснять
+        # результаты инструментов и уже активированные навыки.
+        "system_max": _env_int(env, "AGENT_SYSTEM_MAX_CHARS", 14000, 1000, 30000),
+        "context_max": _env_int(env, "AGENT_CONTEXT_MAX_CHARS", 32000, 4000, 60000),
         # 0 — не жёсткий лимит: основной ход автовыбирает TOOL_SELECT_MAX схем
         # (ядро + релевантные задаче), обнаружение MCP не ограничивается; N>0 — первые N.
         "native_max": _env_int0(env, "TOOL_NATIVE_MAX", 10, 30),
@@ -73,6 +76,8 @@ def agent_limits(env: Optional[dict] = None) -> dict:
         "parallel": _env_int(env, "AGENT_PARALLEL", 4, 1, 8),
         # субагент: 0 раундов = работает, пока не вернёт текст
         "sub_rounds": _env_int0(env, "SUBAGENT_MAX_ROUNDS", 3, 6),
+        # потолок одного субагента: зависший делегат не должен держать весь ход
+        "sub_timeout": _env_int(env, "SUBAGENT_TIMEOUT_SECONDS", 180, 15, 1800),
         "llm_parallel": _env_int(env, "AGENT_LLM_PARALLEL", 1, 1, 4),
         # пауза после сбоя сервера памяти: ход не ждёт его каждый раз (сек)
         "mcp_cooldown": _env_int(env, "MCP_COOLDOWN_SECONDS", 45, 0, 600),
@@ -125,9 +130,11 @@ def _tag_name(tag: str) -> str:
 # Для MCP-инструментов с другим именем аргумента app передаёт свою карту primary.
 _XML_PRIMARY = {
     "memory_search": "query", "memory_remember": "text", "web_search": "queries",
-    "web_fetch": "url", "skill_read": "name", "skill_write": "name", "skill_patch": "name",
+    "web_fetch": "url", "skill_search": "query", "skill_read": "name", "skill_write": "name",
+    "skill_patch": "name", "file_outline": "path", "file_symbol": "symbol",
     "note_write": "title", "note_append": "title", "note_read": "title", "note_list": "",
-    "image_generate": "prompt", "subagent": "task", "todo_write": "items",
+    "image_generate": "prompt", "subagent": "task", "tool_result_read": "id",
+    "todo_write": "items",
 }
 
 
@@ -866,13 +873,26 @@ def compact_model_text(text: str, limit: Optional[int] = None) -> Tuple[str, boo
             compact = json.dumps(shrunk, ensure_ascii=False)
             if len(compact) <= cap:
                 return compact, True, True
+    # Простой текст режем разумнее, чем «отбросить хвост»: начало задаёт
+    # контекст, конец часто содержит вывод/итог/следующий шаг. Середину
+    # сохраняет архив хода (tool_result_read), а не сам контекст.
+    marker = "\n…(обрезано: середина; полный текст — tool_result_read)…\n"
+    if cap > len(marker) + 120:
+        head = max(80, (cap - len(marker)) * 2 // 3)
+        tail = cap - len(marker) - head
+        return body[:head] + marker + body[-tail:], True, False
     return body[:cap] + "\n…(обрезано)", True, False
 
 
-def tool_result_block(name: str, text: str, limit: Optional[int] = None) -> str:
+def tool_result_block(name: str, text: str, limit: Optional[int] = None, note: str = "") -> str:
     """Текст результата в том виде, в котором модель его получает.
 
-    limit — пер-вызов потолок контекста (AGENT_* настройки); по умолчанию MAX_RESULT_CHARS."""
+    limit — пер-вызов потолок контекста (AGENT_* настройки); по умолчанию MAX_RESULT_CHARS.
+    note — служебная подсказка (например, id полного результата в архиве) после блока.
+    Подсказка стоит вне тега, чтобы не ломать валидный JSON внутри."""
     cap = int(limit or MAX_RESULT_CHARS)
     body, _, _ = compact_model_text(text, cap)
-    return f'<tool_result name="{name}">\n{body}\n</tool_result>'
+    block = f'<tool_result name="{name}">\n{body}\n</tool_result>'
+    if note:
+        block += f"\n{note}"
+    return block

@@ -108,6 +108,12 @@ def test_tool_result_block_is_truncated():
     assert len(block) < 7000
 
 
+def test_tool_result_block_keeps_head_and_tail():
+    block = tool_result_block("web_fetch", "НАЧАЛО" + "x" * 5000 + "КОНЕЦ", 400)
+    assert "НАЧАЛО" in block and "КОНЕЦ" in block
+    assert "обрезано" in block and "tool_result_read" in block
+
+
 def test_instructions_empty_without_tools():
     assert instructions([]) == ""
     text = instructions(["memory_search", "web_search"])

@@ -256,26 +256,71 @@ class Workspace:
             _write(path, text)
         return {"status": "rolled_back", "name": name, "version": chosen}
 
-    def skill_match(self, text: str, k: int = 2, min_score: int = 2) -> List[dict]:
-        """Навыки, релевантные запросу: токены имени, описания и triggers.
+    def skill_match(self, text: str, k: int = 2, min_score: float = 2) -> List[dict]:
+        """Навыки, релевантные запросу: имя, triggers, описание и тело.
 
-        Имя и триггеры весят вдвое: это курируемые условия применения, а описание —
-        общий текст. Один точный триггер уже достаточен (score=2), тогда как по
-        описанию нужно два общих слова. Раньше triggers вообще не читались.
-        Пустой список, если совпадений мало — чтобы не засорять контекст."""
+        Имя и триггеры весят вдвое: это курируемые условия применения, описание —
+        общий текст, тело — вспомогательный сигнал (0.5), чтобы навык находился по
+        редкой команде/термину внутри инструкции. Один точный триггер уже достаточен
+        (score=2), тогда как по описанию нужно два общих слова. Пустой список, если
+        совпадений мало — чтобы не засорять контекст."""
         q = set(_tokens(text))
         if not q:
             return []
         scored = []
         for item in self.skill_list():
+            try:
+                body = self.skill_read(item["name"])["body"]
+            except WorkspaceError:
+                body = ""
             name_t = set(_tokens(item["name"].replace("-", " ")))
             trigger_t = set(_tokens(item.get("triggers") or ""))
             desc_t = set(_tokens(item["description"]))
-            score = 2 * len(q & (name_t | trigger_t)) + len(q & desc_t)
+            body_t = set(_tokens(body))
+            score = (2 * len(q & (name_t | trigger_t)) + len(q & desc_t)
+                     + 0.5 * len(q & body_t))
             if score >= min_score:
                 scored.append((score, item["name"]))
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [self.skill_read(n) for _, n in scored[:k]]
+
+    def skill_search(self, query: str, k: int = 5) -> List[dict]:
+        """Поиск по каталогу и телам навыков с коротким фрагментом совпадения.
+
+        Нужен, когда по описанию непонятно, есть ли подходящий навык: модель
+        получает имя, релевантность и строку с командой/термином, а полный текст
+        загружает через skill_read. Это дешевле, чем читать все навыки подряд.
+        """
+        q = set(_tokens(query))
+        if not q:
+            return []
+        hits = []
+        for item in self.skill_list():
+            try:
+                body = self.skill_read(item["name"])["body"]
+            except WorkspaceError:
+                continue
+            name_t = set(_tokens(item["name"].replace("-", " ")))
+            trigger_t = set(_tokens(item.get("triggers") or ""))
+            desc_t = set(_tokens(item["description"]))
+            body_t = set(_tokens(body))
+            score = (3 * len(q & (name_t | trigger_t)) + 2 * len(q & desc_t)
+                     + len(q & body_t))
+            if score <= 0:
+                continue
+            snippet = ""
+            for line in body.splitlines():
+                low = line.lower()
+                if any(tok in low for tok in q):
+                    snippet = line.strip()
+                    break
+            if not snippet:
+                snippet = " ".join(body.split())[:240]
+            hits.append({"name": item["name"], "description": item["description"],
+                         "score": score, "snippet": snippet[:300],
+                         "triggers": item.get("triggers", "")})
+        hits.sort(key=lambda x: (-x["score"], x["name"]))
+        return hits[:max(1, min(int(k), 10))]
 
     def skill_catalog(self, limit: int = 30) -> str:
         """Короткий список навыков для системного промпта: полный текст — через skill_read."""

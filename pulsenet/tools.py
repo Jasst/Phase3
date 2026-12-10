@@ -29,13 +29,18 @@ MEMORY_TOOLS = ("memory_search", "memory_remember")
 MEMORY_THINK_TOOLS = ("memory_think", "memory_feedback", "memory_impulses")
 WEB_TOOLS = ("web_search", "web_fetch")
 IMAGE_TOOL = "image_generate"
-SKILL_TOOLS = ("skill_list", "skill_read", "skill_write", "skill_patch", "skill_rollback")
+SKILL_TOOLS = ("skill_list", "skill_search", "skill_read", "skill_write", "skill_patch",
+               "skill_rollback")
 NOTE_TOOLS = ("note_write", "note_append", "note_read", "note_list")
-FILE_TOOLS = ("file_list", "file_read", "file_grep", "file_write", "file_patch")
+FILE_TOOLS = ("file_list", "file_read", "file_grep", "file_outline", "file_symbol",
+              "file_write", "file_patch", "file_multi_patch")
 PLAN_TOOL = "todo_write"
 WORKSPACE_TOOLS = SKILL_TOOLS + NOTE_TOOLS + (PLAN_TOOL,)
 TODO_STATUS = ("pending", "in_progress", "done", "blocked")
 SUBAGENT_TOOL = "subagent"
+# Полные результаты инструментов хода: модель видит компактную версию, а архив
+# позволяет дочитать середину без повторного и дорогого вызова инструмента.
+RESULT_TOOL = "tool_result_read"
 # Инструменты, которые меняют общее состояние: в одном шаге они идут строго по очереди.
 _MEMORY_WRITES = frozenset({
     "memory_remember", "memory_feedback",
@@ -46,13 +51,14 @@ _MEMORY_WRITES = frozenset({
 })
 SEQUENTIAL_TOOLS = frozenset({PLAN_TOOL, "skill_write", "skill_patch", "skill_rollback",
                               "note_write", "note_append",
-                              "file_write", "file_patch",
+                              "file_write", "file_patch", "file_multi_patch",
                               "memory_remember", "memory_feedback", "memory_think", "memory_search",
                               "memory_context", *_MEMORY_WRITES})
 # Субагенту не даём: рекурсия, план и любые записи — их делает основной агент.
 SUBAGENT_DENY = frozenset({SUBAGENT_TOOL, PLAN_TOOL, "skill_write", "skill_patch", "skill_rollback",
                            "note_write", "note_append", "file_write", "file_patch",
-                           "memory_remember", "memory_feedback", *_MEMORY_WRITES})
+                           "file_multi_patch", "memory_remember", "memory_feedback",
+                           *_MEMORY_WRITES})
 
 SPECS: Dict[str, dict] = {
     "memory_search": {
@@ -115,6 +121,14 @@ SPECS: Dict[str, dict] = {
     "skill_list": {
         "description": "Список твоих навыков (name — описание). Загрузи нужный через skill_read.",
         "parameters": {"type": "object", "properties": {}},
+    },
+    "skill_search": {
+        "description": "Поиск по именам, триггерам и тексту навыков. Возвращает релевантные "
+                       "навыки с фрагментом совпадения; полный текст загружай через skill_read.",
+        "parameters": {"type": "object",
+                       "properties": {"query": {"type": "string"},
+                                      "k": {"type": "integer", "minimum": 1, "maximum": 10}},
+                       "required": ["query"]},
     },
     "skill_read": {
         "description": "Полная инструкция навыка по имени. Читай перед задачей, похожей на навык.",
@@ -199,6 +213,22 @@ SPECS: Dict[str, dict] = {
                                       "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
                        "required": ["pattern"]},
     },
+    "file_outline": {
+        "description": "Карта файла: классы, функции, заголовки с номерами строк. Сначала outline, "
+                       "потом file_symbol для нужного фрагмента — это дешевле полного чтения.",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"},
+                                      "limit": {"type": "integer", "minimum": 1, "maximum": 200}},
+                       "required": ["path"]},
+    },
+    "file_symbol": {
+        "description": "Показать фрагмент файла по имени символа из file_outline (с контекстом).",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"},
+                                      "symbol": {"type": "string"},
+                                      "context": {"type": "integer", "minimum": 0, "maximum": 10}},
+                       "required": ["path", "symbol"]},
+    },
     "file_write": {
         "description": "Создать или заменить текстовый файл в workspace. Прежняя версия сохраняется в .file_history.",
         "parameters": {"type": "object",
@@ -212,15 +242,43 @@ SPECS: Dict[str, dict] = {
                                       "new": {"type": "string"}},
                        "required": ["path", "old", "new"]},
     },
+    "file_multi_patch": {
+        "description": "Несколько точечных замен за один вызов и одну атомарную запись. "
+                       "Каждый old обязан встречаться ровно один раз; при ошибке файл не меняется.",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"},
+                                      "edits": {"type": "array", "minItems": 1, "items": {
+                                          "type": "object",
+                                          "properties": {"old": {"type": "string"},
+                                                         "new": {"type": "string"}},
+                                          "required": ["old", "new"]}}},
+                       "required": ["path", "edits"]},
+    },
+    RESULT_TOOL: {
+        "description": "Дочитать полный результат инструмента из архива хода. В компактном "
+                       "результате есть id (r1, r2, …); offset/limit выбирают фрагмент. "
+                       "Используй, если в результате была пометка об обрезке.",
+        "parameters": {"type": "object",
+                       "properties": {"id": {"type": "string"},
+                                      "offset": {"type": "integer", "minimum": 0},
+                                      "limit": {"type": "integer", "minimum": 200, "maximum": 8000}},
+                       "required": ["id"]},
+    },
     SUBAGENT_TOOL: {
-        "description": "Делегировать простую самостоятельную подзадачу субагенту (поиск в памяти, "
-                       "факты из интернета, картинка и т. п.). Субагент работает сам, его вызовы "
-                       "видны в трассе, а в ответ ты получаешь итог. Несколько subagent в одном шаге "
-                       "выполняются параллельно. Субагент не пишет в навыки, заметки и план.",
+        "description": "Делегировать самостоятельную подзадачу субагенту. Профиль выбери сам: "
+                       "explore — код и файлы, researcher — интернет/память/документация, "
+                       "coder — подготовить точный патч по коду, reviewer — проверить решение или код; "
+                       "general/auto — универсальный. Субагент работает сам, его вызовы видны в трассе, "
+                       "а в ответ приходит итог. Несколько subagent в одном шаге выполняются параллельно. "
+                       "Субагент не пишет в навыки, заметки, план и файлы.",
         "parameters": {"type": "object",
                        "properties": {"task": {"type": "string", "description": "что сделать и что вернуть"},
                                       "context": {"type": "string",
                                                   "description": "необязательно: нужный кусок вопроса пользователя"},
+                                      "agent": {"type": "string",
+                                                "enum": ["auto", "general", "explore", "researcher",
+                                                         "coder", "reviewer"],
+                                                "description": "профиль субагента; auto — выбрать по задаче"},
                                       "tools": {"type": "array", "items": {"type": "string"},
                                                 "description": "необязательно: какие инструменты дать"}},
                        "required": ["task"]},
@@ -257,6 +315,8 @@ SPECS: Dict[str, dict] = {
 # Потолки времени для веб-инструментов: зависший сетевой запрос раньше держал весь ход.
 WEB_SEARCH_TIMEOUT = 60.0
 WEB_FETCH_TIMEOUT = 45.0
+# Архив результата ограничен, чтобы один гигантский ответ не съел память процесса.
+ARCHIVE_RESULT_CHARS = 200_000
 
 
 def _run_async(coro, timeout: float):
@@ -331,6 +391,101 @@ def _web_module():
         return None
 
 
+# Профили субагентов: основной агент выбирает их сам по формулировке подзадачи.
+# tools — предпочтительный набор; запись и рекурсия остаются запрещены для всех.
+SUBAGENT_PROFILES: Dict[str, dict] = {
+    "general": {
+        "description": "универсальный исполнитель: соберёт данные доступными чтениями и вернёт итог",
+        "keywords": (),
+        "tools": (),
+        "persona": "",
+    },
+    "explore": {
+        "description": "изучить код или файлы: структура, символы, места вызовов, связи модулей",
+        "keywords": ("код", "файл", "функци", "класс", "метод", "модул", "символ", "вызов",
+                     "репозитор", "структур", "исходник", "изучи", "исследуй", "проект",
+                     "архитектур", "зависимост", "code", "repo", "source", "explore"),
+        "tools": ("file_list", "file_read", "file_grep", "file_outline", "file_symbol",
+                  "skill_list", "skill_read", "skill_search",
+                  "memory_search", "memory_think", "triplex_search", "triplex_think"),
+        "persona": "Ты — субагент-исследователь кода. Сначала file_list/file_grep, затем "
+                   "file_outline и file_symbol. Возвращай точные пути и номера строк.",
+    },
+    "researcher": {
+        "description": "найти внешние факты, документацию, новости и источники; проверить память",
+        "keywords": ("найди", "поиск", "интернет", "новост", "документац", "стать", "сравни",
+                     "источник", "курс", "погод", "цен", "web", "search", "research", "docs"),
+        "tools": ("web_search", "web_fetch", "memory_search", "memory_think", "memory_feedback",
+                  "triplex_search", "triplex_think", "triplex_feedback",
+                  "skill_list", "skill_read", "skill_search"),
+        "persona": "Ты — субагент-исследователь. Ищи в интернете и памяти, опирайся на источники "
+                   "и возвращай выдержки с ссылками; не выдумывай факты.",
+    },
+    "coder": {
+        "description": "подготовить правку кода: найти символы, прочитать реализацию, предложить патч",
+        "keywords": ("исправ", "патч", "рефактор", "баг", "ошибк", "тест", "добав", "измени",
+                     "реализ", "patch", "fix", "bug", "refactor", "code", "test"),
+        "tools": ("file_list", "file_read", "file_grep", "file_outline", "file_symbol",
+                  "skill_list", "skill_read", "skill_search",
+                  "memory_search", "memory_think", "triplex_search", "triplex_think"),
+        "persona": "Ты — субагент-кодер. Файлы не записывай: верни точные фрагменты old/new "
+                   "для file_patch/file_multi_patch, список затронутых файлов и проверки.",
+    },
+    "reviewer": {
+        "description": "проверить решение или код: риски, несостыковки, пропущенные тесты",
+        "keywords": ("провер", "ревью", "оцен", "риск", "коррект", "review", "verify",
+                     "audit", "check", "тест"),
+        "tools": ("file_list", "file_read", "file_grep", "file_outline", "file_symbol",
+                  "memory_search", "memory_think", "triplex_search", "triplex_think",
+                  "web_search", "web_fetch"),
+        "persona": "Ты — субагент-ревьюер. Ищи конкретные проблемы и места в коде, "
+                   "не пересказывай задачу; верни список рисков с путями и строками.",
+    },
+}
+SUBAGENT_PROFILE_NAMES = tuple(SUBAGENT_PROFILES)
+
+
+def select_agent_profile(task: str, available: Optional[List[str]] = None) -> str:
+    """Автономный выбор профиля по тексту подзадачи; general — если признаков нет.
+
+    Это не классификатор, а дешёвая эвристика: явный профиль из вызова всегда
+    сильнее. Профиль, у которого нет ни одного доступного инструмента, пропускается.
+    """
+    text = str(task or "").lower()
+    best, best_score = "general", 0
+    for name, profile in SUBAGENT_PROFILES.items():
+        if name == "general":
+            continue
+        allowed_tools = profile.get("tools") or ()
+        if available is not None and allowed_tools and not any(t in available for t in allowed_tools):
+            continue
+        score = sum(1 for kw in profile.get("keywords") or () if kw in text)
+        if score > best_score:
+            best, best_score = name, score
+    return best
+
+
+def profile_tools(name: str, available: List[str]) -> List[str]:
+    """Инструменты профиля, пересечённые с реально доступными в этом ходе."""
+    profile = SUBAGENT_PROFILES.get(name) or SUBAGENT_PROFILES["general"]
+    preferred = [t for t in (profile.get("tools") or ()) if t in available]
+    if not preferred:
+        preferred = [t for t in available if t not in SUBAGENT_DENY]
+    # Архив результатов — сквозной инструмент хода: нужен любому профилю,
+    # иначе обрезанный результат нельзя дочитать.
+    if RESULT_TOOL in available and RESULT_TOOL not in preferred:
+        preferred.append(RESULT_TOOL)
+    return preferred
+
+
+def subagent_catalog() -> str:
+    """Короткое описание профилей для системного промпта."""
+    lines = [f"- {name}: {profile['description']}"
+             for name, profile in SUBAGENT_PROFILES.items()]
+    return ("Профили субагентов (выбирай сам по задаче, поле agent; auto — по тексту):\n"
+            + "\n".join(lines))
+
+
 class ChatTools:
     """Набор инструментов на один ход чата. Нумерация источников сквозная внутри хода."""
 
@@ -340,7 +495,7 @@ class ChatTools:
                  workspace: Optional[Workspace] = None,
                  files: Optional[FileSandbox] = None,
                  on_event: Optional[Callable[[str, Any], None]] = None,
-                 subagent: Optional[Callable[[str, List[str]], "Outcome"]] = None,
+                 subagent: Optional[Callable[[str, List[str], str], "Outcome"]] = None,
                  memory: Any = None,
                  plan_load: Optional[Callable[[], List[dict]]] = None,
                  plan_save: Optional[Callable[[List[dict]], None]] = None):
@@ -352,7 +507,7 @@ class ChatTools:
         self.workspace = workspace
         self.files = files
         self._on_event = on_event
-        # subagent(task, requested_tools) -> Outcome; подключается приложением (см. set_subagent)
+        # subagent(task, requested_tools, profile) -> Outcome; подключается приложением (set_subagent)
         self._subagent = subagent
         # веб-инструменты трогают общий счётчик источников: при параллельном запуске — по очереди
         self._web_lock = threading.Lock()
@@ -369,6 +524,11 @@ class ChatTools:
         self.gaps: List[dict] = []                 # сигналы нехватки знаний
         self.skills_used: List[str] = []           # какие навыки подгружены в этом ходе (для S-слоя)
         self.feedback_sent = False                 # авто-feedback за ход отправляется один раз
+        # Архив полных результатов хода: модель видит компактную версию, а
+        # tool_result_read дочитывает середину, не повторяя дорогой инструмент.
+        self._archive: Dict[str, dict] = {}
+        self._archive_lock = threading.Lock()
+        self._archive_n = 0
         # web: None — взять модуль веб-поиска автоматически; False — веб выключен (тесты, без сети)
         self._web = _web_module() if web is None else (web or None)
         self._src_n = 0
@@ -385,7 +545,7 @@ class ChatTools:
 
     # ---------- каталог ----------
 
-    def set_subagent(self, fn: Callable[[str, List[str]], "Outcome"]) -> None:
+    def set_subagent(self, fn: Callable[[str, List[str], str], "Outcome"]) -> None:
         self._subagent = fn
 
     def available(self, web: bool, memory: bool) -> List[str]:
@@ -411,6 +571,13 @@ class ChatTools:
             names += ws_names
         if self.files is not None:
             names += list(FILE_TOOLS)
+        # Архив полного результата нужен там, где результат может быть обрезан:
+        # навыки, файлы, субагенты и уже сохранённые ответы. В минимальном ChatTools
+        # без рабочего пространства не расширяем каталог — старые интеграции ждут
+        # прежний список.
+        if (self.workspace is not None or self.files is not None
+                or self._subagent is not None or self._archive_n):
+            names.append(RESULT_TOOL)
         if self._mcp_call is not None:
             names += [n for n in self._mcp_specs if n not in names]
         return names
@@ -427,6 +594,39 @@ class ChatTools:
                 out[n] = {"description": SPECS[n]["description"], "parameters": SPECS[n]["parameters"]}
         return out
 
+    # ---------- архив результатов ----------
+
+    def archive_result(self, name: str, text: str) -> str:
+        """Сохранить полный результат хода и вернуть короткий id (r1, r2, …)."""
+        body = str(text or "")
+        if len(body) > ARCHIVE_RESULT_CHARS:
+            body = body[:ARCHIVE_RESULT_CHARS] + "\n…(архив тоже ограничен)"
+        with self._archive_lock:
+            self._archive_n += 1
+            rid = f"r{self._archive_n}"
+            self._archive[rid] = {"id": rid, "name": name, "text": body}
+        return rid
+
+    def _result_read(self, args: dict) -> Outcome:
+        rid = _str(args.get("id"))
+        if not rid:
+            return Outcome(False, "Укажи id сохранённого результата (r1, r2, …).", label="Архив")
+        with self._archive_lock:
+            item = self._archive.get(rid)
+        if item is None:
+            ids = ", ".join(sorted(self._archive, key=lambda x: (len(x), x))[:12]) or "нет"
+            return Outcome(False, f"Результат «{rid}» не найден. В архиве: {ids}.", label="Архив")
+        text = item["text"]
+        offset = _int(args.get("offset"), 0, 0, len(text))
+        limit = _int(args.get("limit"), 4000, 200, 8000)
+        chunk = text[offset:offset + limit]
+        end = offset + len(chunk)
+        head = (f"Архив {rid} · {item['name']} · символы {offset}–{end} из {len(text)}\n")
+        if end < len(text):
+            chunk += f"\n…(продолжение: tool_result_read id={rid} offset={end})"
+        return Outcome(True, head + chunk, label=f"Архив: {rid}",
+                       detail=f"{item['name']}, символов: {len(text)}")
+
     def describe(self, name: str, args: dict) -> str:
         """Подпись до выполнения — показывается в интерфейсе, пока инструмент работает."""
         if name == IMAGE_TOOL:
@@ -439,18 +639,23 @@ class ChatTools:
             return f"Думаю по памяти: «{_clip(args.get('query'), 50)}»"
         if name == "memory_feedback":
             return "Обратная связь по мысли"
+        if name == RESULT_TOOL:
+            return f"Архив результата: {_clip(args.get('id'), 20)}"
         if name in SKILL_TOOLS or name in NOTE_TOOLS:
-            target = args.get("name") or args.get("title") or ""
-            verb = {"skill_list": "Навыки", "skill_read": "Читаю навык", "skill_write": "Пишу навык",
+            target = args.get("name") or args.get("title") or args.get("query") or ""
+            verb = {"skill_list": "Навыки", "skill_search": "Ищу навык",
+                    "skill_read": "Читаю навык", "skill_write": "Пишу навык",
                     "skill_patch": "Правлю навык", "skill_rollback": "Откатываю навык",
                     "note_write": "Пишу заметку",
                     "note_append": "Дополняю заметку", "note_read": "Читаю заметку",
                     "note_list": "Заметки"}[name]
             return f"{verb}: «{_clip(target, 50)}»" if target else verb
         if name in FILE_TOOLS:
-            target = args.get("path") or args.get("pattern") or ""
+            target = args.get("path") or args.get("pattern") or args.get("symbol") or ""
             verb = {"file_list": "Файлы", "file_read": "Читаю файл", "file_grep": "Ищу в файлах",
-                    "file_write": "Пишу файл", "file_patch": "Правлю файл"}[name]
+                    "file_outline": "Карта файла", "file_symbol": "Читаю символ",
+                    "file_write": "Пишу файл", "file_patch": "Правлю файл",
+                    "file_multi_patch": "Правлю файл"}[name]
             return f"{verb}: «{_clip(target, 60)}»" if target else verb
         if name == PLAN_TOOL:
             return f"План: {len(args.get('items') or [])} шагов"
@@ -483,7 +688,10 @@ class ChatTools:
                     task = f"{task}\nКонтекст: {context}"
                 requested = args.get("tools")
                 requested = [_str(x) for x in requested] if isinstance(requested, list) else []
-                return self._subagent(task, requested)
+                profile = _str(args.get("agent")) or "auto"
+                return self._subagent(task, requested, profile)
+            if name == RESULT_TOOL:
+                return self._result_read(args)
             if name in WEB_TOOLS:
                 with self._web_lock:
                     return self._run_web(name, args)
@@ -517,9 +725,9 @@ class ChatTools:
 
     def _workspace_tool(self, name: str, args: dict) -> Outcome:
         ws = self.workspace
-        label = {"skill_list": "Навыки", "skill_read": "Навык", "skill_write": "Навык",
-                 "skill_patch": "Навык", "note_write": "Заметка", "note_append": "Заметка",
-                 "note_read": "Заметка", "note_list": "Заметки"}.get(name, "План")
+        label = {"skill_list": "Навыки", "skill_search": "Поиск навыков", "skill_read": "Навык",
+                 "skill_write": "Навык", "skill_patch": "Навык", "note_write": "Заметка",
+                 "note_append": "Заметка", "note_read": "Заметка", "note_list": "Заметки"}.get(name, "План")
         try:
             if name == PLAN_TOOL:
                 return self._todo(args)
@@ -529,6 +737,17 @@ class ChatTools:
                     return Outcome(True, "Навыков пока нет. Создай через skill_write.", label=label)
                 text = "\n".join(f"{i['name']}: {i['description']}" for i in items)
                 return Outcome(True, text, label=f"Навыки: {len(items)}")
+            if name == "skill_search":
+                query = _str(args.get("query"))
+                if not query:
+                    return Outcome(False, "Пустой запрос поиска навыков.", label=label)
+                hits = ws.skill_search(query, _int(args.get("k"), 5, 1, 10))
+                if not hits:
+                    return Outcome(True, "Подходящих навыков не найдено.", label=label)
+                lines = [f"- {h['name']} (релевантность {h['score']}): {h['description']}\n"
+                         f"  {h['snippet']}" for h in hits]
+                return Outcome(True, "\n".join(lines), label=f"Навыки: {len(hits)}",
+                               detail=f"запрос: {_clip(query, 60)}")
             if name == "skill_read":
                 skill = ws.skill_read(_str(args.get("name")))
                 if skill["name"] not in self.skills_used:
@@ -613,6 +832,30 @@ class ChatTools:
                 if res["truncated"]:
                     text += "\n… есть ещё совпадения"
                 return Outcome(True, text, label=f"Поиск: {len(res['hits'])} совпадений")
+            if name == "file_outline":
+                res = fs.outline(_str(args.get("path")),
+                                 _int(args.get("limit"), 120, 1, 200))
+                rows = []
+                for s in res["symbols"]:
+                    sig = str(s.get("signature") or "")
+                    end = s.get("end")
+                    span = f"{s.get('line')}-{end}" if end and end != s.get("line") else str(s.get("line"))
+                    rows.append(f"L{span} {s.get('kind')} {s.get('qualname')}{sig}")
+                text = "\n".join(rows) if rows else "Определений не найдено."
+                if res["truncated"]:
+                    text += f"\n… показано {len(res['symbols'])} из {res['matched']}"
+                return Outcome(True, f"{res['path']} ({res['lines_total']} строк)\n{text}",
+                               label=f"Карта: {_clip(res['path'], 50)}",
+                               detail=f"символов: {len(res['symbols'])}")
+            if name == "file_symbol":
+                res = fs.symbol(_str(args.get("path")), _str(args.get("symbol")),
+                                _int(args.get("context"), 2, 0, 10))
+                sym = res["symbol"]
+                return Outcome(True, f"{res['path']}: {sym.get('kind')} {sym.get('qualname')} "
+                                      f"(строки {res['from']}–{res['to']} из {res['lines_total']})\n"
+                                      f"{res['text']}",
+                               label=f"Символ: {_clip(sym.get('name'), 40)}",
+                               detail=f"{res['path']}")
             if name == "file_write":
                 res = fs.write(_str(args.get("path")), _str(args.get("content")))
                 return Outcome(True, f"Записано: {res['path']} ({res['bytes']} байт)"
@@ -624,6 +867,13 @@ class ChatTools:
                 return Outcome(True, f"Исправлено: {res['path']} ({res['bytes']} байт)"
                                       + (f", прежняя версия: {res['backup']}" if res["backup"] else "."),
                                label=f"Файл исправлен: {_clip(res['path'], 40)}")
+            if name == "file_multi_patch":
+                res = fs.multi_patch(_str(args.get("path")), args.get("edits") or [])
+                return Outcome(True, f"Исправлено: {res['path']} "
+                                      f"({res['edits']} замен, {res['bytes']} байт)"
+                                      + (f", прежняя версия: {res['backup']}" if res["backup"] else "."),
+                               label=f"Файл исправлен: {_clip(res['path'], 40)}",
+                               detail=f"замен: {res['edits']}")
         except FileError as exc:
             return Outcome(False, str(exc), label="Файлы: ошибка", detail=_clip(str(exc), 120))
         return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
@@ -967,13 +1217,19 @@ def instructions(names: List[str], specs: Optional[Dict[str, dict]] = None,
         if not spec:
             continue
         props = ", ".join((spec.get("parameters") or {}).get("properties", {}).keys())
-        lines.append(f"- {n}({props}) — {spec.get('description', '')}")
+        # В системный промпт идёт краткая подсказка, а полное описание с ограничениями
+        # лежит в схеме инструмента. Иначе 40+ описаний вытесняют результаты и навыки.
+        desc = " ".join(str(spec.get("description", "")).split())
+        if len(desc) > 110:
+            desc = desc[:109].rstrip(" .,;:—-") + "…"
+        lines.append(f"- {n}({props}) — {desc}")
     return "\n".join(lines)
 
 
 CORE_TOOLS = (
     "memory_search", "memory_remember", "memory_think", "memory_feedback",
-    "todo_write", "skill_list", "skill_read", "note_write",
+    "todo_write", "skill_list", "skill_search", "skill_read", "note_write",
+    "file_outline", "file_symbol", RESULT_TOOL,
     "web_search", "web_fetch", "subagent", "image_generate",
     "triplex_search", "triplex_think", "triplex_feedback",
 )
@@ -994,6 +1250,11 @@ _TOOL_STEMS = {
     "whoami": ("кто я", "профил", "пользовател", "whoami"),
     "note_write": ("заметк", "запиши", "note"),
     "skill_read": ("навык", "skill"),
+    "skill_search": ("навык", "skill", "инструкц", "поиск"),
+    "file_outline": ("функци", "класс", "метод", "символ", "структур", "карт", "outline"),
+    "file_symbol": ("функци", "класс", "метод", "символ", "определен", "symbol"),
+    "file_multi_patch": ("патч", "исправ", "измени", "рефактор", "patch", "fix"),
+    "tool_result_read": ("результат", "архив", "обрезан", "полный", "result"),
 }
 
 
@@ -1034,5 +1295,8 @@ def catalog() -> dict:
     return {
         "tools": [{"name": n, "description": s["description"], "parameters": s["parameters"],
                    "requires_web": n in WEB_TOOLS} for n, s in SPECS.items()],
+        "subagent_profiles": [{"name": n, "description": p["description"],
+                               "tools": list(p.get("tools") or ())}
+                              for n, p in SUBAGENT_PROFILES.items()],
         "commands": [{"name": n, **{k: v for k, v in c.items()}} for n, c in COMMANDS.items()],
     }

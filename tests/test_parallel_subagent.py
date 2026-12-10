@@ -10,6 +10,7 @@ import time
 
 from pulsenet.app import App
 from pulsenet.toolcalls import agent_limits
+from pulsenet.tools import SEQUENTIAL_TOOLS, ChatTools, profile_tools, select_agent_profile
 from pulsenet.workspace import Workspace
 
 
@@ -83,9 +84,7 @@ def test_independent_calls_run_in_parallel_and_keep_order(tmp_path):
     batch = _call("skill_read", {"name": "alpha-one"}) + _call("skill_read", {"name": "beta-two"})
     app = _app(tmp_path, [[batch], ["Готово."]])
     state = _track_concurrency(app, delay=0.4)
-    started = time.monotonic()
     answer = app.chat("прочитай оба навыка", "par1", lambda k, p: None)
-    elapsed = time.monotonic() - started
     assert answer == "Готово."
     assert state["peak"] == 2                       # оба шли одновременно
     # Тайминговый ассерт ненадёжен на загруженной CI/Windows машине; параллельность уже проверена peak.
@@ -119,6 +118,69 @@ def test_per_step_limit_is_configurable():
     assert agent_limits({})["calls_per_step"] == 4
     assert agent_limits({"AGENT_CALLS_PER_STEP": "2"})["calls_per_step"] == 2
     assert agent_limits({"AGENT_PARALLEL": "99"})["parallel"] == 8   # потолок
+
+
+def test_reads_around_write_stay_parallel_and_ordered(tmp_path):
+    _ws_with_skills(tmp_path)
+    batch = (_call("skill_read", {"name": "alpha-one"})
+             + _call("skill_read", {"name": "beta-two"})
+             + _call("note_write", {"title": "После", "body": "заметка"}))
+    app = _app(tmp_path, [[batch], ["Готово."]])
+    state = _track_concurrency(app, delay=0.25)
+    app.chat("прочитай два навыка и запиши заметку", "par2", lambda k, p: None)
+    assert state["count"] == 3
+    assert state["peak"] >= 2            # чтения перед записью шли одновременно
+    last = app.backend.seen[1][-1]["content"]
+    assert last.index("ALPHA-BODY") < last.index("BETA-BODY") < last.index("Заметка сохранена")
+
+
+def test_truncated_result_is_archived_and_readable(tmp_path):
+    ws = Workspace(str(tmp_path / "data_unified"))
+    ws.skill_write("big-one", "Большой навык для проверки архива",
+                   "A" * 1500 + "MIDDLE-TOKEN" + "B" * 1500)
+    calls = [
+        [_call("skill_read", {"name": "big-one"})],
+        # Явное дочитывание не должно снова резаться лимитом 200 из окружения.
+        [_call("tool_result_read", {"id": "r1", "offset": 0, "limit": 2000})],
+        ["Готово."],
+    ]
+    app = _app(tmp_path, calls, {"TOOL_RESULT_CONTEXT_CHARS": "200"})
+    app.chat("прочитай большой навык", "arch1", lambda k, p: None)
+    second = "\n".join(m["content"] for m in app.backend.seen[1])
+    assert "tool_result_read id=r1" in second
+    assert "обрезано" in second
+    third = "\n".join(m["content"] for m in app.backend.seen[2])
+    assert "MIDDLE-TOKEN" in third and "Архив r1" in third
+
+
+def test_subagent_timeout_returns_error_instead_of_hanging(tmp_path):
+    ws = _ws_with_skills(tmp_path)
+    app = _app(tmp_path, [])
+    app.limits["sub_timeout"] = 0
+    tools = ChatTools(recall=lambda q, k: {"status": "ok", "facts": [], "chunks": []},
+                      remember=lambda body: {}, workspace=ws)
+    out = app._run_subagent("изучи код", tools, ["skill_read"], [], lambda k, p: None,
+                            lambda: False)
+    assert not out.ok and "не уложился" in out.text
+    assert out.detail == "таймаут"
+
+
+def test_file_multi_patch_is_a_sequential_write():
+    for name in ("file_write", "file_patch", "file_multi_patch", "skill_write", "note_write"):
+        assert name in SEQUENTIAL_TOOLS
+
+
+def test_subagent_profile_autoselection_and_allowlist():
+    assert select_agent_profile("найди в интернете свежие новости") == "researcher"
+    assert select_agent_profile("изучи структуру модуля памяти") == "explore"
+    assert select_agent_profile("исправь баг в тесте парсера") == "coder"
+    assert select_agent_profile("проверь риски этого решения") == "reviewer"
+    assert select_agent_profile("перескажи текст") == "general"
+
+    allowed = profile_tools("explore", ["file_read", "web_search", "file_write",
+                                        "tool_result_read"])
+    assert "file_read" in allowed and "tool_result_read" in allowed
+    assert "web_search" not in allowed and "file_write" not in allowed
 
 
 # ---------- субагенты ----------
