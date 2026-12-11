@@ -3,15 +3,15 @@ body.standalone { overscroll-behavior: none; -webkit-user-select: text; }
 
 :root {
   color-scheme: dark;
-  /* Палитра opencode: тёплый почти-чёрный, моноширинный текст, минимальный акцент. */
-  --bg-primary: #201d1d;
-  --bg-secondary: #282424;
-  --bg-tertiary: #302c2c;
+  /* Палитра opencode: тёмный нейтральный серый, моноширинный текст, минимальный акцент. */
+  --bg-primary: #181717;
+  --bg-secondary: #201e1e;
+  --bg-tertiary: #292626;
   --bg-hover: rgba(253, 252, 252, .055);
-  --bg-active: #3a3535;
-  --bg-surface: #2a2626;
-  --glass: rgba(32, 29, 29, .9);
-  --glass-strong: rgba(32, 29, 29, .97);
+  --bg-active: #343030;
+  --bg-surface: #211f1f;
+  --glass: rgba(24, 23, 23, .92);
+  --glass-strong: rgba(24, 23, 23, .98);
   --glass-border: rgba(253, 252, 252, .09);
   --glass-border-light: rgba(253, 252, 252, .14);
   /* «Синий метал» — лёгкий десатурированный синий с металлическим бликом. */
@@ -20,11 +20,13 @@ body.standalone { overscroll-behavior: none; -webkit-user-select: text; }
   --accent-light: #dbe8ff;   /* верхний блик металла: маркировка, статистика, ✦ */
   --accent-soft: rgba(166, 191, 224, .16);
   --accent-gradient: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%);
+  --page-gradient: linear-gradient(150deg, #221f1f 0%, var(--bg-primary) 45%, #121111 100%);
+  --panel-gradient: linear-gradient(145deg, rgba(0, 0, 0, .10) 0%, transparent 42%, rgba(0, 0, 0, .18) 100%);
   --accent-solid: #4682b4;   /* «Вы» — металлический синий (steelblue), белый текст читается */
   --on-accent: #fdfcfc;
   --text-main: #fdfcfc;
   --text-secondary: #9a9898;
-  --text-muted: #6f6c6c;
+  --text-muted: #8a8787;
   --border-color: rgba(253, 252, 252, .1);
   --border-focus: #a6bfe0;
   --success-color: #30d158;
@@ -56,7 +58,7 @@ body {
   --app-fs: calc(var(--chat-fs, 15px) * var(--ui-scale, 1));
   background:
     radial-gradient(900px 600px at 50% -12%, rgba(253, 252, 252, .025), transparent 70%),
-    var(--bg-primary);
+    var(--page-gradient);
   color: var(--text-main);
   font: 500 var(--app-fs)/1.55 var(--font-mono);
   overflow: hidden;
@@ -74,7 +76,7 @@ body.standalone .app { height: 100vh; }
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
 .sidebar {
   display: flex; flex-direction: column; min-height: 0;
-  background: var(--glass); border-right: 1px solid var(--border-color);
+  background: var(--glass); background-image: var(--panel-gradient); border-right: 1px solid var(--border-color);
   backdrop-filter: blur(22px) saturate(160%); -webkit-backdrop-filter: blur(22px) saturate(160%);
 }
 .sb-top {
@@ -154,7 +156,7 @@ body.standalone .app { height: 100vh; }
   padding: calc(10px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
            10px max(16px, env(safe-area-inset-left));
   border-bottom: 1px solid var(--border-color);
-  background: rgba(13, 14, 17, .72);
+  background: rgba(24, 23, 23, .82);
   backdrop-filter: blur(14px) saturate(150%); -webkit-backdrop-filter: blur(14px) saturate(150%);
   position: relative; z-index: 2;
 }
@@ -212,7 +214,8 @@ body.standalone .app { height: 100vh; }
   border-bottom-right-radius: 6px; white-space: pre-wrap;
 }
 .msg.bot .bubble {
-  background: var(--bg-surface); border: 1px solid var(--border-color); border-bottom-left-radius: 6px;
+  background-color: var(--bg-surface); background-image: var(--panel-gradient);
+  border: 1px solid var(--border-color); border-bottom-left-radius: 6px;
   transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 .msg.bot.pending .bubble {
@@ -1047,7 +1050,7 @@ input[type="text"], input[type="search"], .inline-form input {
   font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 5px;
 }
 .trace-cards { display: flex; flex-direction: column; gap: 6px; }
-.trace-card { border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-primary); min-width: 0; }
+.trace-card { border: 1px solid var(--border-color); border-radius: 8px; background-color: var(--bg-primary); background-image: var(--panel-gradient); min-width: 0; }
 .trace-card.running { border-color: var(--border-focus); }
 .trace-card.error { border-color: rgba(255, 69, 58, .45); }
 .trace-card.nested { margin-left: 16px; border-style: dashed; background: transparent; }
@@ -1084,7 +1087,7 @@ input[type="text"], input[type="search"], .inline-form input {
 }
 
 /* Карточки шагов агентного цикла: фаза, состояние, бюджет и вызовы инструментов. */
-.trace-step-card { border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-primary); min-width: 0; }
+.trace-step-card { border: 1px solid var(--border-color); border-radius: 8px; background-color: var(--bg-primary); background-image: var(--panel-gradient); min-width: 0; }
 .trace-step-card.running { border-color: var(--border-focus); }
 .trace-step-card.error { border-color: rgba(255, 69, 58, .45); }
 .trace-step-card.warning { border-color: rgba(255, 159, 10, .45); }

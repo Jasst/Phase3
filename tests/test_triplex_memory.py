@@ -457,6 +457,67 @@ def test_vector_index_exact_topk_and_rrf_order():
     assert rrf([["c"], ["d"]], k=60)[0][0] == "c"
 
 
+def test_vector_index_allowed_prefilter_preserves_ids_scores_and_order():
+    np = __import__("numpy")
+    vi = VectorIndex(2)
+    for key, vec in {
+        "blocked-best": [1.0, 0.0],
+        "allowed-high": [0.8, 0.2],
+        "allowed-mid": [0.6, 0.4],
+        "allowed-low": [0.0, 1.0],
+        "blocked-mid": [0.7, 0.3],
+    }.items():
+        vi.add(key, np.array(vec))
+
+    query = np.array([1.0, 0.0])
+    allowed = {"allowed-high", "allowed-mid", "allowed-low"}
+    got = vi.topk(query, 3, allowed)
+
+    positions = {key: i for i, key in enumerate(vi.keys)}
+    expected_scores = {
+        key: float(vi.mat[positions[key]] @ query.astype(np.float32))
+        for key in allowed
+    }
+    assert [key for key, _ in got] == sorted(allowed, key=expected_scores.get, reverse=True)
+    for key, score in got:
+        assert score == pytest.approx(expected_scores[key])
+    assert all(key in allowed for key, _ in got)
+    assert vi.topk(query, 3, set()) == []
+    assert vi.topk(query, 3, None)[0][0] == "blocked-best"
+
+
+def test_vector_index_allowed_prefilter_keeps_stable_order_on_ties():
+    np = __import__("numpy")
+    vi = VectorIndex(2)
+    for key in ("a", "b", "c", "d"):
+        vi.add(key, np.array([1.0, 0.0]))
+    assert [key for key, _ in vi.topk(np.array([1.0, 0.0]), 3, {"d", "a", "c"})] == ["a", "c", "d"]
+
+
+def test_vector_index_allowed_prefilter_computes_only_allowed_rows():
+    np = __import__("numpy")
+    vi = VectorIndex(2)
+    for i, key in enumerate(("a", "b", "c", "d", "e")):
+        vi.add(key, np.array([1.0, float(i)]))
+    original = vi._buf[:len(vi.keys)].copy()
+    matmul_rows = []
+
+    class RecordingMatrix:
+        def __init__(self, array):
+            self.array = array
+
+        def __getitem__(self, key):
+            return RecordingMatrix(self.array[key])
+
+        def __matmul__(self, other):
+            matmul_rows.append(self.array.shape[0])
+            return self.array @ other
+
+    vi._buf = RecordingMatrix(original)
+    vi.topk(np.array([1.0, 0.0]), 2, {"a", "d"})
+    assert matmul_rows == [2]
+
+
 def test_unrelated_query_gets_no_memory(mem):
     """Регресс: «привет как дела» и «погода» не должны подмешивать факт про адрес."""
     text = "Я живу в Амстердаме."
