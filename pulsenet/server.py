@@ -110,6 +110,8 @@ class ChatJob:
         self.events = []                 # tool / sources, с позицией в тексте (at)
         self.cancelled = threading.Event()
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._ver = 0                        # версия состояния для SSE без опроса каждые 50 мс
 
     def add_delta(self, kind, payload):
         with self._lock:
@@ -122,6 +124,8 @@ class ChatJob:
                 return                    # служебный маркер length/stop, не текст ответа
             else:
                 self.text += payload
+            self._ver += 1
+            self._cv.notify_all()
 
     def complete(self, answer, index_pending, status):
         with self._lock:
@@ -129,6 +133,8 @@ class ChatJob:
             self.index_pending = index_pending
             self.status = status
             self.finished = time.time()
+            self._ver += 1
+            self._cv.notify_all()
 
     def fail(self, error, index_pending):
         with self._lock:
@@ -136,6 +142,17 @@ class ChatJob:
             self.index_pending = index_pending
             self.status = "error"
             self.finished = time.time()
+            self._ver += 1
+            self._cv.notify_all()
+
+    def version(self) -> int:
+        with self._lock:
+            return self._ver
+
+    def wait_change(self, ver: int, timeout: float = 1.0) -> None:
+        with self._cv:
+            if self._ver == ver:
+                self._cv.wait(timeout)
 
     def snapshot(self):
         with self._lock:
@@ -282,7 +299,7 @@ class ChatJobs:
                         if sid:
                             step_index[sid] = item
             msg = {"id": job.assistant_msg_id, "role": "assistant",
-                   "text": snap["answer"] or snap["text"], "reasoning": snap["reasoning"],
+                   "text": snap["answer"] if snap.get("answer") is not None else snap["text"], "reasoning": snap["reasoning"],
                    "time": time.time(), "tools": tools, "sources": sources, "images": images,
                    "todos": todos or [], "trace": trace, "steps": steps,
                    "indexPending": snap["index_pending"]}
@@ -455,6 +472,7 @@ class Handler(BaseHTTPRequestHandler):
         last_ping = time.monotonic()
         try:
             while True:
+                ver = job.version()
                 snap = job.snapshot()
                 text = snap["text"]
                 emitted = False
@@ -499,12 +517,13 @@ class Handler(BaseHTTPRequestHandler):
                     if snap["error"]:
                         self.sse({"error": snap["error"]})
                     self.sse({"done": {
-                        "answer": snap["answer"] or text.strip(),
+                        "answer": (snap["answer"] if snap.get("answer") is not None
+                                   else text.strip()),
                         "index_pending": snap["index_pending"],
                         "status": snap["status"],
                     }})
                     break
-                time.sleep(0.05)
+                job.wait_change(ver, 1.0)
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except ConnectionError:

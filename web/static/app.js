@@ -464,12 +464,13 @@
     if (r.status !== 401 || location.pathname === '/login') return;
     location.href = '/login';
   }
-  async function api(method, path, body) {
+  async function api(method, path, body, signal) {
     const r = await fetch(path, {
       method,
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
       body: body ? JSON.stringify(body) : undefined,
+      signal,
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) {
@@ -684,13 +685,15 @@
         if (ev.image) { addImage(bot, ev.image); schedulePaint(bot, idx); }
         if (ev.error) bot.error = String(ev.error);
         if (ev.done) {
-          if (ev.done.answer) bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
+          const streamedText = bot.text || '';
+          if (typeof ev.done.answer === 'string') bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
           bot.pending = false;
           bot.gen = captureMetrics();
           bot.indexPending = Number(ev.done.index_pending) || 0;
           if (ev.done.status === 'stopped') bot.note = 'Остановлено';
           else if (bot.note && bot.note.indexOf('Поток прерван') === 0) bot.note = '';
-        feedTts(bot, true);
+          schedulePaint(bot, idx);                         // авторитетный финал должен заменить черновик
+          feedFinalTts(bot, streamedText);
           finished = true;
         }
       }, abortCtl.signal, '/api/chat/stream?chat_id=' + encodeURIComponent(cid), 'GET');
@@ -1169,7 +1172,8 @@
     return [settings.showReasoning ? 1 : 0, m.pending ? 1 : 0, tools,
       (m.images || []).length, (m.sources || []).length,
       m.error || '', m.note || '', m.indexPending || 0, m.gen ? 1 : 0,
-      JSON.stringify(m.todos || []), JSON.stringify(m.trace || null)].join('~');
+      JSON.stringify(m.todos || []), JSON.stringify(m.trace || null),
+      JSON.stringify(m.steps || [])].join('~');
   }
 
   // Во время стриминга перерисовываем только текст: так выделение и прокрутка
@@ -1680,7 +1684,7 @@
       if (voiceTurn) body.voice_mode = true;
       if (voiceTurn && settings.voiceBrief !== false) body.voice = true;
       await streamChat(body, (ev) => {
-        if (typeof ev.token === 'string') { bot.text += ev.token; addMetricsText(ev.token); schedulePaint(bot, botIdx); if (stage.on && stage.bot === bot) stageSetReply(bot.text); }
+        if (typeof ev.token === 'string') { if (voiceTurn) voiceTimingMark('llm_first_token'); bot.text += ev.token; addMetricsText(ev.token); schedulePaint(bot, botIdx); if (stage.on && stage.bot === bot) stageSetReply(bot.text); }
         if (typeof ev.reasoning === 'string') { bot.reasoning += ev.reasoning; schedulePaint(bot, botIdx); }
         if (ev.tool) { upsertTool(bot, ev.tool); schedulePaint(bot, botIdx); }
         if (ev.step) { upsertStep(bot, ev.step); schedulePaint(bot, botIdx); }
@@ -1690,16 +1694,21 @@
         if (ev.image) { addImage(bot, ev.image); schedulePaint(bot, botIdx); }
         if (ev.error) { bot.error = String(ev.error); bot.pending = false; }
         if (ev.done) {
-          if (ev.done.answer) bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
+          const streamedText = bot.text || '';
+          if (typeof ev.done.answer === 'string') bot.text = ev.done.answer;   // финал сервера важнее обрывочного стрима
           bot.pending = false;
-          bot.gen = captureMetrics();
+          if (voiceTurn) voiceTimingMark('llm_done');
+          bot.gen = voiceTurn ? { ...captureMetrics(), voice: voiceTimingSummary() } : captureMetrics();
           bot.indexPending = Number(ev.done.index_pending) || 0;
           if (ev.done.status === 'stopped') bot.note = 'Остановлено';
           else if (bot.note && bot.note.indexOf('Поток прерван') === 0) bot.note = '';
-        feedTts(bot, true);
+          schedulePaint(bot, botIdx);                      // авторитетный финал должен заменить черновик
+          if (stage.on && stage.bot === bot) stageSetReply(bot.text);   // голосовая сцена — тот же исправленный текст
           if (voiceMode.on) {
-            if (settings.voiceAutoSpeak !== false) voiceSpeak(bot);
+            if (settings.voiceAutoSpeak !== false) voiceSpeak(bot);     // voiceSpeak сам остановит старое и прочитает итог
             else voiceResume();
+          } else {
+            feedFinalTts(bot, streamedText);
           }
           finished = true;
         }
@@ -1741,8 +1750,8 @@
       renderMessages();
       refreshStatus();
       els.input.focus();
-      // Голосовой режим: если ответа для озвучки не было, снова слушаем.
-      if (voiceMode.on && !ttsBusy()) setTimeout(() => { if (voiceMode.on && !ttsBusy()) voiceResume(); }, 500);
+      // Голосовой режим: сначала follow-up из очереди, затем снова слушать.
+      if (voiceMode.on) voiceScheduleResume();
     }
   }
 
@@ -1769,6 +1778,9 @@
     if (g.elapsed) parts.push(Number(g.elapsed).toFixed(1) + ' с');
     if (g.tokens) parts.push(String(g.tokens) + ' ток');
     if (g.tps) parts.push(Number(g.tps).toFixed(1) + ' tok/s');
+    if (g.voice && g.voice.speech_to_first_audio_ms !== null && g.voice.speech_to_first_audio_ms !== undefined) {
+      parts.push('до звука ' + Number(g.voice.speech_to_first_audio_ms) + ' мс');
+    }
     if (!parts.length) parts.push('~' + Math.max(1, Math.round(String(m.text).length / 3.6)) + ' ток');
     node.textContent = parts.join(' · ');
     node.title = 'Скорость и токены оценены по длине текста (~3.6 символа на токен)';
@@ -1781,7 +1793,11 @@
       .replace(/`([^`]*)`/g, '$1')
       .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
       .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[(?:\d+|n)\]/gi, ' ')          // номера источников не нужны вслух
+      .replace(/https?:\/\/\S+/gi, 'ссылка')   // длинные URL не читаем по буквам
+      .replace(/\bfact_id\b\s*[:=]\s*\S+/gi, ' ')
       .replace(/^#{1,6}\s*/gm, '')
+      .replace(/^\s*[-*+]\s+/gm, '')             // маркеры списка
       .replace(/[*_~>|]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -1806,6 +1822,42 @@
   let legacySpeaking = false;            // сейчас говорит голос браузера (SpeechSynthesis)
   let ttsSharedAudio = null;             // один элемент на все фразы: iOS разрешает звук только после жеста
   let ttsAudioUnlocked = false;
+
+  let voiceTurnTiming = null;             // speech_end/stt/llm/tts marks для реальной оценки latency
+
+  function voiceTimingStart(speechEndAt) {
+    const now = performance.now();
+    voiceTurnTiming = {
+      speech_end: Number(speechEndAt) || now,
+      submitted: null,
+      stt_done: null,
+      llm_first_token: null,
+      llm_done: null,
+      tts_first_audio: null,
+      tts_done: null,
+    };
+  }
+
+  function voiceTimingMark(name, once = true) {
+    if (!voiceTurnTiming) return;
+    if (once && voiceTurnTiming[name] !== null && voiceTurnTiming[name] !== undefined) return;
+    voiceTurnTiming[name] = performance.now();
+  }
+
+  function voiceTimingDuration(from, to) {
+    if (voiceTurnTiming?.[from] == null || voiceTurnTiming?.[to] == null) return null;
+    return Math.max(0, Math.round(voiceTurnTiming[to] - voiceTurnTiming[from]));
+  }
+
+  function voiceTimingSummary() {
+    return {
+      speech_to_stt_ms: voiceTimingDuration('speech_end', 'stt_done'),
+      stt_to_llm_first_token_ms: voiceTimingDuration('stt_done', 'llm_first_token'),
+      llm_first_token_to_done_ms: voiceTimingDuration('llm_first_token', 'llm_done'),
+      speech_to_first_audio_ms: voiceTimingDuration('speech_end', 'tts_first_audio'),
+      total_ms: voiceTimingDuration('speech_end', 'tts_done') ?? voiceTimingDuration('speech_end', 'llm_done'),
+    };
+  }
 
   function ttsBusy() {
     return !!(ttsLive || speakingBtn || legacySpeaking);
@@ -2013,12 +2065,27 @@
     });
   }
 
+  // Авторитетный финал может отличаться от уже прочитанного потока.
+  // Нельзя отозвать уже прозвучавшие фрагменты, но можно отменить остаток
+  // и прочитать исправленный ответ целиком. Если поток совпал — дочитываем хвост.
+  function feedFinalTts(msg, previousText) {
+    if (!ttsLive || !msg || ttsLive.id !== msg.id) { feedTts(msg, true); return; }
+    const corrected = msg.text || '';
+    const streamed = previousText || '';
+    if (corrected === streamed) { feedTts(msg, true); return; }
+    const btn = speakingBtn;
+    const onDone = ttsOnDone;
+    stopSpeech();
+    if (corrected.trim()) startTts(msg, btn, onDone);
+    else if (onDone) setTimeout(onDone, 0);
+  }
+
   function fetchTtsSegment(seg, voice) {
     return fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ text: seg, speaker: voice || currentVoice() }),
+      body: JSON.stringify({ text: speechPlainText(seg), speaker: voice || currentVoice() }),
     }).then(async (r) => {
       if (!r.ok) {
         let msg = '';
@@ -2072,6 +2139,7 @@
       ttsLive = null;
       ttsAudio = null;
       ttsRunToken = -1;
+      if (voiceMode.on) voiceTimingMark('tts_done');
       const cb = ttsOnDone;
       ttsOnDone = null;
       if (cb) setTimeout(cb, 0);
@@ -2125,6 +2193,7 @@
         a.onended = resolve;
         a.onerror = resolve;
         a._stop = resolve;
+        a.onplaying = () => { if (voiceMode.on) voiceTimingMark('tts_first_audio'); };
         voiceMode.speechStartedAt = performance.now();
         a.play().catch(() => {
           playFailed = true;
@@ -2171,6 +2240,7 @@
 
   function legacySpeak(text, btn) {
     const finishLegacy = () => {
+      if (voiceMode.on) voiceTimingMark('tts_done');
       const cb = ttsOnDone;
       ttsOnDone = null;
       if (cb) setTimeout(cb, 0);
@@ -2191,12 +2261,14 @@
     const done = () => {
       legacySpeaking = false;
       if (speakingBtn === btn) { if (btn) btn.classList.remove('on'); speakingBtn = null; }
+      if (voiceMode.on) voiceTimingMark('tts_done');
       const cb = ttsOnDone;
       ttsOnDone = null;
       if (cb) setTimeout(cb, 0);
     };
     u.onend = done;
     u.onerror = done;
+    u.onstart = () => { if (voiceMode.on) voiceTimingMark('tts_first_audio'); };
     speakingBtn = btn;
     legacySpeaking = true;
     if (btn) btn.classList.add('on');
@@ -5474,7 +5546,9 @@
     countdown: null, sendTimer: null, noiseFloor: 0,
     level: 0, loudFrames: 0, cooldownUntil: 0, bargeSince: 0, speechStartedAt: 0,
     duckHoldUntil: 0, duckLevel: 1, analyserOnly: false, micStarting: null,
-    restartDelay: 250, decodeCtx: null, vadBuf: null, vadLevelAt: 0, pending: false };
+    restartDelay: 250, decodeCtx: null, vadBuf: null, vadLevelAt: 0, pending: false,
+    turnId: 0, pendingTurns: [], sttAbort: null, speechEndedAt: 0,
+    uploadingTurn: -1 };
   let wakeLock = null;
 
   async function keepAwake() {
@@ -5505,6 +5579,7 @@
   // Отсчёт перед отправкой: пользователь видит, сколько осталось, и может отменить.
   function voiceStartCountdown(wait, getText) {
     voiceCancelCountdown();
+    if (!voiceMode.speechEndedAt) voiceMode.speechEndedAt = performance.now();   // browser fallback approximation
     const until = Date.now() + wait;
     const paint = () => {
       const left = Math.max(0, until - Date.now());
@@ -5531,8 +5606,16 @@
 
   function voiceStop() {
     voiceMode.on = false;
+    voiceMode.turnId += 1;                // поздние STT/TTS результаты предыдущего turn отбрасываются
+    voiceMode.pendingTurns = [];
+    voiceMode.uploading = false;
+    voiceMode.uploadingTurn = -1;
     releaseWake();
     voiceCancelCountdown();
+    if (voiceMode.sttAbort) {
+      try { voiceMode.sttAbort.abort(); } catch (_) { /* уже отменено */ }
+      voiceMode.sttAbort = null;
+    }
     if (els.voiceMeter) els.voiceMeter.firstElementChild.style.width = '0%';
     if (voiceMode.rec) {
       const r = voiceMode.rec;
@@ -5542,10 +5625,15 @@
     }
     if (voiceMode.raf) cancelAnimationFrame(voiceMode.raf);
     voiceMode.raf = 0;
-    if (voiceMode.recorder && voiceMode.recorder.state !== 'inactive') {
-      try { voiceMode.recorder.stop(); } catch (_) { /* уже остановлен */ }
+    if (voiceMode.recorder) {
+      const recorder = voiceMode.recorder;
+      voiceMode.recorder = null;
+      recorder.ondataavailable = null;
+      recorder.onstop = null;              // stop() не должен запускать voiceUpload после выключения
+      if (recorder.state !== 'inactive') {
+        try { recorder.stop(); } catch (_) { /* уже остановлен */ }
+      }
     }
-    voiceMode.recorder = null;
     if (voiceMode.media) {
       voiceMode.media.getTracks().forEach((t) => t.stop());
       voiceMode.media = null;
@@ -5561,10 +5649,13 @@
     voiceMode.loudFrames = 0;
     voiceMode.cooldownUntil = 0;
     voiceMode.bargeSince = 0;
+    voiceMode.speechEndedAt = 0;
     voiceMode.analyserOnly = false;
     voiceMode.restartDelay = 250;
     voiceDuck(1);
     els.input.value = '';
+    autoSize();
+    updateCounter();
     els.input.placeholder = 'Напишите сообщение…';
     els.composer.classList.remove('recording');
     stopSpeech();
@@ -5594,6 +5685,8 @@
         return;
       }
       voiceMode.on = true;
+      voiceMode.turnId += 1;
+      voiceMode.pendingTurns = [];
       voiceMode.sttServer = useServer;
       voiceMode.analyserOnly = !useServer;
       voiceMode.finalText = '';
@@ -5638,6 +5731,7 @@
         else interim += r[0].transcript;
       }
       voiceMode.interimText = interim;
+      voiceSetState('recording', 'Записываю…');
       els.input.value = (voiceMode.finalText + interim).trim();
       voiceHeard();
       // Адаптивная пауза: interim значит «фраза ещё не решена» — ждём с запасом;
@@ -5680,6 +5774,9 @@
   }
 
   function voiceSend(text) {
+    if (!voiceMode.on) return;
+    const value = String(text || '').trim();
+    if (!value) { voiceSetState('listening', 'Слушаю…'); return; }
     voiceMode.finalText = '';
     voiceMode.interimText = '';
     if (voiceMode.rec) {
@@ -5688,8 +5785,44 @@
       r.onend = null;
       try { r.stop(); } catch (_) { /* уже остановлено */ }
     }
-    if (busy) { els.input.value = text; return; }   // не начинаем второй ход поверх ответа
-    send(text);
+    els.input.value = '';
+    autoSize();
+    updateCounter();
+    if (busy) {                               // follow-up не отменяется и не перезаписывается молча
+      const pending = voiceMode.pendingTurns;
+      if (pending.length >= 3) {
+        voiceSetState('thinking', 'Очередь заполнена · максимум 3');
+        return;
+      }
+      if (pending[pending.length - 1] !== value) pending.push(value);
+      if (els.voiceCancelBtn) els.voiceCancelBtn.hidden = false;
+      voiceSetState('thinking', `В очереди: ${pending.length}`);
+      return;
+    }
+    // `speech_end` server STT берётся из recorder; browser fallback приблизительно.
+    voiceTimingStart(voiceMode.speechEndedAt || undefined);
+    voiceMode.speechEndedAt = 0;
+    voiceTimingMark('stt_done');
+    voiceTimingMark('submitted');
+    send(value);
+  }
+
+  function flushVoicePending() {
+    if (!voiceMode.on || busy || ttsBusy()) return false;
+    const pending = voiceMode.pendingTurns;
+    if (!pending.length) return false;
+    const next = pending.shift();
+    voiceSetState('listening', 'Слушаю…');
+    voiceSend(next);                         // полный путь: новый timing + send
+    return true;
+  }
+
+  function voiceScheduleResume() {
+    if (!voiceMode.on) return;
+    setTimeout(() => {
+      if (!voiceMode.on || busy || ttsBusy()) return;
+      if (!flushVoicePending()) voiceResume();
+    }, 500);
   }
 
   // ----- серверный STT: MediaRecorder + VAD -----
@@ -5842,7 +5975,7 @@
     // Пока говорим сами, микрофон нужен только для перебивания: порог выше,
     // иначе собственный голос из динамиков обрывает ответ.
     const threshold = speaking ? base * 1.9 + 0.012 : base;
-    const pauseMs = Math.max(600, Math.min(3000, Number(settings.voicePauseMs) || 2000));
+    const pauseMs = Math.max(600, Math.min(5000, Number(settings.voicePauseMs) || 2000));
     const loud = rms > threshold;
     voiceMode.loudFrames = loud ? voiceMode.loudFrames + 1 : 0;
     if (loud) {
@@ -5864,7 +5997,11 @@
         voiceMode.lastVoice = now;
         if (rec && rec.state === 'inactive' && !voiceMode.uploading &&
             now >= voiceMode.cooldownUntil) {
-          try { rec.start(); } catch (_) { /* уже стартовал */ }
+          try {
+            rec.start();
+            voiceMode.speechEndedAt = 0;
+            voiceSetState('recording', 'Записываю…');
+          } catch (_) { /* уже стартовал */ }
         }
       }
     } else {
@@ -5875,6 +6012,7 @@
       if (rec && rec.state === 'recording' && voiceMode.lastVoice &&
                  now - voiceMode.lastVoice > pauseMs) {
         voiceMode.lastVoice = 0;
+        voiceMode.speechEndedAt = performance.now();
         try { rec.stop(); } catch (_) { /* уже остановлен */ }
       }
     }
@@ -5882,26 +6020,44 @@
   }
 
   async function voiceUpload() {
+    if (!voiceMode.on || voiceMode.uploading) return;
+    // Timing starts in voiceSend, after STT; server STT preserves actual speech_end timestamp.
+    const turn = voiceMode.turnId || 0;
     const chunks = voiceMode.chunks;
     voiceMode.chunks = [];
     const mime = (voiceMode.recorder && voiceMode.recorder.mimeType) || 'audio/webm';
     const blob = new Blob(chunks, { type: mime });
-    if (blob.size < 2000) return;
+    if (blob.size < 2000) {
+      if (voiceMode.on && turn === voiceMode.turnId) voiceSetState('listening', 'Слушаю…');
+      return;
+    }
     voiceMode.uploading = true;
-    voiceSetState('thinking', 'Распознаю…');
+    voiceMode.uploadingTurn = turn;
+    voiceSetState('transcribing', 'Распознаю…');
+    const controller = new AbortController();
+    voiceMode.sttAbort = controller;
     try {
       const wav = await blobToWav16k(blob);
-      const out = await api('POST', '/api/stt', { audio: abToBase64(wav), lang: settings.voiceLang || 'ru' });
+      if (!voiceMode.on || turn !== voiceMode.turnId) return;
+      const out = await api('POST', '/api/stt', {
+        audio: abToBase64(wav), lang: settings.voiceLang || 'ru',
+      }, controller.signal);
+      if (!voiceMode.on || turn !== voiceMode.turnId) return;   // отключение/новый turn побеждает поздний STT
       const text = String((out && out.text) || '').trim();
       if (!text) { voiceSetState('listening', 'Слушаю…'); return; }
       els.input.value = text;
       // Короткое окно на отмену: распознавание могло ошибиться.
       voiceStartCountdown(600, () => { els.input.value = ''; return text; });
     } catch (err) {
+      if (!voiceMode.on || turn !== voiceMode.turnId || (err && err.name === 'AbortError')) return;
       toast('Не удалось распознать: ' + ((err && err.message) || err));
       voiceSetState('listening', 'Слушаю…');
     } finally {
-      voiceMode.uploading = false;
+      if (voiceMode.sttAbort === controller) voiceMode.sttAbort = null;
+      if (voiceMode.uploadingTurn === turn) {
+        voiceMode.uploading = false;
+        voiceMode.uploadingTurn = -1;
+      }
     }
   }
 
@@ -5914,6 +6070,16 @@
     const ctx = voiceMode.decodeCtx;
     const audio = await ctx.decodeAudioData(buf.slice(0));
     let data = audio.getChannelData(0);
+    if (audio.numberOfChannels > 1) {
+      // Stereo/multichannel → mono без потери левого/правого канала.
+      const mono = new Float32Array(audio.length);
+      const channels = audio.numberOfChannels;
+      for (let ch = 0; ch < channels; ch++) {
+        const src = audio.getChannelData(ch);
+        for (let i = 0; i < src.length; i++) mono[i] += src[i] / channels;
+      }
+      data = mono;
+    }
     // Обрезаем тишину по краям: VAD захватывает паузу до 2–3 секунд, а whisper
     // тратит на неё время. Небольшой запас сохраняет начало и конец фразы.
     let peak = 0;
@@ -5989,14 +6155,19 @@
     voiceSetState('speaking', 'Говорю…');
     startTts(bot, null, () => {
       if (!voiceMode.on) return;
-      voiceSetState('listening', 'Слушаю…');
-      voiceResume();
+      if (bot.gen) bot.gen.voice = voiceTimingSummary();
+      renderMessages();
+      if (!flushVoicePending()) {
+        voiceSetState('listening', 'Слушаю…');
+        voiceResume();
+      }
     });
   }
 
   if (els.voiceModeBtn) els.voiceModeBtn.addEventListener('click', voiceToggle);
   if (els.voiceCancelBtn) els.voiceCancelBtn.addEventListener('click', () => {
     voiceCancelCountdown();
+    voiceMode.pendingTurns = [];       // также убирает follow-up, ожидающие завершения хода
     voiceSetState('listening', 'Слушаю…');
   });
   document.addEventListener('visibilitychange', () => {

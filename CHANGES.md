@@ -1,3 +1,37 @@
+## Voice: надёжная отмена, очередь follow-up, задержка и аудио
+
+### `web/static/app.js`
+
+- **Отмена / `voiceStop`.** `turnId`, `pendingTurns`, `uploading`, `sttAbort`, recorder `onstop`,
+  `ondataavailable`, chunks, countdown, `finalText`, `interimText` очищаются; `recorder.stop()`
+  не запускает `voiceUpload` после выключения; `AbortController` отменяет `/api/stt`;
+  `voiceSend` проверяет `voiceMode.on`. `autoSize`, `updateCounter`, `els.input`.
+- **Гонки.** `voiceUpload` проверяет `voiceMode.on` + `turnId` после `await` и перед отправкой;
+  `uploadingTurn`, `sttAbort`, `pendingTurns` защищаются от старого `voiceUpload`. `voiceSend`
+  после `voiceStop`, поздний `STT`, поздний `voiceStartCountdown` не создают сообщение.
+- **Follow-up при `busy`.** До 3 фраз `pendingTurns`; не перезаписываются молча; `value`,
+  `busy`, `voiceMode.on`, `pending.length`, `last` checks. `flushVoicePending`, `voiceScheduleResume`;
+  `send.finally`, `voiceSpeak`; `!busy`, `!ttsBusy`, `voiceMode.on`. Кнопка отмены очищает.
+- **Состояния.** `recording`, `transcribing`, `listening`, `pending`, `thinking`, `speaking`.
+- **Pause max.** Server VAD `pauseMs` `Math.max(600, Math.min(5000,...))`; UI `voicePause`
+  `min=500 max=5000`; save `500…5000`. **Original bug was max `3000` vs UI `5000`.**
+  Server VAD `600…5000`, browser/UI `500…5000`.
+- **Latency.** `voiceTurnTiming`: `speech_end`, `submitted`, `stt_done`, `llm_first_token`,
+  `llm_done`, `tts_first_audio`, `tts_done`. `voiceTimingStart`, `voiceTimingMark`, `voiceTimingSummary`.
+  `speech_to_stt_ms`, `stt_to_llm_first_token_ms`, `llm_first_token_to_done_ms`,
+  `speech_to_first_audio_ms`, `total_ms`. `bot.gen.voice`, `statsNode` «до звука N мс».
+- **TTS event sources.** `a.onplaying`, `a.onended`, `a.onerror`, `u.onstart`, `u.onend`, `u.onerror`,
+  `tts_done`, `tts_first_audio`, `feedFinalTts`, `voiceSpeak`, `renderMessages`.
+- **Speech normalization.** `speechPlainText` removes markdown, fenced/inline code, images, links,
+  `[n]`, `fact_id`, list markers; converts URLs to «ссылка»; retains link text. `fetchTtsSegment`,
+  `legacySpeak`. **Source lists `[n]`, `fact_id`, URLs etc. no longer read verbatim.**
+- **Audio.** `blobToWav16k` multichannel → mono averaging, silence trim, PCM16 → WAV16k.
+  `audio.getChannelData`, `numberOfChannels`, `mono`, `channels`, `sampleRate`, `Float32Array`.
+
+### Docs
+
+`docs/VOICE.md`, `CHANGES.md`. **No unrelated `fakt` correction in voice.**
+
 ## Агентный цикл: надёжность вызовов, лёгкие навыки, голосовой бюджет, трасса
 
 ### Проверка вызовов и честность (`pulsenet/toolguard.py`, `pulsenet/tools.py`, `pulsenet/app.py`)
