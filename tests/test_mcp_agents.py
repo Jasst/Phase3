@@ -68,6 +68,30 @@ def test_new_tools_are_registered(server):
             "triplex_thoughts", "triplex_reflect"} <= got
 
 
+def test_tools_have_safety_annotations(server):
+    """Клиенты (opencode/Claude) видят, что читает, что пишет и что выходит во внешний мир."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    async def ann():
+        async with streamablehttp_client(server["url"], headers={"Authorization": f"Bearer {server['alice']}"}) as (r, w, _):
+            async with ClientSession(r, w) as sess:
+                await sess.initialize()
+                return {t.name: t.annotations for t in (await sess.list_tools()).tools}
+
+    annotations = asyncio.run(ann())
+    assert all(v is not None for v in annotations.values())
+    assert annotations["triplex_search"].readOnlyHint is True
+    assert annotations["triplex_assert"].readOnlyHint is False
+    assert annotations["triplex_assert"].destructiveHint is False
+    assert annotations["triplex_retract"].destructiveHint is True
+    assert annotations["triplex_supersede"].destructiveHint is True
+    assert annotations["web_search"].openWorldHint is True
+    assert annotations["web_fetch"].openWorldHint is True
+    assert annotations["image_generate"].openWorldHint is True
+    assert annotations["image_generate"].readOnlyHint is False
+
+
 def test_guide_describes_server_and_state(server):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client

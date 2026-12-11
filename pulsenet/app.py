@@ -40,7 +40,9 @@ from .toolcalls import (COMMANDS, ToolCallFilter, agent_limits, find_bare_call,
                          strip_native_calls, tool_result_block)
 from .tools import (SEQUENTIAL_TOOLS, SUBAGENT_DENY, SUBAGENT_PROFILES, ChatTools, Outcome,
                     catalog, instructions, profile_tools, select_agent_profile, select_tools,
-                    subagent_catalog)
+                    subagent_catalog, voice_tool_allowlist)
+from .toolguard import (find_unbacked_action_claims, looks_like_action_request,
+                        tool_risk, unknown_tool_message)
 from .task_store import TaskStore
 from .unified_mcp.store import IdentityStore
 from .tts import make_tts
@@ -171,11 +173,12 @@ VOICE_MODE_RULES = (
     "короткими фразами, с естественными паузами, без канцелярита. Достаточно 1–3 предложений "
     "простой речью: без markdown, списков, таблиц, кода и ссылок. Не начинай каждый ответ "
     "с вводных вроде «Конечно» или «Конечно же»; сразу переходи к сути. "
-    "Инструменты (поиск в интернете, память, файлы, действия) по-прежнему доступны. "
+    "Инструменты (поиск в интернете, память, картинка, заметка) по-прежнему доступны. "
     "Краткость относится к итогу, а не к запрету вызывать инструменты. Если пользователь явно "
-    "просит найти, проверить, посмотреть, записать, изменить или выполнить, сначала вызови "
-    "подходящий инструмент, затем дай короткий итог; не имитируй результат и не говори «не могу», "
-    "если инструмент есть. Если нужны свежие данные, сначала вызови поиск. Главное называй сразу, "
+    "просит найти, проверить, посмотреть, записать или сделать, сначала вызови подходящий "
+    "инструмент, затем дай короткий итог; не имитируй результат и не говори «не могу», "
+    "если инструмент есть. Если нужного инструмента в этом голосовом ходе нет, прямо скажи, "
+    "что здесь он недоступен. Если нужны свежие данные, сначала вызови поиск. Главное называй сразу, "
     "детали опускай, уточнение предлагай одной фразой."
 )
 
@@ -183,22 +186,46 @@ VOICE_MODE_RULES = (
 WORKSPACE_TOOLS_NAMES = ("skill_list", "skill_search", "skill_read", "skill_write", "skill_patch",
                          "note_write", "note_append", "note_read", "note_list", "todo_write")
 PLAN_TOOL_NAME = "todo_write"
-WORKFLOW_HINT = (
-    "Как работать с навыками и заметками: "
-    "1) перед задачей, похожей на навык из списка ниже, загрузи его через skill_read и следуй шагам; "
-    "если имя навыка неизвестно, сначала skill_search по задаче; "
-    "2) если нашёл последовательность, которая сработала и повторяется, сохрани её навыком через "
-    "skill_write (короткие шаги, без личных данных и секретов); если навык устарел — skill_patch; "
-    "3) заметки для себя о работе и о пользователе, а также выводы из ошибок — note_write с kind=self; "
-    "обычные заметки — kind=note; "
-    "4) картинку из image_generate можно вставить в заметку: image_url=\"last\"; "
-    "5) субагент (subagent) — для самостоятельной подзадачи, которую можно описать одной фразой "
-    "(поиск в памяти, сбор фактов, картинка). В task — что вернуть, в context — нужный кусок вопроса. "
-    "Не делегируй то, что сделаешь одним вызовом сам. Несколько subagent в одном шаге идут параллельно. "
-    "6) независимые вызовы (поиск, чтение, субагенты) отправляй одним шагом — они выполняются "
-    "параллельно; повторяй вызов только если изменил аргументы или сменил инструмент. "
-    "7) image_generate вызывай только когда пользователь просит изображение."
-)
+
+
+def _workflow_hint(names: List[str]) -> str:
+    """Подсказка по работе только с теми инструментами, что реально переданы.
+
+    Голосовой и узкий ход не должен получать инструкции по skill_*, subagent и т.п.,
+    если эти инструменты не предложены. Недоступный инструмент в промпте только
+    провоцирует вызов или ответ «сделал» без действия.
+    """
+    have = set(names)
+    items: List[str] = []
+    if {"skill_list", "skill_search", "skill_read"} & have:
+        read = "загрузи его через skill_read" if "skill_read" in have else "открой его"
+        find = " если имя навыка неизвестно, сначала skill_search по задаче;" if "skill_search" in have else ""
+        items.append(f"перед задачей, похожей на навык из списка ниже, {read};{find}")
+    if "skill_write" in have:
+        patch = " если навык устарел — skill_patch;" if "skill_patch" in have else ""
+        items.append("если нашёл последовательность, которая сработала и повторяется, сохрани её навыком "
+                     "через skill_write (короткие шаги, без личных данных и секретов);" + patch)
+    if have & {"note_write", "note_append", "note_read", "note_list"}:
+        if "note_write" in have:
+            items.append("заметки для себя о работе и о пользователе, а также выводы из ошибок — "
+                         "note_write с kind=self; обычные заметки — kind=note")
+        elif "note_append" in have:
+            items.append("дописывай мысли в заметку через note_append")
+    if {"note_write", "note_append"} & have and "image_generate" in have:
+        items.append("картинку из image_generate можно вставить в заметку: image_url=\"last\"")
+    if "subagent" in have:
+        items.append("субагент (subagent) — для самостоятельной подзадачи, которую можно описать одной фразой; "
+                     "в task — что вернуть, в context — нужный кусок вопроса; не делегируй то, что сделаешь одним "
+                     "вызовом сам; несколько subagent в одном шаге идут параллельно")
+    if len(have) > 1:
+        items.append("независимые вызовы отправляй одним шагом — они выполняются параллельно; повторяй вызов "
+                     "только если изменил аргументы или сменил инструмент")
+    if "image_generate" in have:
+        items.append("image_generate вызывай только когда пользователь просит изображение")
+    if not items:
+        return ""
+    numbered = " ".join(f"{i}) {text}." for i, text in enumerate(items, 1))
+    return "Как работать с навыками и заметками: " + numbered
 
 
 TRIVIAL_RE = re.compile(r"^(привет\w*|здравствуй\w*|спасибо|благодарю|пока|ок|окей|ага|да|нет|хорошо|"
@@ -254,6 +281,20 @@ def _args_preview(args: dict, limit: int = 140) -> str:
     except (TypeError, ValueError):
         raw = str(args or "")
     return _preview(raw, limit)
+
+
+def _call_purpose(text: str, limit: int = 160) -> str:
+    """Короткое намерение модели перед вызовом — для трассы «зачем вызван инструмент».
+
+    Берём последнюю содержательную строку видимого текста шага. Это не скрытое
+    рассуждение: модель уже показала этот текст пользователю.
+    """
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    tail = re.sub(r"```.*?```", " ", "\n".join(lines[-2:]), flags=re.S)
+    tail = " ".join(tail.split())
+    return _preview(tail, limit) if len(tail) >= 8 else ""
 
 
 def _msg_size(msg: dict) -> int:
@@ -1472,7 +1513,9 @@ class App:
         parts: List[str] = []
         ws_on = any(n in names for n in WORKSPACE_TOOLS_NAMES)
         if ws_on:
-            parts.append(WORKFLOW_HINT)
+            hint = _workflow_hint(names)
+            if hint:
+                parts.append(hint)
         if plan and plan.get("status") == "active":
             items = [i for i in (plan.get("plan") or []) if isinstance(i, dict)]
             if items:
@@ -1494,7 +1537,9 @@ class App:
                 parts.append(rules)
             # Активированные навыки идут раньше каталога: при обрезке бюджета
             # каталог (список имён) дешевле потерять, чем тело уже выбранного навыка.
-            matched = self.workspace.skill_match(message, k=3)
+            # Приветствие/«спасибо» не должно активировать навык по случайному слову.
+            matched = [] if TRIVIAL_RE.match(str(message or "").strip()) else \
+                self.workspace.skill_match(message, k=2)
             if matched:
                 # Автоактивированные навыки тоже попадают в эпизод: иначе главный
                 # путь применения скилов не виден кредит-ассайнменту и аудиту.
@@ -1504,9 +1549,14 @@ class App:
                             tools.skills_used.append(skill["name"])
                 plan = [f"- {s['name']}: {_preview(s.get('description',''), 120)}" for s in matched]
                 parts.append("Активированные скилы (применяй по релевантности, не перечисляй пользователю без запроса):\n" + "\n".join(plan))
-                for i, skill in enumerate(matched[:2], 1):
-                    body = skill.get("body", "").strip()[:2500]
-                    parts.append(f"Скил {i} «{skill['name']}»:\n{body}")
+                # Один полный навык — основной; второй остаётся подсказкой по имени.
+                # Раньше два тела по 2500 символов вытесняли вопрос и результаты.
+                first = matched[0]
+                body = first.get("body", "").strip()[:1800]
+                parts.append(f"Скил «{first['name']}»:\n{body}")
+                if len(matched) > 1:
+                    parts.append(f"Ещё подходит «{matched[1]['name']}» — загрузи через skill_read, "
+                                 "если первый навык не покрывает задачу.")
             notes = self.workspace.self_notes()
             if notes:
                 parts.append(notes)
@@ -1747,13 +1797,14 @@ class App:
         cid = "t" + uuid.uuid4().hex[:8]
         started = time.monotonic()
         on_delta("tool", {"id": cid, "name": name, "status": "running", "step": step,
-                          "label": tools.describe(name, args)})
+                          "label": tools.describe(name, args), "risk": tool_risk(name)})
         out = tools.run(name, args)
         if out.ok:
             with self._tool_usage_lock:
                 self._tool_usage[name] = self._tool_usage.get(name, 0) + 1
         on_delta("tool", {"id": cid, "name": name, "status": "done" if out.ok else "error",
                           "step": step, "label": out.label, "detail": out.detail,
+                          "risk": tool_risk(name),
                           "ms": int((time.monotonic() - started) * 1000),
                           "preview": _preview(out.text)})
         if out.sources:
@@ -1837,16 +1888,27 @@ class App:
         unlimited = max_rounds == 0 and max_calls == 0
         max_cont = lim["max_continuations"]
         reflection = lim["reflection_budget"]
+        voice_turn = bool(voice or voice_mode)
+        if voice_turn and str(self.env.get("VOICE_TOOL_BUDGET", "1")).strip().lower() not in ("0", "false", "off"):
+            # Голосовой ход не должен ждать полного агентного обхода: короткий цикл,
+            # мало вызовов и только быстрые инструменты (см. VOICE_TOOLS).
+            max_rounds = min(max_rounds, lim["voice_max_rounds"]) if max_rounds else lim["voice_max_rounds"]
+            max_calls = min(max_calls, lim["voice_max_calls"]) if max_calls else lim["voice_max_calls"]
+            unlimited = False
         rounds = calls_used = failures = fail_streak = idle_rounds = bad_streak = 0
         continuations = truncations = 0
+        claims_checked = False        # защита от выдуманных действий срабатывает один раз
+        executed_ok: set = set()      # успешно выполненные инструменты этого хода
         seen_calls: Dict[str, Outcome] = {}
         recent_sigs: List[frozenset] = []   # последние раунды: защита от цикла без лимита раундов
         impulse_pending = False       # мысль пущена, но явной оценки ещё не было
         shown_notes: set = set()          # пояснения о сокращении контекста — один раз за ход
         trace: List[str] = []
+        trace_meta: List[dict] = []       # структурированная лента вызовов для сводки
         stop_reason = "model_done"
         fit_notes: List[str] = []
         run_id = uuid.uuid4().hex[:6]
+        started_wall = time.monotonic()
         step_id = [""]
 
         def agent_budget() -> dict:
@@ -1867,7 +1929,11 @@ class App:
             on_delta("step", payload)
 
         def emit_trace(state: str, stop: str = "", reason: str = "") -> None:
-            payload = {"round": rounds, "calls": calls_used, "failures": failures,
+            payload = {"run_id": run_id, "round": rounds, "calls": calls_used, "failures": failures,
+                       "reads": sum(1 for x in trace_meta if x.get("risk") == "read"),
+                       "writes": sum(1 for x in trace_meta if x.get("risk") == "write"),
+                       "external": sum(1 for x in trace_meta if x.get("risk") == "external"),
+                       "elapsed_ms": int((time.monotonic() - started_wall) * 1000),
                        "state": state, "budget": agent_budget()}
             if stop:
                 payload["stop"] = stop
@@ -1916,6 +1982,10 @@ class App:
             task, tools, names, requested, on_delta, is_cancelled, origin=message,
             reasoning_effort="none" if voice or voice_mode else None, profile=profile))
         names = tools.available(web=web, memory=self.memory_enabled)
+        if voice_turn:
+            allowed = voice_tool_allowlist(self.env)
+            if allowed is not None:
+                names = [n for n in names if n in allowed]
         specs = tools.specs(names)
         if resume_plan and tools.todos:           # интерфейс сразу видит восстановленный план
             on_delta("todo", tools.todos)
@@ -2371,6 +2441,24 @@ class App:
                         rounds = current
                         emit_step(current, "note", "warning", "Продолжение ответа", prompt)
                         continue
+                    if reply and not claims_checked and looks_like_action_request(user_text):
+                        claims = find_unbacked_action_claims(reply, executed_ok)
+                        if claims:
+                            claims_checked = True
+                            shown = ", ".join(dict.fromkeys(claims[:4]))
+                            emit_step(current, "note", "warning", "Проверка действий",
+                                      f"в ответе есть «{shown}», но успешного вызова записи/действия не было")
+                            # Неподтверждённый текст не должен склеиться с исправленным
+                            # ответом: в итог и в TTS идёт только второй вариант.
+                            parts[:] = []
+                            messages.append({"role": "assistant", "content": raw_step})
+                            messages.append({"role": "user", "content":
+                                             f"В ответе есть утверждение о выполненном действии ({shown}), "
+                                             "но соответствующий инструмент не вызывался или вернул ошибку. "
+                                             "Не утверждай, что действие выполнено. Либо вызови подходящий "
+                                             "инструмент сейчас, либо честно скажи, что действие не выполнено."})
+                            rounds = current
+                            continue
                     stop_reason = "model_done"
                     emit_step(current, "end", "done", f"Шаг {current} · результаты",
                               "инструменты не нужны — модель ответила текстом" if reply
@@ -2488,6 +2576,7 @@ class App:
             blocks: List[str] = []
             native_msgs: List[dict] = []
             calls_meta: List[dict] = []
+            purpose = _call_purpose("".join(step))
             had_error = False
             for it in items:
                 out = it["out"]
@@ -2497,6 +2586,8 @@ class App:
                 if not out.ok and not skipped:
                     failures += 1
                     had_error = True
+                if out.ok and not skipped:
+                    executed_ok.add(name)
                 result_cap = lim["result_chars"]
                 if name == "tool_result_read":
                     try:
@@ -2522,7 +2613,10 @@ class App:
                     status = "error"
                 calls_meta.append({"name": name, "args": _args_preview(it.get("args") or {}),
                                    "status": status, "chars": len(body), "truncated": truncated,
+                                   "risk": tool_risk(name), "why": purpose,
                                    "error": "" if out.ok else _preview(out.text, 180)})
+                trace_meta.append({"name": name, "risk": tool_risk(name), "ok": bool(out.ok),
+                                   "chars": len(body), "truncated": bool(truncated)})
                 trace.append(f"{name}({_args_preview(it.get('args') or {}, 60)})→"
                              f"{_preview(out.text, 70)}{'✕' if not out.ok else '✓'}")
                 if native_mode and idx < len(accepted_calls):
@@ -2592,6 +2686,13 @@ class App:
                       "Модель написала <tool_result> без реального вызова инструмента")
             parts[:] = []
             answer = ""
+        # Даже после корректирующего раунда не скрываем необоснованное действие:
+        # пользователь видит предупреждение в трассе, а не «тихую» галлюцинацию.
+        if answer and looks_like_action_request(user_text):
+            unbacked = find_unbacked_action_claims(answer, executed_ok)
+            if unbacked:
+                emit_step(rounds or 1, "note", "warning", "Неподтверждённое действие",
+                          "в ответе: " + ", ".join(dict.fromkeys(unbacked[:4])))
         self._auto_memory_feedback(tools, stop_reason, bool(answer), failures, trace)
 
         if stop_reason == "model_done":

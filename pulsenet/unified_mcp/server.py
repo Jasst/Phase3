@@ -31,6 +31,7 @@ try:
 except ImportError:  # pragma: no cover — совместимость со старыми версиями SDK
     MCPImage = None
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 
@@ -129,6 +130,41 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                   transport_security=transport_security)
     activity = ActivityLog(cfg.data_dir)
     images = ImageGenerator(image_cfg or ImageConfig.from_env(cfg.env or None))
+
+    # Аннотации — для клиентов вроде opencode/Claude: сразу видно, что читает,
+    # что пишет и что ходит во внешний мир. Это снижает «на всякий случай»
+    # вызовы записи и помогает строить трассу без разбора описаний.
+    _WRITE_MCP = {
+        "triplex_ingest", "triplex_assert", "triplex_supersede", "triplex_retract",
+        "triplex_confirm", "triplex_link", "triplex_define_relation", "triplex_feedback",
+        "triplex_task_begin", "triplex_task_end", "triplex_distill",
+        "identity_propose", "identity_commit", "core_propose", "core_commit",
+        "image_generate",
+    }
+    _DESTRUCTIVE_MCP = {
+        "triplex_retract", "triplex_supersede", "triplex_confirm",
+        "triplex_distill", "identity_commit", "core_commit",
+    }
+    _OPEN_WORLD_MCP = {"web_search", "web_fetch", "image_generate"}
+
+    def _apply_tool_annotations() -> None:
+        """Проставить readOnly/destructive/openWorld по имени зарегистрированного инструмента.
+
+        Отдельно от декораторов, чтобы регистрация оставалась простым mcp.tool
+        и клиенты (opencode/Claude) видели политику вызова до чтения описаний.
+        """
+        try:
+            registry = getattr(getattr(mcp, "_tool_manager"), "_tools")
+        except AttributeError:          # pragma: no cover — совместимость с SDK
+            return
+        for name, tool in list(registry.items()):
+            if getattr(tool, "annotations", None):
+                continue
+            tool.annotations = ToolAnnotations(
+                readOnlyHint=name not in _WRITE_MCP,
+                destructiveHint=name in _DESTRUCTIVE_MCP,
+                openWorldHint=name in _OPEN_WORLD_MCP,
+            )
 
     def audit(tool: str, summarize=None):
         """Пишет вызов в журнал активности пользователя. Ошибка журнала инструмент не ломает."""
@@ -1163,6 +1199,20 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             ],
             "tools": tools,
             "tools_count": len(tools),
+            "tool_policy": {
+                "read": sorted(set(tools) - _WRITE_MCP - _OPEN_WORLD_MCP),
+                "write": sorted(set(tools) & _WRITE_MCP),
+                "external": sorted(set(tools) & _OPEN_WORLD_MCP),
+            },
+            "agent_loop": [
+                "1. Сформулируй цель и проверь, нужны ли вообще инструменты.",
+                "2. Чтения (triplex_search, web_search, code_audit) можно звать параллельно; "
+                "запись и внешние действия — по одному и только после проверки аргументов.",
+                "3. После каждого результата решай: достаточно данных, нужен ещё один вызов "
+                "или пора дать итог. Не повторяй тот же вызов без нового аргумента.",
+                "4. Утверждай «сохранено/записано/создано» только если инструмент вернул status=ok.",
+                "5. В итог бери fact_id/doc_id/URL из результата; не выдумывай источник.",
+            ],
             "memory_scope": cfg.memory_scope,
             "memory_note": ("legacy shared: все пользователи пишут в одно хранилище; автор каждого факта — поле agent"
                             if cfg.memory_scope == "shared" else
@@ -1186,6 +1236,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "code_roots": sorted(cfg.code_roots),
                  "code_root_paths": {k: v for k, v in sorted(cfg.code_roots.items())}}
 
+    _apply_tool_annotations()
     return mcp
 
 

@@ -135,15 +135,18 @@ class VectorIndex:
     def topk(self, vec: np.ndarray, k: int, allowed: Optional[set] = None) -> List[Tuple[Hashable, float]]:
         if not self.keys:
             return []
-        sims = self.mat @ vec.astype(np.float32)
-        idx = np.arange(len(self.keys))
-        if allowed is not None:
-            mask = np.array([key in allowed for key in self.keys], dtype=bool)
-            idx = idx[mask]
-        if idx.size == 0:
-            return []
-        order = idx[np.argsort(-sims[idx], kind="stable")][:k]
-        return [(self.keys[i], float(sims[i])) for i in order]
+        v = vec.astype(np.float32)
+        if allowed is None:
+            idx = np.arange(len(self.keys), dtype=np.int64)
+        else:
+            idx = np.fromiter((i for i, key in enumerate(self.keys) if key in allowed),
+                              dtype=np.int64)
+            if idx.size == 0:
+                return []
+        # В больших индексах allowed часто мало: не тратим BLAS на весь массив.
+        sims = self.mat[idx] @ v
+        order = np.argsort(-sims, kind="stable")[:k]
+        return [(self.keys[int(idx[j])], float(sims[j])) for j in order]
 
 
 def rrf(rank_lists: Sequence[Sequence[Hashable]], k: int = 60) -> List[Tuple[Hashable, float]]:

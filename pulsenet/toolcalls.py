@@ -79,6 +79,9 @@ def agent_limits(env: Optional[dict] = None) -> dict:
         # потолок одного субагента: зависший делегат не должен держать весь ход
         "sub_timeout": _env_int(env, "SUBAGENT_TIMEOUT_SECONDS", 180, 15, 1800),
         "llm_parallel": _env_int(env, "AGENT_LLM_PARALLEL", 1, 1, 4),
+        # Голосовой ход: короткий цикл и мало вызовов, иначе ответ ждут десятки секунд.
+        "voice_max_rounds": _env_int(env, "VOICE_MAX_ROUNDS", 2, 1, 8),
+        "voice_max_calls": _env_int(env, "VOICE_MAX_CALLS", 3, 1, 20),
         # пауза после сбоя сервера памяти: ход не ждёт его каждый раз (сек)
         "mcp_cooldown": _env_int(env, "MCP_COOLDOWN_SECONDS", 45, 0, 600),
     }

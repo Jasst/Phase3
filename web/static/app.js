@@ -1329,6 +1329,7 @@
   const openTraceCards = new Set();
   const TRACE_BADGE = { web: 'веб', mem: 'память', img: 'картинка', skill: 'навык', note: 'заметка',
                         plan: 'план', code: 'код', server: 'сервер', tool: 'инструмент' };
+  const RISK_LABEL = { read: 'чтение', write: 'запись', external: 'внешнее', control: 'служебное' };
   const TRACE_GROUP = {
     web: ['web_search', 'web_fetch'],
     mem: ['memory_search', 'memory_remember', 'triplex_search', 'triplex_think', 'triplex_feedback',
@@ -1385,6 +1386,7 @@
     const sum = el('summary', 'card-sum');
     sum.append(el('span', 'card-kind', TRACE_BADGE[kind]));
     sum.append(el('span', 'card-label', t.label || t.name || 'инструмент'));
+    if (t.risk && RISK_LABEL[t.risk]) sum.append(el('span', 'card-risk', RISK_LABEL[t.risk]));
     sum.append(el('span', 'card-status', st === 'done' ? '✓' : (st === 'error' ? '✕' : '')));
     if (t.ms) sum.append(el('span', 'card-ms', fmtMs(t.ms)));
     card.append(sum);
@@ -1412,11 +1414,13 @@
     const head = el('div', 'step-call-head');
     head.append(el('span', 'step-call-name', c.name || 'инструмент'));
     if (st) head.append(el('span', 'step-call-status', STEP_CALL_STATUS[st] || st));
+    if (c.risk && RISK_LABEL[c.risk]) head.append(el('span', 'step-call-risk', RISK_LABEL[c.risk]));
     if (c.chars !== undefined && c.chars !== null) {
       head.append(el('span', 'step-call-size', c.chars + ' симв.'));
     }
     if (c.truncated) head.append(el('span', 'step-call-truncated', 'обрезано'));
     row.append(head);
+    if (c.why) row.append(el('div', 'step-call-why', 'Зачем: ' + String(c.why)));
     if (c.args) row.append(el('pre', 'step-call-args', String(c.args)));
     if (c.error) row.append(el('div', 'step-call-error', String(c.error)));
     return row;
@@ -1472,6 +1476,9 @@
     const meta = [];
     if (stepCount) meta.push('шагов ' + stepCount);
     meta.push('инструментов ' + tools.length);
+    if (trace.reads) meta.push('чтений ' + trace.reads);
+    if (trace.writes) meta.push('записей ' + trace.writes);
+    if (trace.external) meta.push('внешних ' + trace.external);
     if (totalMs) meta.push(fmtMs(totalMs));
     head.append(el('span', 'trace-meta', meta.join(' · ')));
     const budget = stepBudgetText(trace.budget);

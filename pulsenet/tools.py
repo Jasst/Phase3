@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 import threading
 
 from .toolcalls import COMMANDS, agent_limits
+from .toolguard import (call_signature, format_validation_error, tool_risk,
+                        unknown_tool_message, validate_call)
 from .workspace import Workspace, WorkspaceError
 from .filetools import FileSandbox, FileError, MAX_HITS, MAX_LIST_FILES
 
@@ -38,6 +40,26 @@ PLAN_TOOL = "todo_write"
 WORKSPACE_TOOLS = SKILL_TOOLS + NOTE_TOOLS + (PLAN_TOOL,)
 TODO_STATUS = ("pending", "in_progress", "done", "blocked")
 SUBAGENT_TOOL = "subagent"
+# Голосовой ход не должен уходить в долгий обход файлов и кода: там важна
+# задержка ответа, а не полнота инструментов. Список расширяется VOICE_TOOL_ALLOW.
+VOICE_TOOLS = (
+    "memory_search", "memory_remember", "memory_think", "memory_feedback",
+    "web_search", "web_fetch",
+    "triplex_search", "triplex_think", "triplex_feedback",
+    "image_generate", "note_write", "todo_write", "tool_result_read",
+)
+
+
+def voice_tool_allowlist(env: Optional[dict] = None) -> Optional[set]:
+    """Инструменты голосового хода. None — не ограничивать (VOICE_TOOL_ALLOW=all)."""
+    env = env or {}
+    raw = str(env.get("VOICE_TOOL_ALLOW", "") or "").strip()
+    if raw.lower() in ("all", "*"):
+        return None
+    if raw:
+        return {x.strip() for x in raw.split(",") if x.strip()}
+    return set(VOICE_TOOLS)
+
 # Полные результаты инструментов хода: модель видит компактную версию, а архив
 # позволяет дочитать середину без повторного и дорогого вызова инструмента.
 RESULT_TOOL = "tool_result_read"
@@ -676,6 +698,20 @@ class ChatTools:
     def run(self, name: str, args: dict) -> Outcome:
         """Никогда не бросает исключения: ошибка инструмента становится результатом для модели."""
         args = args if isinstance(args, dict) else {}
+        known = set(SPECS) | set(self._mcp_specs)
+        if name not in known:
+            # Опечатку в имени лечим подсказкой, а не исполнением «похожего» инструмента.
+            return Outcome(False, unknown_tool_message(name, known), label="Нет инструмента",
+                           detail=name)
+        spec = self.specs([name]).get(name)
+        if spec:
+            args, errors, warnings = validate_call(name, args, spec)
+            if errors:
+                # Вызов с пустым обязательным полем не должен доходить до MCP/файлов:
+                # это самый частый источник «действие выполнено» без действия.
+                return Outcome(False, format_validation_error(name, errors),
+                               label="Проверка аргументов",
+                               detail="; ".join(str(e) for e in errors[:3]))
         try:
             if name == SUBAGENT_TOOL:
                 if self._subagent is None:

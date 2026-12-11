@@ -323,11 +323,19 @@ class Workspace:
         return hits[:max(1, min(int(k), 10))]
 
     def skill_catalog(self, limit: int = 30) -> str:
-        """Короткий список навыков для системного промпта: полный текст — через skill_read."""
+        """Короткий список навыков для системного промпта: полный текст — через skill_read.
+
+        Триггеры показываем рядом с описанием: модели проще понять, когда навык
+        уместен, и она реже тянет полный текст «на всякий случай».
+        """
         items = self.skill_list()[:limit]
         if not items:
             return ""
-        lines = [f"- {i['name']}: {i['description']}" for i in items]
+        lines = []
+        for i in items:
+            trig = str(i.get("triggers") or "").strip()
+            suffix = f" [когда: {trig[:80]}]" if trig else ""
+            lines.append(f"- {i['name']}: {i['description']}{suffix}")
         return ("Твои навыки (готовые инструкции; перед похожей задачей загрузи через skill_read, "
                 "новые создавай через skill_write):\n" + "\n".join(lines))
 
