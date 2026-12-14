@@ -108,12 +108,19 @@
     <div class="composer-wrap">
       <div class="cmd-pop" id="cmdPop" role="listbox" aria-label="Команды" hidden></div>
       <div class="composer" id="composer">
+        <div class="attach-list" id="attachList" hidden aria-label="Прикреплённые файлы"></div>
         <div class="input-line">
           <span class="prompt" aria-hidden="true">❯</span>
           <textarea id="input" rows="1" placeholder="Напишите сообщение…" aria-label="Сообщение"></textarea>
         </div>
         <div class="composer-bar">
           <div class="tools">
+            <button class="tool" id="attachBtn" type="button" aria-label="Прикрепить файлы" title="Прикрепить изображение, код или текст: можно перетащить файл в окно и вставить из буфера">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l8.9-8.9a4 4 0 0 1 5.7 5.7l-8.9 8.9a2 2 0 0 1-2.8-2.8l8.2-8.2"/></svg>
+              <span>Файл</span>
+            </button>
+            <input type="file" id="fileInput" multiple hidden
+                   accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,.txt,.md,.markdown,.rst,.log,.csv,.tsv,.json,.jsonl,.py,.pyi,.js,.mjs,.cjs,.ts,.tsx,.jsx,.css,.scss,.html,.htm,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,.sql,.sh,.bash,.zsh,.bat,.cmd,.ps1,.rs,.go,.java,.kt,.kts,.c,.h,.cc,.cpp,.hpp,.cs,.rb,.php,.swift,.r,.lua,.pl,.dart,.vue,.svelte,.srt,.vtt,.tex,.proto">
             <button class="tool" id="reasonBtn" type="button" aria-pressed="false" aria-label="Показывать рассуждения" title="Показывать ход рассуждений">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.1 14c.2-1 .7-1.7 1.4-2.5A4.6 4.6 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5A4.6 4.6 0 0 1 8.9 14"/></svg>
               <span>Рассуждения</span>
@@ -155,6 +162,9 @@
         </div>
       </div>
       <p class="hint" id="hint">Enter — отправить · Shift+Enter — новая строка · / — команды · Ctrl K — новый чат</p>
+      <div class="drop-overlay" id="dropOverlay" hidden aria-hidden="true">
+        <div class="drop-card"><b>Отпустите файлы</b><span>изображения, код и текст — до 10 МБ каждый</span></div>
+      </div>
     </div>
   </main>
 </div>
@@ -460,6 +470,25 @@
       <button class="icon-btn lightbox-close" id="imageClose" type="button" aria-label="Закрыть просмотр">×</button>
     </div>
     <div class="lightbox-stage" id="imageStage"><img id="imageDialogImg" alt=""></div>
+  </div>
+</dialog>
+
+<dialog id="fileDialog" class="dialog file-dialog" aria-label="Просмотр файла">
+  <div class="file-view">
+    <div class="file-view-bar">
+      <div class="file-view-meta">
+        <span class="file-view-name" id="fileDialogName">Файл</span>
+        <span class="file-view-sub" id="fileDialogSub"></span>
+      </div>
+      <div class="file-view-actions">
+        <button class="btn-ghost file-view-btn" id="fileDialogCopy" type="button">Копировать</button>
+        <a class="btn-ghost file-view-btn" id="fileDialogDownload" href="#" download>Скачать</a>
+        <button class="icon-btn lightbox-close" id="fileDialogClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+    </div>
+    <div class="file-view-body" id="fileDialogBody">
+      <div class="file-view-loading" id="fileDialogLoading">Загружаю файл…</div>
+    </div>
   </div>
 </dialog>
 

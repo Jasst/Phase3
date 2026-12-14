@@ -105,6 +105,21 @@ class ChatStore:
         return out
 
     @staticmethod
+    def _merge_files(a, b) -> List[dict]:
+        """Соединяет вложения двух копий сообщения без дублей по id."""
+        out: List[dict] = []
+        seen = set()
+        for f in (a if isinstance(a, list) else []) + (b if isinstance(b, list) else []):
+            if not isinstance(f, dict):
+                continue
+            fid = f.get("id")
+            if not isinstance(fid, str) or not fid or fid in seen:
+                continue
+            seen.add(fid)
+            out.append(f)
+        return out
+
+    @staticmethod
     def _dedupe_messages(items: Iterable[dict]) -> List[dict]:
         """Схлопывает копии одного ответа, оставшиеся от старого реаттача.
 
@@ -140,11 +155,15 @@ class ChatStore:
                 continue
             idx = out.index(twin)
             imgs = ChatStore._merge_images(twin.get("images"), m.get("images"))
+            files = ChatStore._merge_files(twin.get("files"), m.get("files"))
             longer = len(text) > len(str(twin.get("text") or "")) or (not twin.get("text") and text)
-            if imgs:
+            if imgs or files:
                 base = m if longer else twin
                 merged = dict(base)
-                merged["images"] = imgs
+                if imgs:
+                    merged["images"] = imgs
+                if files:
+                    merged["files"] = files
                 out[idx] = merged
             elif longer:
                 out[idx] = m

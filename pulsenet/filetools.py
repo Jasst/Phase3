@@ -26,7 +26,8 @@ TEXT_EXT = {".py", ".pyi", ".js", ".ts", ".tsx", ".jsx", ".vue", ".md", ".txt", 
             ".svg", ".sh", ".bat", ".ps1", ".sql", ".rs", ".go", ".java", ".c", ".h",
             ".cpp", ".example"}
 DENY_DIRS = {"data", "data_unified", "logs", "__pycache__", ".venv", ".git", ".idea",
-             ".opencode", ".pytest_cache", ".file_history"}
+             ".opencode", ".pytest_cache", ".file_history", "node_modules", "dist", "build",
+             ".next", "coverage", ".mypy_cache", ".ruff_cache"}
 DENY_NAME = re.compile(
     r"(^\.|secret|passw|credential|^id_rsa|\.pem$|\.key$|"
     r"^tokens?\.sqlite|^mcp_token\.key$|^auth\.db$)", re.I)

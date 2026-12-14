@@ -114,14 +114,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 41 инструментов:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 42 инструмента:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (41)
+## Инструменты (42)
 
 У каждого инструмента есть MCP-аннотации `readOnlyHint`, `destructiveHint`, `openWorldHint`.
 Клиентам стоит считать `readOnlyHint=false` действием, `destructiveHint=true` действием, которое
@@ -138,6 +138,7 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 |---|---|
 | `triplex_ingest` | сохранить текст как документ и извлечь факты; возвращает `doc_id` |
 | `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context`; `memory=personal|global` |
+| `triplex_associations` | соседние факты сущностей фокуса: `fact_ids`, `limit`; возвращает `fact_id`, `text`, `weight` — контекст для голоса, а не доказательство |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
 | `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives` |

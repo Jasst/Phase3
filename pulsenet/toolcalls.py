@@ -46,6 +46,15 @@ def _env_int0(env: dict, key: str, default: int, hi: int = 100000) -> int:
     return max(0, min(hi, value))
 
 
+def _env_num0(env: dict, key: str, default: float, hi: float = 100000.0) -> float:
+    """Как _env_int0, но для дробных секунд; 0 — без лимита."""
+    try:
+        value = float(str(env.get(key, "")).strip() or default)
+    except ValueError:
+        return default
+    return max(0.0, min(hi, value))
+
+
 def agent_limits(env: Optional[dict] = None) -> dict:
     """Лимиты агентного цикла. 0 = без лимита; env=None — текущее окружение."""
     env = os.environ if env is None else env
@@ -67,6 +76,12 @@ def agent_limits(env: Optional[dict] = None) -> dict:
         # результаты инструментов и уже активированные навыки.
         "system_max": _env_int(env, "AGENT_SYSTEM_MAX_CHARS", 14000, 1000, 30000),
         "context_max": _env_int(env, "AGENT_CONTEXT_MAX_CHARS", 32000, 4000, 60000),
+        # Токенный бюджет запроса: 0 — ориентироваться только на AGENT_CONTEXT_MAX_CHARS.
+        # Если задан, символовый потолок ужимается до консервативной оценки токенов.
+        "context_tokens": _env_int0(env, "AGENT_CONTEXT_MAX_TOKENS", 0, 200000),
+        # Потолок времени хода: 0 — без лимита. Перед очередным раундом агент
+        # принудительно переходит к финальному ответу, а не обрывает ход.
+        "time_budget": _env_num0(env, "AGENT_TIME_BUDGET_SECONDS", 0, 3600),
         # 0 — не жёсткий лимит: основной ход автовыбирает TOOL_SELECT_MAX схем
         # (ядро + релевантные задаче), обнаружение MCP не ограничивается; N>0 — первые N.
         "native_max": _env_int0(env, "TOOL_NATIVE_MAX", 10, 30),

@@ -68,6 +68,8 @@
     drawerBtn: $('drawerBtn'), menuBtn: $('menuBtn'), messages: $('messages'), inner: $('inner'),
     scrollBottomBtn: $('scrollBottomBtn'), input: $('input'), sendBtn: $('sendBtn'), counter: $('counter'),
     hint: $('hint'), reasonBtn: $('reasonBtn'), webTool: $('webTool'), composer: $('composer'),
+    attachBtn: $('attachBtn'), fileInput: $('fileInput'), attachList: $('attachList'),
+    dropOverlay: $('dropOverlay'), composerWrap: document.querySelector('.composer-wrap'),
     voiceBtn: $('voiceBtn'), voiceBtnLabel: $('voiceBtnLabel'),
     voiceModeBtn: $('voiceModeBtn'), voiceState: $('voiceState'),
     sbStat: $('sbStat'), settingsBtn: $('settingsBtn'),
@@ -126,6 +128,9 @@
     imageDialog: $('imageDialog'), imageDialogImg: $('imageDialogImg'),
     imageDialogTitle: $('imageDialogTitle'), imageClose: $('imageClose'),
     imagePrev: $('imagePrev'), imageNext: $('imageNext'), imageStage: $('imageStage'),
+    fileDialog: $('fileDialog'), fileDialogName: $('fileDialogName'), fileDialogSub: $('fileDialogSub'),
+    fileDialogBody: $('fileDialogBody'), fileDialogCopy: $('fileDialogCopy'),
+    fileDialogDownload: $('fileDialogDownload'), fileDialogClose: $('fileDialogClose'),
   };
 
   let sessions = [];
@@ -224,6 +229,16 @@
     }
     return out;
   }
+  function mergeFiles(a, b) {
+    const out = [];
+    const seen = new Set();
+    for (const f of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+      if (!f || typeof f.id !== 'string' || !f.id || seen.has(f.id)) continue;
+      seen.add(f.id);
+      out.push(f);
+    }
+    return out;
+  }
   function mergeStepLists(a, b) {
     const listA = Array.isArray(a) ? a : [];
     const listB = Array.isArray(b) ? b : [];
@@ -248,6 +263,8 @@
     if (Object.keys(trace).length) out.trace = trace;
     const imgs = mergeImages(prev.images, next.images);
     if (imgs.length) out.images = imgs;
+    const files = mergeFiles(prev.files, next.files);
+    if (files.length) out.files = files;
     return out;
   }
   function dedupeMessages(list) {
@@ -1028,7 +1045,7 @@
   function safeImageUrl(value) {
     if (typeof value !== 'string') return '';
     const url = value.trim();
-    if (/^https?:\/\//i.test(url) || url.startsWith('/images/') || /^data:image\//i.test(url)) return url;
+    if (/^https?:\/\//i.test(url) || url.startsWith('/images/') || url.startsWith('/api/files?') || /^data:image\//i.test(url)) return url;
     return '';
   }
 
@@ -1065,6 +1082,102 @@
     if (lightboxItems.length < 2) return;
     lightboxIndex = (lightboxIndex + delta + lightboxItems.length) % lightboxItems.length;
     renderLightbox();
+  }
+
+  function fileLang(name) {
+    const ext = ((String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '');
+    const map = {
+      py: 'Python', pyi: 'Python', js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript',
+      ts: 'TypeScript', tsx: 'TSX', jsx: 'JSX', json: 'JSON', jsonl: 'JSONL', html: 'HTML',
+      htm: 'HTML', css: 'CSS', scss: 'SCSS', xml: 'XML', svg: 'SVG', yaml: 'YAML', yml: 'YAML',
+      toml: 'TOML', ini: 'INI', cfg: 'INI', conf: 'Config', md: 'Markdown', markdown: 'Markdown',
+      sh: 'Shell', bash: 'Shell', zsh: 'Shell', ps1: 'PowerShell', bat: 'Batch', cmd: 'Batch',
+      sql: 'SQL', rs: 'Rust', go: 'Go', java: 'Java', kt: 'Kotlin', c: 'C', h: 'C',
+      cc: 'C++', cpp: 'C++', hpp: 'C++', cs: 'C#', rb: 'Ruby', php: 'PHP', swift: 'Swift',
+      r: 'R', lua: 'Lua', pl: 'Perl', dart: 'Dart', vue: 'Vue', svelte: 'Svelte',
+      proto: 'Proto', tex: 'TeX', txt: 'Text', log: 'Log', csv: 'CSV', tsv: 'TSV',
+    };
+    return map[ext] || (ext ? ext.toUpperCase() : 'Text');
+  }
+
+  function isMarkdownFile(name) {
+    return /\.(md|markdown)$/i.test(String(name || ''));
+  }
+
+  let filePreviewToken = 0;
+  async function openFilePreview(file) {
+    if (!file || !file.id || !els.fileDialog) return;
+    if (file.kind === 'image') {
+      openImageLightbox([{ url: attachUrl(file), prompt: file.name || 'Изображение' }], 0);
+      return;
+    }
+    const token = ++filePreviewToken;
+    const name = file.name || 'Файл';
+    const lang = fileLang(name);
+    els.fileDialogName.textContent = name;
+    els.fileDialogName.title = name;
+    els.fileDialogSub.textContent = [lang, fmtBytes(file.size)].filter(Boolean).join(' · ');
+    els.fileDialogDownload.href = attachUrl(file);
+    els.fileDialogDownload.setAttribute('download', name);
+    els.fileDialogBody.innerHTML = '<div class="file-view-loading">Загружаю файл…</div>';
+    els.fileDialogCopy.disabled = true;
+    els.fileDialogCopy.textContent = 'Копировать';
+    if (!els.fileDialog.open) els.fileDialog.showModal();
+
+    if (file.kind !== 'text') {
+      els.fileDialogBody.innerHTML = '<div class="file-view-error">Этот файл нельзя показать как текст. Его можно скачать по кнопке справа.</div>';
+      return;
+    }
+
+    try {
+      const res = await fetch(attachUrl(file) + '&raw=1', { credentials: 'same-origin' });
+      const text = await res.text();
+      if (token !== filePreviewToken) return;
+      if (!res.ok) {
+        unauthorized(res);
+        throw new Error(text || ('HTTP ' + res.status));
+      }
+      const maxChars = 300000;
+      const shown = text.length > maxChars ? text.slice(0, maxChars) : text;
+      const truncated = text.length > maxChars;
+      els.fileDialogCopy.disabled = false;
+      els.fileDialogCopy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          els.fileDialogCopy.textContent = 'Скопировано';
+          setTimeout(() => { if (token === filePreviewToken) els.fileDialogCopy.textContent = 'Копировать'; }, 1200);
+        } catch (_) {
+          toast('Не удалось скопировать');
+        }
+      };
+
+      if (isMarkdownFile(name)) {
+        const wrap = el('div', 'file-preview-markdown markdown-body');
+        wrap.innerHTML = renderMd(shown);
+        els.fileDialogBody.innerHTML = '';
+        els.fileDialogBody.appendChild(wrap);
+        if (truncated) {
+          els.fileDialogBody.appendChild(el('div', 'file-view-sub', 'Показаны первые ' + maxChars.toLocaleString('ru-RU') + ' символов. Полный файл можно скачать.'));
+        }
+        return;
+      }
+
+      // Код/текст: безопасный pre/code без выполнения разметки.
+      const preWrap = el('div', 'file-preview-code-wrap');
+      const pre = el('pre', 'file-preview-code');
+      const code = document.createElement('code');
+      code.textContent = shown;
+      pre.appendChild(code);
+      preWrap.appendChild(pre);
+      els.fileDialogBody.innerHTML = '';
+      els.fileDialogBody.appendChild(preWrap);
+      if (truncated) {
+        els.fileDialogBody.appendChild(el('div', 'file-view-sub', 'Показаны первые ' + maxChars.toLocaleString('ru-RU') + ' символов. Полный файл можно скачать.'));
+      }
+    } catch (err) {
+      if (token !== filePreviewToken) return;
+      els.fileDialogBody.innerHTML = '<div class="file-view-error">Не удалось открыть файл: ' + escapeHtml(err.message || err) + '</div>';
+    }
   }
 
   function paintBubble(bubble, m, live) {
@@ -1236,6 +1349,55 @@
     }
   });
 
+  function renderUserFiles(files) {
+    const box = el('div', 'user-files');
+    const imgs = files.filter((f) => f && f.kind === 'image' && f.id)
+      .map((f) => ({ url: attachUrl(f), prompt: f.name || 'Изображение' }));
+    for (const f of files) {
+      if (!f || !f.id) continue;
+      if (f.kind === 'image') {
+        const fig = el('figure', 'user-image');
+        const a = el('a', 'image-link');
+        a.href = attachUrl(f);
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = 'Открыть просмотр';
+        const pic = el('img', 'attachment');
+        pic.src = attachUrl(f);
+        pic.alt = (f.name || 'Изображение').slice(0, 160);
+        pic.loading = 'lazy';
+        a.appendChild(pic);
+        a.addEventListener('click', (e) => {
+          if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          const idx = imgs.findIndex((x) => x.url === attachUrl(f));
+          openImageLightbox(imgs, Math.max(0, idx));
+        });
+        fig.appendChild(a);
+        fig.appendChild(el('figcaption', 'image-meta', f.name || ''));
+        box.appendChild(fig);
+      } else {
+        const a = el('a', 'user-file');
+        a.href = attachUrl(f) + '&raw=1';
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = (f.name || 'Файл') + ' · ' + fmtBytes(f.size);
+        a.appendChild(el('span', 'user-file-ext', fileExt(f.name)));
+        const col = el('span', 'user-file-col');
+        col.appendChild(el('span', 'user-file-name', f.name || 'файл'));
+        col.appendChild(el('span', 'user-file-size', fmtBytes(f.size)));
+        a.appendChild(col);
+        a.addEventListener('click', (e) => {
+          if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          openFilePreview(f);
+        });
+        box.appendChild(a);
+      }
+    }
+    return box;
+  }
+
   function buildMessage(m, idx) {
     const isUser = m.role === 'user';
     const root = el('div', 'msg ' + (isUser ? 'user' : 'bot') +
@@ -1244,8 +1406,13 @@
     if (!isUser) root.appendChild(el('div', 'avatar-bot', '✦'));
     const body = el('div', 'msg-body');
     const bubble = el('div', 'bubble');
-    if (isUser) bubble.textContent = m.text || '';
-    else paintBubble(bubble, m, false);
+    if (isUser) {
+      const files = Array.isArray(m.files) ? m.files : [];
+      if (files.length) bubble.appendChild(renderUserFiles(files));
+      if (m.text) bubble.appendChild(el('div', 'user-text', m.text));
+    } else {
+      paintBubble(bubble, m, false);
+    }
     body.appendChild(bubble);
 
     const foot = el('div', 'msg-foot');
@@ -1307,6 +1474,170 @@
     els.sendBtn.title = busy ? 'Остановить' : 'Отправить';
     els.sendBtn.setAttribute('aria-label', busy ? 'Остановить' : 'Отправить');
     els.sendBtn.innerHTML = busy ? ICON_STOP : ICON_SEND;
+  }
+
+  // ---------- вложения: изображения, код и текст ----------
+  // Файлы сначала уходят на сервер (POST /api/files), в сообщение попадают только
+  // их id и метаданные. Так переписка не раздувается base64, а сервер проверяет
+  // владельца и тип файла.
+  const ATTACH_MAX = 10;
+  const ATTACH_MAX_BYTES = 10 * 1024 * 1024;
+  let pendingFiles = [];
+  let attachSeq = 0;
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' Б';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+    return (n / (1024 * 1024)).toFixed(1) + ' МБ';
+  }
+  function fileExt(name) {
+    const m = /\.([a-z0-9]{1,6})$/i.exec(String(name || ''));
+    return m ? m[1].toUpperCase() : 'FILE';
+  }
+  function attachUrl(f) {
+    return '/api/files?id=' + encodeURIComponent((f && f.id) || '');
+  }
+  function renderAttachments() {
+    if (!els.attachList) return;
+    els.attachList.innerHTML = '';
+    els.attachList.hidden = !pendingFiles.length;
+    for (const f of pendingFiles) {
+      const chip = el('div', 'attach-chip' + (f.uploading ? ' uploading' : ''));
+      if (f.kind === 'image' && f.id) {
+        const pic = el('img', 'attach-thumb');
+        pic.src = attachUrl(f);
+        pic.alt = '';
+        pic.loading = 'lazy';
+        chip.appendChild(pic);
+      } else {
+        chip.appendChild(el('span', 'attach-ext', f.uploading ? '…' : fileExt(f.name)));
+      }
+      const meta = el('div', 'attach-meta');
+      meta.appendChild(el('span', 'attach-name', f.name || 'файл'));
+      meta.appendChild(el('span', 'attach-size', f.uploading ? 'загрузка…' : fmtBytes(f.size)));
+      chip.appendChild(meta);
+      if (f.uploading) {
+        chip.appendChild(el('span', 'attach-spin'));
+      } else {
+        const del = el('button', 'attach-del', '×');
+        del.type = 'button';
+        del.title = 'Убрать файл';
+        del.setAttribute('aria-label', 'Убрать ' + (f.name || 'файл'));
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          pendingFiles = pendingFiles.filter((x) => x !== f);
+          renderAttachments();
+        });
+        chip.appendChild(del);
+      }
+      if (!f.uploading && f.id) {
+        chip.classList.add('clickable');
+        chip.tabIndex = 0;
+        chip.title = 'Открыть просмотр: ' + (f.name || 'файл');
+        chip.addEventListener('click', () => openFilePreview(f));
+        chip.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFilePreview(f); }
+        });
+      }
+      els.attachList.appendChild(chip);
+    }
+  }
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    for (const file of files) {
+      if (pendingFiles.length >= ATTACH_MAX) {
+        toast('Можно прикрепить не больше ' + ATTACH_MAX + ' файлов');
+        break;
+      }
+      if (file.size > ATTACH_MAX_BYTES) {
+        toast((file.name || 'Файл') + ': больше 10 МБ');
+        continue;
+      }
+      const tmp = {
+        tmp: 't' + (++attachSeq), name: file.name || 'file', size: file.size,
+        kind: (file.type || '').startsWith('image/') ? 'image' : 'text', uploading: true,
+      };
+      pendingFiles.push(tmp);
+      renderAttachments();
+      try {
+        const res = await fetch('/api/files', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'X-Filename': encodeURIComponent(tmp.name) },
+          body: file,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          unauthorized(res);
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const saved = data.file || {};
+        if (!saved.id) throw new Error('сервер не вернул id файла');
+        const i = pendingFiles.indexOf(tmp);
+        if (i < 0) {
+          // Файл убрали, пока он загружался: подчищаем серверную копию.
+          fetch(attachUrl(saved), { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
+        } else if (pendingFiles.some((x) => x.id === saved.id)) {
+          pendingFiles.splice(i, 1);
+        } else {
+          pendingFiles[i] = saved;
+        }
+      } catch (err) {
+        pendingFiles = pendingFiles.filter((x) => x !== tmp);
+        toast('Не удалось прикрепить ' + (tmp.name || 'файл') + ': ' + (err.message || err));
+      } finally {
+        renderAttachments();
+      }
+    }
+  }
+  function bindFileDrop() {
+    const wrap = els.composerWrap;
+    if (!wrap) return;
+    let depth = 0;
+    const show = (on) => {
+      if (els.dropOverlay) els.dropOverlay.hidden = !on;
+      if (els.composer) els.composer.classList.toggle('dragover', on);
+    };
+    const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+    wrap.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth += 1;
+      show(true);
+    });
+    wrap.addEventListener('dragover', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    wrap.addEventListener('dragleave', () => {
+      depth = Math.max(0, depth - 1);
+      if (!depth) show(false);
+    });
+    wrap.addEventListener('drop', (e) => {
+      if (!e.dataTransfer) return;
+      e.preventDefault();
+      depth = 0;
+      show(false);
+      uploadFiles(e.dataTransfer.files);
+    });
+  }
+  if (els.attachBtn && els.fileInput) {
+    els.attachBtn.addEventListener('click', () => els.fileInput.click());
+    els.fileInput.addEventListener('change', () => {
+      uploadFiles(els.fileInput.files);
+      els.fileInput.value = '';
+    });
+    bindFileDrop();
+    els.input.addEventListener('paste', (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) {
+        e.preventDefault();
+        uploadFiles(files);
+      }
+    });
   }
 
   function schedulePaint(bot, idx) {
@@ -1609,7 +1940,12 @@
     stopSpeech();
     if (voiceRec) stopVoice();
     const text = String(override !== undefined ? override : els.input.value).trim();
-    if (!text && !reuse) return;
+    const readyFiles = pendingFiles.filter((f) => f && f.id && !f.uploading);
+    if (pendingFiles.some((f) => f && f.uploading)) {
+      toast('Файлы ещё загружаются — подождите секунду');
+      return;
+    }
+    if (!text && !readyFiles.length && !reuse) return;
     const findCmd = /^\/find(?:\s+(.+))?$/i.exec(text);
     if (findCmd) {
       els.input.value = '';
@@ -1635,12 +1971,19 @@
     }
     const s = ensureSession();
     const list = messages[s.id] || (messages[s.id] = []);
+    const shownText = text || readyFiles.map((f) => f.name).join(', ');
     if (!list.length && (!s.title || s.title === 'Новый чат')) {
-      s.title = text.replace(/\s+/g, ' ').slice(0, 48);
+      s.title = shownText.replace(/\s+/g, ' ').slice(0, 48);
     }
-    const user = reuse ? reuse.user : { id: newId(), role: 'user', text, time: Date.now() };
+    const userFiles = readyFiles.length ? readyFiles.map((f) => ({
+      id: f.id, name: f.name, size: f.size, mime: f.mime, kind: f.kind, created: f.created,
+    })) : ((reuse && reuse.user && Array.isArray(reuse.user.files)) ? reuse.user.files : []);
+    const user = reuse ? reuse.user : {
+      id: newId(), role: 'user', text, time: Date.now(),
+      ...(userFiles.length ? { files: userFiles } : {}),
+    };
     const bot = reuse ? reuse.bot : { id: newId(), role: 'assistant', text: '', reasoning: '', time: Date.now(), pending: true, tools: [], steps: [], sources: [], images: [] };
-    if (stage.on) { stage.bot = bot; stageSetHeard(text); stageSetReply(''); stageThink(text); }
+    if (stage.on) { stage.bot = bot; stageSetHeard(shownText); stageSetReply(''); stageThink(shownText); }
     if (reuse) {
       // Перегенерация переиспользует id: сервер перезапишет прежний ответ,
       // а не сохранит его второй копией.
@@ -1652,6 +1995,8 @@
     if (list.length > 300) list.splice(0, list.length - 300);
     s.updated = Date.now();
     els.input.value = '';
+    pendingFiles = [];
+    renderAttachments();
     autoSize();
     updateCounter();
     hideCmdPop();
@@ -1677,6 +2022,7 @@
     try {
       const body = { message: text, chat_id: chatKey(s), web: !!settings.webSearch,
         user_msg_id: user.id, assistant_msg_id: bot.id };
+      if (userFiles.length) body.files = userFiles.map((f) => ({ id: f.id }));
       // Голосовой ход: отдельная модель, отключённый reasoning и краткий ответ для озвучки.
       const voiceTurn = !!(voiceMode.on || stage.on);
       const turnModel = voiceTurn && settings.voiceModel ? settings.voiceModel : settings.model;
@@ -7098,6 +7444,14 @@
       if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.4) els.imageDialog.close();
       else if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.4) stepImage(dx < 0 ? 1 : -1);
     }, { passive: true });
+  }
+
+  // ---------- просмотр файлов ----------
+  if (els.fileDialog) {
+    if (els.fileDialogClose) els.fileDialogClose.addEventListener('click', () => els.fileDialog.close());
+    els.fileDialog.addEventListener('click', (e) => {
+      if (e.target === els.fileDialog) els.fileDialog.close();
+    });
   }
 
   // ---------- start ----------

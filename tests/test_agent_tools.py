@@ -154,6 +154,32 @@ def test_discovery_fallback_keeps_image_tool(tmp_path):
     assert any("обнаружение" in e["where"] for e in app.recent_errors())
 
 
+def test_failed_discovery_is_not_retried_every_turn(tmp_path):
+    """Таймаут list_tools не должен повторяться на каждом ходу."""
+    app = _app(tmp_path, [["ok"]], env={"PULSENET_CHAT_TOOLS": "1",
+                                        "PULSENET_CHAT_MCP_TOKEN": "fake"})
+
+    class Broken:
+        token = "fake"
+        calls = 0
+
+        def list_tools(self):
+            self.calls += 1
+            raise RuntimeError("сервер выключен")
+
+    app._mcp = Broken()
+    app._mcp_tool_specs()
+    app._mcp_tool_specs()
+    assert app._mcp.calls == 1
+
+    app.env["MCP_DISCOVERY_RETRY_SECONDS"] = "0"
+    app._mcp_discovery_retry = 0.0
+    app._mcp_specs_retry_at = 0.0
+    app._mcp_tool_specs()
+    app._mcp_tool_specs()
+    assert app._mcp.calls == 3
+
+
 def test_discovery_limits_and_skips_code_tools(tmp_path):
     app = _app(tmp_path, [["ok"]], env={"PULSENET_CHAT_TOOLS": "1",
                                         "PULSENET_CHAT_MCP_TOKEN": "fake",

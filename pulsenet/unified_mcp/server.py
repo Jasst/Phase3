@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
@@ -146,6 +147,30 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         "triplex_distill", "identity_commit", "core_commit",
     }
     _OPEN_WORLD_MCP = {"web_search", "web_fetch", "image_generate"}
+
+    def _offload_sync_tools() -> None:
+        """Увести синхронные инструменты в рабочий поток.
+
+        FastMCP вызывает sync-функцию прямо в event loop: экстракция, эмбеддинги
+        и HTTP-запросы на десятки секунд останавливают ping и вызовы других
+        клиентов. Валидация аргументов уже собрана в ``fn_metadata``, поэтому
+        подменяем только ``fn`` на async-обёртку; контекст и kwargs проходят как есть.
+        """
+        try:
+            registry = getattr(getattr(mcp, "_tool_manager"), "_tools")
+        except AttributeError:          # pragma: no cover — совместимость с SDK
+            return
+        for tool in list(registry.values()):
+            if getattr(tool, "is_async", False):
+                continue
+            fn = tool.fn
+
+            @functools.wraps(fn)
+            async def runner(*args, __fn=fn, **kwargs):
+                return await asyncio.to_thread(__fn, *args, **kwargs)
+
+            tool.fn = runner
+            tool.is_async = True
 
     def _apply_tool_annotations() -> None:
         """Проставить readOnly/destructive/openWorld по имени зарегистрированного инструмента.
@@ -403,6 +428,20 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             return e
         facts = mem.list_facts(limit)
         return {"count": len(facts), "facts": facts}
+
+    @mcp.tool()
+    @audit("triplex_associations", lambda k: f"{len(k.get('fact_ids') or [])} fact(s)")
+    def triplex_associations(
+            fact_ids: List[str] = Field(..., min_length=1,
+                                        description="fact_id из triplex_search/triplex_think"),
+            limit: int = Field(8, ge=1, le=50),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Соседние факты сущностей фокуса: контекст для голоса, а не доказательство."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        items = mem.associations(fact_ids, limit=limit)
+        return {"count": len(items), "associations": items}
 
     @mcp.tool()
     @audit("triplex_link", lambda k: f"{k.get('alias')} -> {k.get('entity_id')}")
@@ -1236,6 +1275,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "code_roots": sorted(cfg.code_roots),
                  "code_root_paths": {k: v for k, v in sorted(cfg.code_roots.items())}}
 
+    _offload_sync_tools()
     _apply_tool_annotations()
     return mcp
 

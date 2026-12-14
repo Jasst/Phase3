@@ -116,6 +116,8 @@ def test_chat_writes_to_shared_memory_visible_to_owner_agents(mcp_stack, tmp_pat
     facts = app.memory.list_facts(50)
     mine = [f for f in facts if f["text"] == "Нел работает над BiChat"]
     assert mine and mine[0]["agent"] == "chat"
+    # Read-only соседи фокуса: контракт local и remote совпадает (список, не dict).
+    assert isinstance(app.memory.associations([mine[0]["fact_id"]], limit=3), list)
 
     # владелец-агент (opencode и т. п.) видит тот же факт: память общая
     owner = MCPClient(mcp_stack["url"], mcp_stack["owner"]).call("triplex_facts", {"limit": 50})

@@ -119,19 +119,28 @@ class OpenAICompat:
     name = ""
 
     def stream(self, model, messages, on_delta, cancelled, temperature=0.7, max_tokens=1024,
-               tools=None, reasoning_effort=None):
+               tools=None, reasoning_effort=None, top_p=0.95, top_k=None, min_p=None,
+               repeat_penalty=None):
         """on_delta(kind, payload): 'token'/'reasoning' — текст, 'native_tool_calls' — список вызовов.
 
         tools — схемы в формате OpenAI. Если сервер не поддерживает function calling
         (400/404/422), запрос повторяется без tools: чат продолжает на <tool_call>.
         reasoning_effort — необязательный уровень рассуждений; ``"none"`` отключает его,
         если сервер поддерживает этот параметр. Без значения поле не отправляется.
+        top_k/min_p/repeat_penalty — необязательные расширения OpenAI-совместимых
+        серверов; отправляются только когда заданы явно.
         """
         # Флаг отражает ТОЛЬКО последний запрос. Иначе после одного отката он оставался
         # true навсегда и заставлял следующий ход зря переключаться на текстовый протокол.
         self.last_native_unsupported = False
         body = {"model": model, "messages": messages, "stream": True,
                 "temperature": temperature, "max_tokens": max_tokens}
+        if top_p is not None:
+            body["top_p"] = top_p
+        for key, value in (("top_k", top_k), ("min_p", min_p),
+                           ("repeat_penalty", repeat_penalty)):
+            if value is not None:
+                body[key] = value
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -151,7 +160,8 @@ class OpenAICompat:
                 # сохраняя tools. Если сервер отверг tools, следующий откат снимет их.
                 return self.stream(model, messages, on_delta, cancelled,
                                    temperature, max_tokens, tools=tools,
-                                   reasoning_effort=None)
+                                   reasoning_effort=None, top_p=top_p, top_k=top_k,
+                                   min_p=min_p, repeat_penalty=repeat_penalty)
             if rejected_optional and tools:
                 # Переполнение контекста — не «нет tools»: откат скрыл бы настоящую причину.
                 # Остальные коды означают, что сервер не принял необязательные поля запроса.
@@ -159,7 +169,8 @@ class OpenAICompat:
                 try:
                     return self.stream(model, messages, on_delta, cancelled,
                                        temperature, max_tokens, tools=None,
-                                       reasoning_effort=None)
+                                       reasoning_effort=None, top_p=top_p, top_k=top_k,
+                                       min_p=min_p, repeat_penalty=repeat_penalty)
                 finally:
                     # Вложенный вызов сбросил флаг в начале stream() — восстанавливаем.
                     self.last_native_unsupported = True

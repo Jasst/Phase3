@@ -53,12 +53,13 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .auth_config import AuthConfig
 from .auth_routes import AuthAPI
@@ -66,11 +67,14 @@ from .auth_session import clear_cookie_header, make_session, session_cookie_head
 from .auth_store import AuthStore
 from .chat_store import ChatStore
 from .settings_store import SettingsStore
+from .user_files import UserFiles, UserFilesError, public_meta, safe_name
 from .mailer import Mailer
 from .unified_mcp.auth import TokenStore
 
 WEB_DIR_DEFAULT = "web"
 MAX_BODY = 20 * 1024 * 1024
+# Маршруты, которые сами читают сырое тело (загрузка файла), а не JSON.
+RAW_ROUTES = {("POST", "/api/files")}
 
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -84,13 +88,16 @@ class ChatJob:
 
     def __init__(self, chat_id: str, message: str, web: bool = False, model: str = "",
                  uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-                 assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False):
+                 assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False,
+                 files: List[dict] = None):
         self.chat_id = chat_id
         self.message = message
         self.created = time.time()
         self.finished = None
         self.web = web
         self.model = model
+        # Вложения хода: только проверенные метаданные из UserFiles (id, name, size, kind).
+        self.files = [public_meta(f) for f in (files or []) if isinstance(f, dict)]
         # Голосовой ход: краткий ответ и инструкция для озвучки (инструменты остаются).
         self.voice = voice
         self.voice_mode = voice_mode         # голосовой режим; voice отдельно включает краткий ответ
@@ -236,7 +243,8 @@ class ChatJobs:
 
     def start(self, chat_id: str, message: str, web: bool = False, model: str = "",
               uid: str = "", raw_chat_id: str = "", user_msg_id: str = "",
-              assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False):
+              assistant_msg_id: str = "", voice: bool = False, voice_mode: bool = False,
+              files: List[dict] = None):
         with self._lock:
             self._evict_locked()
             current = self._jobs.get(chat_id)
@@ -244,7 +252,8 @@ class ChatJobs:
                 return current, False
             job = ChatJob(chat_id, message, web=web, model=model, uid=uid,
                           raw_chat_id=raw_chat_id, user_msg_id=user_msg_id,
-                          assistant_msg_id=assistant_msg_id, voice=voice, voice_mode=voice_mode)
+                          assistant_msg_id=assistant_msg_id, voice=voice, voice_mode=voice_mode,
+                          files=files)
             self._jobs[chat_id] = job
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return job, True
@@ -261,12 +270,16 @@ class ChatJobs:
 
     def _run(self, job):
         if job.user_msg_id:
-            self._persist(job, [{"id": job.user_msg_id, "role": "user", "text": job.message,
-                                 "time": time.time()}], title=job.message[:48])
+            user_msg = {"id": job.user_msg_id, "role": "user", "text": job.message,
+                        "time": time.time()}
+            if job.files:
+                user_msg["files"] = list(job.files)
+            self._persist(job, [user_msg], title=job.message[:48] or job.files[0]["name"][:48])
         try:
             answer = self.app.chat(job.message, job.chat_id, job.add_delta,
                                    cancelled=job.cancelled.is_set, web=job.web, model=job.model,
-                                   uid=job.uid, voice=job.voice, voice_mode=job.voice_mode)
+                                   uid=job.uid, voice=job.voice, voice_mode=job.voice_mode,
+                                   files=list(job.files))
             job.complete(answer, self.app.index_pending(),
                          "stopped" if job.cancelled.is_set() else "done")
         except Exception as exc:                  # noqa: BLE001
@@ -351,12 +364,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_bytes(self, data: bytes, content_type: str):
+    def send_bytes(self, data: bytes, content_type: str, headers=None):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        for key, value in getattr(self, "_extra_headers", {}).items():
+        for key, value in {**getattr(self, "_extra_headers", {}), **(headers or {})}.items():
             self.send_header(key, str(value))
         self.end_headers()
         self.wfile.write(data)
@@ -578,6 +591,8 @@ class Handler(BaseHTTPRequestHandler):
             handler = ROUTES.get((method, path))
             if handler is None:
                 return self.send_json({"error": "not_found"}, 404)
+            if (method, path) in RAW_ROUTES:
+                return handler(self, None, query)
             body = self.read_json() if method in ("POST", "PUT", "DELETE") else {}
             handler(self, body, query)
         except ValueError as exc:
@@ -633,18 +648,37 @@ def _models(h, _b, _q):
 
 
 def _chat(h, b, _q):
+    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
+    store = getattr(h.app, "user_files", None)
+    # Клиент присылает только id; имя, размер и тип берём из своего хранилища,
+    # иначе чужой id или подделанный kind попали бы в промпт и в интерфейс.
+    files: List[dict] = []
+    seen = set()
+    raw_files = b.get("files")
+    if isinstance(raw_files, list) and store is not None:
+        for item in raw_files[:12]:
+            fid = str(item.get("id") or "") if isinstance(item, dict) else str(item or "")
+            if not fid or fid in seen:
+                continue
+            try:
+                meta = store.get(uid, fid)
+            except UserFilesError:
+                meta = None
+            if meta is not None:
+                files.append(meta)
+                seen.add(fid)
     message = (b.get("message") or "").strip()
-    if not message:
+    if not message and not files:
         raise ValueError("пустое сообщение")
     raw_chat_id = str(b.get("chat_id") or "default")
     chat_id = _scope_id(h, raw_chat_id)
-    uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
     job, created = h.jobs.start(
         chat_id, message, web=bool(b.get("web")), model=str(b.get("model") or "").strip(),
         uid=uid, raw_chat_id=raw_chat_id,
         user_msg_id=str(b.get("user_msg_id") or ""),
         assistant_msg_id=str(b.get("assistant_msg_id") or ""),
-        voice=bool(b.get("voice")), voice_mode=bool(b.get("voice_mode")))
+        voice=bool(b.get("voice")), voice_mode=bool(b.get("voice_mode")),
+        files=files)
     if not created and job.message != message:
         return h.send_json({"error": "в этом чате ещё генерируется ответ"}, 409)
     h.stream_job(job)
@@ -1254,6 +1288,75 @@ def _consensus(h, b, _q):
                         uid=h.storage_uid() if hasattr(h, "storage_uid") else ""))
 
 
+def _content_disposition(kind: str, name: str) -> str:
+    """RFC 5987: кириллическое имя не ломает HTTP-заголовок (он только latin-1)."""
+    name = safe_name(name)
+    fallback = re.sub(r"[^\x20-\x7e]", "_", name).replace('"', "'") or "file"
+    return f"{kind}; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _files_upload(h, _b, _q):
+    store = getattr(h.app, "user_files", None)
+    if store is None:
+        return h.send_json({"error": "хранилище файлов недоступно"}, 503)
+    try:
+        raw = h.read_raw()
+    except ValueError as exc:
+        return h.send_json({"error": str(exc)}, 413)
+    name = unquote(h.headers.get("X-Filename") or "") or "file"
+    try:
+        meta = store.save(h.storage_uid(), name, raw)
+    except UserFilesError as exc:
+        return h.send_json({"error": str(exc)}, exc.status)
+    h.send_json({"file": meta})
+
+
+def _files_get(h, _b, q):
+    store = getattr(h.app, "user_files", None)
+    if store is None:
+        return h.send_json({"error": "хранилище файлов недоступно"}, 503)
+    uid = h.storage_uid()
+    fid = str((q.get("id") or [""])[0]).strip()
+    if not fid:
+        h.send_json({"files": store.list(uid)})
+        return
+    try:
+        meta, raw = store.read_bytes(uid, fid)
+    except UserFilesError as exc:
+        return h.send_json({"error": str(exc)}, exc.status)
+    raw_text = str((q.get("raw") or [""])[0]).lower() in ("1", "true", "yes")
+    if meta["kind"] == "image":
+        disposition = "inline"
+        ctype = meta.get("mime") or "application/octet-stream"
+    elif raw_text and meta["kind"] == "text":
+        disposition = "inline"
+        ctype = "text/plain; charset=utf-8"
+    else:
+        disposition = "attachment"
+        ctype = meta.get("mime") or "application/octet-stream"
+    headers = {
+        "Content-Disposition": _content_disposition(disposition, meta.get("name") or "file"),
+        "X-Content-Type-Options": "nosniff",
+    }
+    if disposition == "inline" and meta["kind"] == "text":
+        headers["Content-Security-Policy"] = "default-src 'none'"
+    h.send_bytes(raw, ctype, headers)
+
+
+def _files_delete(h, _b, q):
+    store = getattr(h.app, "user_files", None)
+    if store is None:
+        return h.send_json({"error": "хранилище файлов недоступно"}, 503)
+    fid = str((q.get("id") or [""])[0]).strip()
+    if not fid:
+        return h.send_json({"error": "нужен id файла"}, 400)
+    try:
+        store.delete(h.storage_uid(), fid)
+    except UserFilesError as exc:
+        return h.send_json({"error": str(exc)}, exc.status)
+    h.send_json({"ok": True})
+
+
 ROUTES = {
     ("GET", "/api/settings"): _settings_get,
     ("PUT", "/api/settings"): _settings_put,
@@ -1304,6 +1407,9 @@ ROUTES = {
     ("POST", "/api/selfdev/revision/promote"): _selfdev_revision_promote,
     ("POST", "/api/selfdev/revision/discard"): _selfdev_revision_discard,
     ("POST", "/api/consensus"): _consensus,
+    ("GET", "/api/files"): _files_get,
+    ("POST", "/api/files"): _files_upload,
+    ("DELETE", "/api/files"): _files_delete,
 }
 
 
@@ -1319,6 +1425,8 @@ def make_server(app, host="127.0.0.1", port=8000, web_dir=WEB_DIR_DEFAULT, auth=
     # и unified_mcp — иначе веб будет читать не ту базу токенов.
     chat_store = ChatStore(os.path.join(data_dir, "chats.sqlite"))
     settings_store = SettingsStore(os.path.join(data_dir, "settings.sqlite"))
+    if getattr(app, "user_files", None) is None:
+        app.user_files = UserFiles(os.path.join(data_dir, "user_files"), env)
     mcp_dir = (env.get("PULSENET_DATA_DIR")
                or os.path.join(os.path.dirname(os.path.abspath(data_dir)), "data_unified"))
     os.makedirs(mcp_dir, exist_ok=True)

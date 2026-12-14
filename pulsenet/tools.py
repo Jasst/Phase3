@@ -26,6 +26,8 @@ from .toolguard import (call_signature, format_validation_error, tool_risk,
                         unknown_tool_message, validate_call)
 from .workspace import Workspace, WorkspaceError
 from .filetools import FileSandbox, FileError, MAX_HITS, MAX_LIST_FILES
+from .user_files import UserFilesError
+from .shelltool import ShellRunner, ShellError
 
 MEMORY_TOOLS = ("memory_search", "memory_remember")
 MEMORY_THINK_TOOLS = ("memory_think", "memory_feedback", "memory_impulses")
@@ -36,6 +38,7 @@ SKILL_TOOLS = ("skill_list", "skill_search", "skill_read", "skill_write", "skill
 NOTE_TOOLS = ("note_write", "note_append", "note_read", "note_list")
 FILE_TOOLS = ("file_list", "file_read", "file_grep", "file_outline", "file_symbol",
               "file_write", "file_patch", "file_multi_patch")
+ATTACH_TOOLS = ("attach_list", "attach_read", "attach_search")
 PLAN_TOOL = "todo_write"
 WORKSPACE_TOOLS = SKILL_TOOLS + NOTE_TOOLS + (PLAN_TOOL,)
 TODO_STATUS = ("pending", "in_progress", "done", "blocked")
@@ -63,6 +66,7 @@ def voice_tool_allowlist(env: Optional[dict] = None) -> Optional[set]:
 # Полные результаты инструментов хода: модель видит компактную версию, а архив
 # позволяет дочитать середину без повторного и дорогого вызова инструмента.
 RESULT_TOOL = "tool_result_read"
+SHELL_TOOL = "shell_run"
 # Инструменты, которые меняют общее состояние: в одном шаге они идут строго по очереди.
 _MEMORY_WRITES = frozenset({
     "memory_remember", "memory_feedback",
@@ -73,7 +77,8 @@ _MEMORY_WRITES = frozenset({
 })
 SEQUENTIAL_TOOLS = frozenset({PLAN_TOOL, "skill_write", "skill_patch", "skill_rollback",
                               "note_write", "note_append",
-                              "file_write", "file_patch", "file_multi_patch",
+                               "file_write", "file_patch", "file_multi_patch",
+                              SHELL_TOOL,
                               "memory_remember", "memory_feedback", "memory_think", "memory_search",
                               "memory_context", *_MEMORY_WRITES})
 # Субагенту не даём: рекурсия, план и любые записи — их делает основной агент.
@@ -275,6 +280,43 @@ SPECS: Dict[str, dict] = {
                                                          "new": {"type": "string"}},
                                           "required": ["old", "new"]}}},
                        "required": ["path", "edits"]},
+    },
+    "attach_list": {
+        "description": "Список файлов, которые пользователь прикреплял к чату: id, имя, размер, тип. "
+                       "Используй, если нужно вспомнить id вложения из прошлых сообщений.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    "attach_read": {
+        "description": "Прочитать текст или код прикреплённого файла по id (до 8000 символов за вызов, "
+                       "offset — продолжение). Для изображения вернёт метаданные. "
+                       "Если в сообщении один файл, file_id можно не указывать.",
+        "parameters": {"type": "object",
+                       "properties": {"file_id": {"type": "string"},
+                                      "offset": {"type": "integer", "minimum": 0},
+                                      "limit": {"type": "integer", "minimum": 200, "maximum": 8000}},
+                       "required": []},
+    },
+    "attach_search": {
+        "description": "Найти текст или regex в прикреплённом файле с контекстом строк. "
+                       "Если в сообщении один файл, file_id можно не указывать.",
+        "parameters": {"type": "object",
+                       "properties": {"file_id": {"type": "string"},
+                                      "pattern": {"type": "string"},
+                                      "regex": {"type": "boolean"},
+                                      "context": {"type": "integer", "minimum": 0, "maximum": 3},
+                                      "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
+                       "required": ["pattern"]},
+    },
+    SHELL_TOOL: {
+        "description": "Выполнить shell-команду PowerShell в разрешённой рабочей директории. "
+                       "Доступно только если SHELL_ENABLED=1 и пользователь указан в SHELL_ACCESS_USERS. "
+                       "Используй для диагностики, git, сборки, тестов; опасные/разрушающие команды не запускай без явного запроса. "
+                       "Возвращает exit_code, stdout, stderr, cwd, duration_ms.",
+        "parameters": {"type": "object",
+                       "properties": {"command": {"type": "string", "description": "Команда PowerShell"},
+                                      "cwd": {"type": "string", "description": "Рабочая директория внутри разрешённых корней (необязательно)"},
+                                      "timeout_sec": {"type": "integer", "minimum": 5, "maximum": 180}},
+                       "required": ["command"]},
     },
     RESULT_TOOL: {
         "description": "Дочитать полный результат инструмента из архива хода. В компактном "
@@ -520,14 +562,22 @@ class ChatTools:
                  subagent: Optional[Callable[[str, List[str], str], "Outcome"]] = None,
                  memory: Any = None,
                  plan_load: Optional[Callable[[], List[dict]]] = None,
-                 plan_save: Optional[Callable[[List[dict]], None]] = None):
+                 plan_save: Optional[Callable[[List[dict]], None]] = None,
+                 attach_store: Any = None, attach_uid: str = "",
+                 attach_files: Optional[List[dict]] = None,
+                 shell: Optional[ShellRunner] = None):
         self._recall = recall
         self._remember = remember
         self.memory = memory
+        self.shell = shell
         # workspace — навыки/заметки под data_unified; on_event(kind, payload) — события интерфейса
         # (план todo_write). Без них инструменты рабочего пространства не предлагаются.
         self.workspace = workspace
         self.files = files
+        # Вложения чата: хранилище пользователя и метаданные файлов текущего хода.
+        self.attach_store = attach_store
+        self.attach_uid = str(attach_uid or "")
+        self.attach_files = [dict(f) for f in (attach_files or []) if isinstance(f, dict)]
         self._on_event = on_event
         # subagent(task, requested_tools, profile) -> Outcome; подключается приложением (set_subagent)
         self._subagent = subagent
@@ -593,6 +643,10 @@ class ChatTools:
             names += ws_names
         if self.files is not None:
             names += list(FILE_TOOLS)
+        if self.attach_store is not None:
+            names += list(ATTACH_TOOLS)
+        if self.shell is not None and self.shell.allowed_for(self.attach_uid):
+            names.append(SHELL_TOOL)
         # Архив полного результата нужен там, где результат может быть обрезан:
         # навыки, файлы, субагенты и уже сохранённые ответы. В минимальном ChatTools
         # без рабочего пространства не расширяем каталог — старые интеграции ждут
@@ -679,6 +733,14 @@ class ChatTools:
                     "file_write": "Пишу файл", "file_patch": "Правлю файл",
                     "file_multi_patch": "Правлю файл"}[name]
             return f"{verb}: «{_clip(target, 60)}»" if target else verb
+        if name in ATTACH_TOOLS:
+            verb = {"attach_list": "Вложения", "attach_read": "Читаю вложение",
+                    "attach_search": "Ищу во вложении"}[name]
+            target = args.get("file_id") or args.get("pattern") or ""
+            return f"{verb}: «{_clip(target, 50)}»" if target else verb
+        if name == SHELL_TOOL:
+            cmd = _clip(args.get("command"), 70)
+            return f"Shell: «{cmd}»" if cmd else "Shell"
         if name == PLAN_TOOL:
             return f"План: {len(args.get('items') or [])} шагов"
         if name == SUBAGENT_TOOL:
@@ -728,6 +790,30 @@ class ChatTools:
                 return self._subagent(task, requested, profile)
             if name == RESULT_TOOL:
                 return self._result_read(args)
+            if name == SHELL_TOOL:
+                if self.shell is None:
+                    return Outcome(False, "Shell недоступен.", label="Shell")
+                try:
+                    res = self.shell.run(_str(args.get("command")), self.attach_uid,
+                                         cwd=_str(args.get("cwd")),
+                                         timeout_sec=args.get("timeout_sec"))
+                except ShellError as exc:
+                    return Outcome(False, str(exc), label="Shell: ошибка", detail=_clip(str(exc), 120))
+                out = []
+                if res.get("stdout"):
+                    out.append(res["stdout"])
+                if res.get("stderr"):
+                    out.append(("STDERR:\n" if out else "") + res["stderr"])
+                if not out:
+                    out.append("(нет вывода)")
+                if res.get("timeout"):
+                    out.append(str(res.get("error") or "таймаут"))
+                text = "\n".join(out)
+                label = f"Shell: код {res.get('exit_code')}"
+                if res.get("timeout"):
+                    label = "Shell: таймаут"
+                detail = f"cwd={_clip(res.get('cwd'), 60)} · {res.get('duration_ms', 0)} мс"
+                return Outcome(bool(res.get("ok")), text, label=label, detail=detail)
             if name in WEB_TOOLS:
                 with self._web_lock:
                     return self._run_web(name, args)
@@ -743,6 +829,8 @@ class ChatTools:
                 return self._memory_impulses(args)
             if name in WORKSPACE_TOOLS and self.workspace is not None:
                 return self._workspace_tool(name, args)
+            if name in ATTACH_TOOLS and self.attach_store is not None:
+                return self._attach_tool(name, args)
             if name in FILE_TOOLS and self.files is not None:
                 return self._file_tool(name, args)
             if name in self._mcp_specs and self._mcp_call is not None:
@@ -912,6 +1000,89 @@ class ChatTools:
                                detail=f"замен: {res['edits']}")
         except FileError as exc:
             return Outcome(False, str(exc), label="Файлы: ошибка", detail=_clip(str(exc), 120))
+        return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
+
+    def _attach_meta(self, args: dict) -> dict:
+        """Найти вложение по id; если файл один — разрешаем не указывать id."""
+        fid = _str(args.get("file_id") or args.get("id"))
+        if fid:
+            for f in self.attach_files:
+                if str(f.get("id") or "") == fid:
+                    return dict(f)
+            meta = self.attach_store.get(self.attach_uid, fid)
+            if meta is not None:
+                return meta
+            raise UserFilesError(f"Вложение {fid} не найдено. Список — attach_list.")
+        if len(self.attach_files) == 1:
+            return dict(self.attach_files[0])
+        if not self.attach_files:
+            raise UserFilesError("В этом сообщении нет вложений. Список файлов — attach_list.")
+        ids = ", ".join(f"{f.get('name')} (id={f.get('id')})" for f in self.attach_files[:8])
+        raise UserFilesError(f"Укажи file_id: вложений несколько — {ids}")
+
+    def _attach_tool(self, name: str, args: dict) -> Outcome:
+        """Чтение и поиск по файлам пользователя. Пути на диске модель не видит."""
+        store = self.attach_store
+
+        def fmt_size(n: int) -> str:
+            n = int(n or 0)
+            return f"{n} Б" if n < 1024 else (f"{n / 1024:.1f} КБ" if n < 1024 * 1024
+                                             else f"{n / (1024 * 1024):.1f} МБ")
+
+        try:
+            if name == "attach_list":
+                items = store.list(self.attach_uid)
+                if not items:
+                    return Outcome(True, "Файлов пока нет.", label="Вложения")
+                rows = [f"{i + 1}. {m['name']} · id={m['id']} · {fmt_size(m['size'])} · {m['kind']}"
+                        for i, m in enumerate(items)]
+                return Outcome(True, "\n".join(rows), label=f"Вложения: {len(items)}")
+            meta = self._attach_meta(args)
+            if name == "attach_read":
+                if meta.get("kind") != "text":
+                    return Outcome(
+                        True,
+                        f"{meta['name']} · id={meta['id']} · {meta['kind']} · "
+                        f"{fmt_size(meta['size'])}. Содержимое не текст: доступны только "
+                        f"метаданные. Изображение vision-модель видит, только если оно "
+                        f"приложено к сообщению.",
+                        label=f"Вложение: {_clip(meta['name'], 40)}")
+                offset = _int(args.get("offset"), 0, 0, 10 ** 9)
+                limit = _int(args.get("limit"), 4000, 200, 8000)
+                res = store.read_text(self.attach_uid, meta["id"], offset, limit)
+                end = res["offset"] + len(res["text"])
+                head = (f"{res['name']} · id={res['id']} · символы {res['offset']}–{end} "
+                        f"из {res['total_chars']} · строк {res['total_lines']}")
+                body = res["text"]
+                if res.get("next_offset") is not None:
+                    body += (f"\n… (продолжение: attach_read file_id={res['id']} "
+                             f"offset={res['next_offset']})")
+                return Outcome(True, head + "\n" + body,
+                               label=f"Вложение: {_clip(res['name'], 40)}",
+                               detail=f"символов: {len(res['text'])}")
+            if name == "attach_search":
+                if meta.get("kind") != "text":
+                    return Outcome(False, f"«{meta['name']}» — не текст: поиск недоступен.",
+                                   label="Вложение: поиск")
+                res = store.search_text(
+                    self.attach_uid, meta["id"], _str(args.get("pattern")),
+                    context=_int(args.get("context"), 1, 0, 3),
+                    max_matches=_int(args.get("limit"), 20, 1, 50),
+                    regex=bool(args.get("regex", True)))
+                if not res["matches"]:
+                    return Outcome(True, "Совпадений не найдено.", label="Поиск во вложении")
+                rows = []
+                for m in res["matches"]:
+                    rows.append(f"{m['line']}: {m['text']}")
+                    rows.extend("  " + line for line in m.get("context") or [])
+                text = "\n".join(rows)
+                if res.get("truncated"):
+                    text += "\n… есть ещё совпадения"
+                return Outcome(True, text,
+                               label=f"Поиск: {len(res['matches'])} совпадений",
+                               detail=f"файл: {_clip(res['name'], 40)}")
+        except UserFilesError as exc:
+            return Outcome(False, str(exc), label="Вложение: ошибка", detail=_clip(str(exc), 120))
         return Outcome(False, f"Неизвестный инструмент: {name}", label="Инструмент", detail=name)
 
     def _todo(self, args: dict) -> Outcome:

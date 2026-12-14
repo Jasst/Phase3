@@ -44,8 +44,16 @@ THOUGHT_HALF_LIFE_SEC = 15.0   # Phase4: полураспад следа мыс�
 THOUGHT_CLEAR_BELOW = 0.02     # полная очистка, когда активация угасла
 ARCHIVE_THETA = 0.1  # decay: архив при salience < 0.1
 DAY = 86400.0
+# До этого размера корпуса точный косинус дешевле LSH+RRF и не теряет кандидатов.
+EXACT_SEARCH_MAX = 2048
 
 _TOKEN = re.compile(r"\w+", re.UNICODE)
+# Лёгкая морфология: срезаем частые русские окончания, не трогая корень.
+_RU_ENDINGS = tuple(sorted((
+    "ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими", "ей", "ой", "ый", "ий",
+    "ая", "яя", "ое", "ее", "ые", "ие", "ов", "ев", "ах", "ях", "ам", "ям", "ом",
+    "ем", "ую", "юю", "а", "я", "ы", "и", "е", "у", "ю", "о", "ь",
+), key=len, reverse=True))
 
 
 def _now() -> str:
@@ -69,6 +77,30 @@ def _tokens(text: str) -> List[str]:
         else:
             out.append(tok)
     return out
+
+
+def _lemma(tok: str) -> str:
+    """Срезать до двух русских окончаний; короткие и латинские слова не меняются."""
+    if len(tok) <= 4 or not tok.isalpha():
+        return tok
+    for _ in range(2):
+        for end in _RU_ENDINGS:
+            if tok.endswith(end) and len(tok) - len(end) >= 4:
+                tok = tok[:-len(end)]
+                break
+        else:
+            break
+    return tok
+
+
+def _lemmas(text: str) -> set:
+    """Нормализованные слова: «проекте» и «проекта» дают один корень."""
+    return {_lemma(tok) for tok in _TOKEN.findall(text.lower())
+            if not tok.isalpha() or len(tok) > 2}
+
+
+def _overlap(query: set, text: set) -> float:
+    return len(query & text) / max(1, len(query))
 
 
 def _lex_overlap(a: str, b: str) -> float:
@@ -232,7 +264,7 @@ class TriplexMemory:
                 self.rel_index.add(r, v)
         facts = list(self.journal.facts.values())
         if facts:
-            vecs = self.encoder.embed([self._fact_text(f) for f in facts])
+            vecs = self.encoder.embed([self._fact_embed_text(f) for f in facts])
             for f, v in zip(facts, vecs):
                 self.fact_index.add(f.fact_id, v)
                 self.fact_lsh.add(f.fact_id, v)
@@ -365,7 +397,7 @@ class TriplexMemory:
             fact = self.journal.supersede(old_fact_id, s_id, rel, o_id, source=source, valid_from=valid_from,
                                           confidence=confidence, functional=functional)
             if fact.fact_id not in self.fact_index.pos:
-                v = self.encoder.embed([self._fact_text(fact)])[0]
+                v = self.encoder.embed([self._fact_embed_text(fact)])[0]
                 self.fact_index.add(fact.fact_id, v)
                 self.fact_lsh.add(fact.fact_id, v)
             return {"status": "ok", "fact_id": fact.fact_id, "supersedes": old_fact_id,
@@ -376,6 +408,28 @@ class TriplexMemory:
 
     def _fact_text(self, f: Fact) -> str:
         return f"{self._ename(f.s)} {f.r} {self._ename(f.o)}"
+
+    def _fact_evidence(self, f: Fact, limit: int = 300) -> str:
+        """Дословный фрагмент источника; пусто, если документ или span недоступны."""
+        try:
+            doc = self.docs.docs.get(f.source.get("doc_id"))
+            span = f.source.get("span") or []
+            if doc is not None and len(span) == 2:
+                return doc.text[int(span[0]):int(span[1])].strip()[:limit]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+        return ""
+
+    def _fact_embed_text(self, f: Fact) -> str:
+        """Текст для эмбеддинга: триада + evidence.
+
+        Пользователь помнит формулировку из документа, а не нормализованную
+        триаду; без evidence поиск по пересказу терял такие факты. В контекст
+        и ``fact_text`` evidence не попадает — там нужен стабильный короткий вид.
+        """
+        base = self._fact_text(f)
+        ev = self._fact_evidence(f)
+        return f"{base}. {ev}" if ev and ev.lower() not in base.lower() else base
 
     # ---------- write path ----------
 
@@ -426,9 +480,18 @@ class TriplexMemory:
         # сетевой вызов на каждый новый факт уже под глобальным lock.
         fact_vecs: Dict[Tuple[str, str, str], object] = {}
         if fact_rows:
-            keys = list(dict.fromkeys((str(f["s"]), str(f["r"]), str(f["o"])) for f in fact_rows))
-            vecs = self.encoder.embed([f"{s} {r} {o}" for s, r, o in keys])
-            fact_vecs = dict(zip(keys, vecs))
+            key_order: List[Tuple[str, str, str]] = []
+            key_text: Dict[Tuple[str, str, str], str] = {}
+            for row in fact_rows:
+                key = (str(row["s"]), str(row["r"]), str(row["o"]))
+                if key not in key_text:
+                    key_order.append(key)
+                    key_text[key] = " ".join(key)
+                ev = str(row.get("evidence") or "").strip()
+                if ev and ev.lower() not in key_text[key].lower():
+                    key_text[key] += f". {ev[:300]}"
+            vecs = self.encoder.embed([key_text[key] for key in key_order])
+            fact_vecs = dict(zip(key_order, vecs))
 
         with self._lock:
             types = {e["name"].lower(): e["type"] for e in extracted.get("entities", [])
@@ -493,7 +556,7 @@ class TriplexMemory:
                 if fact.fact_id not in self.fact_index.pos:
                     v = fact_vecs.get((str(f["s"]), str(f["r"]), str(f["o"])))
                     if v is None:
-                        v = self.encoder.embed([self._fact_text(fact)])[0]
+                        v = self.encoder.embed([self._fact_embed_text(fact)])[0]
                     self.fact_index.add(fact.fact_id, v)
                     self.fact_lsh.add(fact.fact_id, v)
                 out["facts"].append({"status": "ok", "fact_id": fact.fact_id,
@@ -569,29 +632,28 @@ class TriplexMemory:
             # Stage 1: coarse
             seeds: List[str] = []
             if allowed:
-                fl = self.fact_lsh.topk(qv, 64, allowed)
-                ff = [k for k, _ in self.fact_index.topk(qv, 64, allowed)]
-                seed_rank = [k for k, _ in rrf([fl, ff])]
+                seed_rank = self._seed_ids(qv, allowed, coarse)
                 if subs:
                     # каждая подцель добавляет своих кандидатов, а не только переранжирует
                     for cv in cue_vecs:
-                        gl = self.fact_lsh.topk(cv, 32, allowed)
-                        gf = [k for k, _ in self.fact_index.topk(cv, 32, allowed)]
-                        seed_rank.extend(k for k, _ in rrf([gl, gf])[:24])
+                        seed_rank.extend(self._seed_ids(cv, allowed, 24))
                 seeds = list(dict.fromkeys(seed_rank))[:coarse]
                 # порог релевантности: запрос ИЛИ любая подцель. Goal расширяет,
                 # но не вытесняет запрос — старые вызовы без goal ведут себя как раньше.
                 qtok = set(_tokens(query))
+                qlem = _lemmas(query)
                 gtok = set(_tokens(" ".join(subs))) if subs else set()
+                glem = _lemmas(" ".join(subs)) if subs else set()
                 kept = []
                 for fid in seeds:
-                    ftok = set(_tokens(self._fact_text(by_id[fid])))
+                    ftext = self._fact_text(by_id[fid])
+                    ftok, flem = set(_tokens(ftext)), _lemmas(ftext)
                     cos = self._fact_cos(fid, qv)
-                    if self._relevant(cos, ftok, qtok):
+                    if self._relevant(cos, ftok, qtok, flem, qlem):
                         kept.append(fid)
                     elif gtok and self._relevant(
                             max([cos] + [self._fact_cos(fid, cv) for cv in cue_vecs]),
-                            ftok, gtok):
+                            ftok, gtok, flem, glem):
                         kept.append(fid)
                 seeds = kept
             chunk_rank = [k for k, _ in self.chunk_index.topk(qv, coarse)]
@@ -662,15 +724,23 @@ class TriplexMemory:
                             q.append((other, pw, d + 1))
                 candidates = list(dict.fromkeys(seeds + [fid for fid in path_w if fid not in seeds]))
 
-            # Stage 3: rerank (косинус + лексическое перекрытие; путь умножает expanded)
-            qtok = set(_tokens(query))
+            # Stage 3: rerank (косинус + лексическое перекрытие; путь умножает expanded).
+            # Лексика считается по evidence, а цель добавляет отдельный вес — запрос
+            # остаётся главным, но «зачем ищем» больше не теряется после отбора seeds.
+            qtok, qlem = set(_tokens(query)), _lemmas(query)
+            gtok, glem = (set(_tokens(goal)), _lemmas(goal)) if goal else (set(), set())
             scored = []
             for fid in candidates:
                 f = by_id[fid]
                 cos = float(self.fact_index.mat[self.fact_index.pos[fid]] @ qv) if fid in self.fact_index.pos else 0.0
-                ftok = set(_tokens(self._fact_text(f)))
-                lex = len(qtok & ftok) / max(1, len(qtok))
-                base = 0.7 * cos + 0.3 * lex
+                ftext = self._fact_embed_text(f)
+                ftok, flem = set(_tokens(ftext)), _lemmas(ftext)
+                lex = max(_overlap(qtok, ftok), _overlap(qlem, flem))
+                if gtok:
+                    glex = max(_overlap(gtok, ftok), _overlap(glem, flem))
+                    base = 0.6 * cos + 0.25 * lex + 0.15 * glex
+                else:
+                    base = 0.7 * cos + 0.3 * lex
                 if fid not in seeds:
                     base *= path_w.get(fid, 0.0)
                 scored.append((base, fid))
@@ -685,13 +755,14 @@ class TriplexMemory:
                 if c is not None and c.chunk_id not in chunk_ids:
                     chunk_ids.append(c.chunk_id)
             chunk_scores = []
-            qtok_all = set(_tokens(query))
+            qtok_all, qlem_all = set(_tokens(query)), _lemmas(query)
             chunk_by_id = self._chunk_by_id
             for cid in chunk_ids:
                 if cid in self.chunk_index.pos:
                     cs = float(self.chunk_index.mat[self.chunk_index.pos[cid]] @ qv)
-                    ctoks = set(_tokens(chunk_by_id[cid].text)) if cid in chunk_by_id else set()
-                    if self._relevant(cs, ctoks, qtok_all):   # фрагменты тоже только по порогу
+                    ctext = chunk_by_id[cid].text if cid in chunk_by_id else ""
+                    ctoks, clem = set(_tokens(ctext)), _lemmas(ctext)
+                    if self._relevant(cs, ctoks, qtok_all, clem, qlem_all):   # фрагменты тоже по порогу
                         chunk_scores.append((cs, cid))
             chunk_scores.sort(key=lambda x: (-x[0], x[1]))
             top_chunks = [cid for _, cid in chunk_scores[:k_chunks]]
@@ -706,7 +777,12 @@ class TriplexMemory:
             ctx_lines, used = [], 0
             for fid in top_facts:
                 f = by_id[fid]
-                line = f"- {self._fact_text(f)} (уверенность {f.confidence:.2f}, источник {f.source['doc_id']})"
+                ev = self._fact_evidence(f, 160)
+                line = (f"- [{fid}] {self._fact_text(f)} "
+                        f"(уверенность {f.confidence:.2f}, с {str(f.valid_from)[:10]}, "
+                        f"источник {f.source['doc_id']})")
+                if ev and ev.lower() not in line.lower():
+                    line += f" — «{ev}»"
                 if used + len(line) > budget_facts_chars:
                     break
                 ctx_lines.append(line)
@@ -790,13 +866,9 @@ class TriplexMemory:
                 # seed selection
                 seeds = []
                 if allowed:
-                    fl = self.fact_lsh.topk(qv, 64, allowed)
-                    ff = [k_ for k_, _ in self.fact_index.topk(qv, 64, allowed)]
-                    seed_rank = [k_ for k_, _ in rrf([fl, ff])]
+                    seed_rank = self._seed_ids(qv, allowed, max(24, budget.get("top_k", 24)))
                     for cv in cue_vecs:
-                        gl = self.fact_lsh.topk(cv, 32, allowed)
-                        gf = [k_ for k_, _ in self.fact_index.topk(cv, 32, allowed)]
-                        seed_rank.extend(k_ for k_, _ in rrf([gl, gf])[:24])
+                        seed_rank.extend(self._seed_ids(cv, allowed, 24))
                     seen = set()
                     for fid in seed_rank:
                         if fid in seen or fid not in by_id:
@@ -1146,17 +1218,32 @@ class TriplexMemory:
             except ConflictError as exc:
                 return {"status": "conflict", "message": str(exc), "old_fact_id": exc.old_fact_id}
             if fact.fact_id not in self.fact_index.pos:
-                v = self.encoder.embed([self._fact_text(fact)])[0]
+                v = self.encoder.embed([self._fact_embed_text(fact)])[0]
                 self.fact_index.add(fact.fact_id, v)
                 self.fact_lsh.add(fact.fact_id, v)
             return {"status": "ok", "fact_id": fact.fact_id, "text": self._fact_text(fact),
                     "confidence": round(fact.confidence, 4), "relation": rel, "relation_status": how}
 
-    def _relevant(self, cos: float, text_tokens: set, query_tokens: set) -> bool:
-        """Релевантность: семантически близко (cos ≥ порога) ИЛИ половина слов запроса есть в тексте."""
+    def _seed_ids(self, qv, allowed: set, limit: int, pool: int = 64) -> List[str]:
+        """Кандидаты Stage 1. На малом корпусе — точный косинус без LSH+RRF."""
+        if len(allowed) <= EXACT_SEARCH_MAX:
+            return [k for k, _ in self.fact_index.topk(qv, max(1, int(limit)), allowed)]
+        fl = self.fact_lsh.topk(qv, pool, allowed)
+        ff = [k for k, _ in self.fact_index.topk(qv, pool, allowed)]
+        return [k for k, _ in rrf([fl, ff])[:max(1, int(limit))]]
+
+    def _relevant(self, cos: float, text_tokens: set, query_tokens: set,
+                  text_lemmas: Optional[set] = None,
+                  query_lemmas: Optional[set] = None) -> bool:
+        """Релевантность: cos ≥ порога ИЛИ половина слов запроса есть в тексте.
+
+        Леммы — второй шанс для падежей, которые обрезка до 5 символов не ловит.
+        """
         if cos >= self.min_cos:
             return True
-        return bool(query_tokens) and len(query_tokens & text_tokens) / len(query_tokens) >= 0.5
+        if query_tokens and _overlap(query_tokens, text_tokens) >= 0.5:
+            return True
+        return bool(query_lemmas and text_lemmas) and _overlap(query_lemmas, text_lemmas) >= 0.5
 
     def _fact_cos(self, fid: str, qv) -> float:
         pos = self.fact_index.pos.get(fid)

@@ -46,6 +46,20 @@ def test_fenced_json_and_clamped_confidence_are_accepted():
     assert f["conf"] == 1.0
 
 
+def test_relation_is_normalized_and_long_relation_dropped():
+    """Отношение приводится к snake_case; целая фраза вместо связи не пишется в граф."""
+    text = "Кот лежит на коврике."
+    raw = json.dumps({"facts": [
+        {"s": "кот", "r": " Лежит на ", "o": "коврике",
+         "evidence": "Кот лежит на коврике", "conf": 0.9},
+        {"s": "кот", "r": "a_b_c_d_e_f_g_h_i", "o": "коврике",
+         "evidence": "Кот лежит на коврике", "conf": 0.9},
+    ]}, ensure_ascii=False)
+    out = parse_extraction(raw, text)
+    assert out["facts"][0]["r"] == "лежит_на"
+    assert [d["reason"] for d in out["dropped"]] == ["bad_relation"]
+
+
 def test_garbage_raises_extraction_error_and_extractor_retries_once():
     calls = []
 
@@ -146,6 +160,39 @@ def test_extra_body_400_fallback_is_logged(caplog, monkeypatch):
                                               extra_body={"think": False})("промпт") == "{}"
     assert len(seen) == 2 and "think" not in seen[1]
     assert any("повторяем без подавления reasoning" in r.message for r in caplog.records)
+
+
+def test_response_format_400_falls_back_without_dropping_think(caplog, monkeypatch):
+    """Если сервер не знает response_format, снимаем только его, а не всё extra_body."""
+    import pulsenet.triplex.extract as extract_mod
+
+    class Resp:
+        def read(self):
+            return b'{"choices":[{"message":{"content":"{}"}}]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    seen = []
+
+    def urlopen(req, **kwargs):
+        body = json.loads(req.data.decode("utf-8"))
+        seen.append(body)
+        if "response_format" in body:
+            raise urllib.error.HTTPError(req.full_url, 400, "bad field", {}, None)
+        return Resp()
+
+    monkeypatch.setattr(extract_mod.urllib.request, "urlopen", urlopen)
+    with caplog.at_level("WARNING", logger="pulsenet.extract"):
+        out = extract_mod.openai_chat_caller(
+            "http://llm/v1", "m", extra_body={"think": False},
+            response_format={"type": "json_object"})("промпт")
+    assert out == "{}"
+    assert "response_format" not in seen[-1] and seen[-1]["think"] is False
+    assert any("response_format" in r.message for r in caplog.records)
 
 
 def test_retry_prompt_explicitly_bans_reasoning():

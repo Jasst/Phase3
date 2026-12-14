@@ -202,7 +202,9 @@ def _extraction_extra_body(env) -> Optional[dict]:
 
     По умолчанию отключаем reasoning/thinking: экстракции нужен чистый JSON в content,
     а не цепочка рассуждений (она расходует max_tokens и может оставить content пустым).
-    Поведение можно переопределить через TRIPLEX_LLM_EXTRA_BODY (JSON-объект).
+    Ограничение вывода JSON добавляет build_extractor отдельным response_format: этот
+    же extra_body используют голос и цепочка мысли, которым JSON-режим не нужен.
+    Поведение переопределяется через TRIPLEX_LLM_EXTRA_BODY (JSON-объект).
     """
     raw = (env.get("TRIPLEX_LLM_EXTRA_BODY") or "").strip()
     if raw:
@@ -249,6 +251,11 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
         return None
     speaker = (env.get("TRIPLEX_USER_NAME") or "").strip() or None
     extra_body = _extraction_extra_body(env)
+    # response_format — отдельный параметр: при HTTP 400/422 его можно снять,
+    # не отключая подавление reasoning (и наоборот).
+    response_format: Optional[dict] = {"type": "json_object"}
+    if isinstance(extra_body, dict):
+        response_format = extra_body.pop("response_format", response_format)
     try:
         max_tokens = int((env.get("TRIPLEX_EXTRACT_MAX_TOKENS") or "2048").strip() or "2048")
     except (TypeError, ValueError):
@@ -258,7 +265,8 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
     from .triplex.extract import extract_facts
 
     def llm(prompt: str) -> str:
-        return openai_chat_caller(url, chosen, extra_body=extra_body, max_tokens=max_tokens)(prompt)
+        return openai_chat_caller(url, chosen, extra_body=extra_body, max_tokens=max_tokens,
+                                  response_format=response_format)(prompt)
 
     def extract(text: str) -> Dict[str, List[dict]]:
         return extract_facts(text, llm, speaker=speaker)

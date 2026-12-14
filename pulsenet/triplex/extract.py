@@ -33,6 +33,10 @@ PROMPT = """Извлеки устойчивые факты из текста. В
 - evidence должна быть короткой точной подстрокой исходного текста (лучше 3-20 слов).
 - Не выдумывай факты. Не записывай приветствия, намерения, вопросы, служебные слова, догадки.
 - Один факт = одно устойчивое утверждение. Не дублируй одно и то же разными словами.
+- Местоимения («он», «она», «оно», «они», «это») раскрывай по ближайшему названному
+  объекту в тексте; в s и o — только имена/названия, не местоимения.
+- r — короткое отношение в snake_case без пробелов: «работает_в», «лежит_на», «любит».
+  Не пиши в r целое предложение и не добавляй отрицание, которого нет в evidence.
 - Если фактов нет, верни {"entities": [], "facts": []}.
 
 Текст:
@@ -208,6 +212,14 @@ def locate_evidence(text: str, evidence: str) -> Optional[Tuple[int, int, str, s
     return start, end, matched, "normalized"
 
 
+def _clean_relation(raw: str) -> str:
+    """Привести отношение к snake_case: «лежит на» → «лежит_на», убрать пунктуацию."""
+    r = (raw or "").strip().lower()
+    r = re.sub(r"[\s\-–—]+", "_", r)
+    r = re.sub(r"[^\w]+", "_", r, flags=re.UNICODE)
+    return re.sub(r"_+", "_", r).strip("_")
+
+
 def parse_extraction(raw: str, text: str) -> Dict[str, List[dict]]:
     """Разобрать и провалидировать ответ модели относительно исходного текста."""
     try:
@@ -237,7 +249,10 @@ def parse_extraction(raw: str, text: str) -> Dict[str, List[dict]]:
         if not all(isinstance(x, str) and x.strip() for x in (s, r, o, ev)):
             dropped.append({"reason": "missing_fields", "fact": {"s": s, "r": r, "o": o}})
             continue
-        s, r, o, ev = s.strip(), r.strip(), o.strip(), ev.strip()
+        s, r, o, ev = s.strip(), _clean_relation(r), o.strip(), ev.strip()
+        if not r or len(r) > 64 or len(r.split("_")) > 8:
+            dropped.append({"reason": "bad_relation", "fact": {"s": s, "r": r, "o": o}})
+            continue
         reason = noise_reason(s) or noise_reason(o)
         if reason:
             dropped.append({"reason": "noise", "noise_reason": reason, "fact": {"s": s, "r": r, "o": o}})
@@ -360,11 +375,15 @@ def extract_facts(text: str, llm_call: Callable[[str], str], speaker: Optional[s
 
 def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
                        temperature: float = 0.0, max_tokens: int = 1024,
-                       extra_body: Optional[Dict[str, object]] = None) -> Callable[[str], str]:
+                       extra_body: Optional[Dict[str, object]] = None,
+                       response_format: Optional[Dict[str, object]] = None
+                       ) -> Callable[[str], str]:
     """Вызов /chat/completions без стрима. temperature=0 — детерминированная экстракция.
 
     extra_body — дополнительные поля запроса (например, отключение reasoning/thinking
-    для экстракции): они объединяются с телом запроса поверх стандартных полей.
+    для экстракции); response_format — ограничение вывода JSON (json_object/json_schema).
+    При HTTP 400/422 поля откатываются по одному: сначала response_format, затем extra_body,
+    чтобы не терять и то, и другое из-за одного неизвестного серверу параметра.
     """
     url = base_url.rstrip("/") + "/chat/completions"
 
@@ -377,6 +396,8 @@ def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
         }
         if extra_body:
             payload.update(extra_body)
+        if response_format:
+            payload["response_format"] = response_format
 
         def _post(pl: Dict[str, object]) -> dict:
             body = json.dumps(pl).encode("utf-8")
@@ -385,23 +406,45 @@ def openai_chat_caller(base_url: str, model: str, timeout: float = 120.0,
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
-        try:
-            data = _post(payload)
-        except urllib.error.HTTPError as exc:
-            # Некоторые серверы не знают extra_body-поля (reasoning_effort/think/chat_template_kwargs).
-            # Для экстракции важнее получить JSON, чем сохранить отключение reasoning, но такой
-            # откат должен быть видим: именно здесь reasoning включается неявно.
-            if extra_body and exc.code in (400, 422):
-                logging.getLogger("pulsenet.extract").warning(
-                    "сервер отклонил extra_body для модели %s (HTTP %s): повторяем без подавления reasoning",
-                    model, exc.code)
-                fallback = {k: v for k, v in payload.items() if k not in (extra_body or {})}
-                try:
-                    data = _post(fallback)
-                except Exception:  # noqa: BLE001 — вернём исходную ошибку ниже
+        # Варианты по убыванию ограничений; одинаковые тела не повторяем.
+        variants: List[Dict[str, object]] = []
+
+        def _add(pl: Dict[str, object]) -> None:
+            if pl not in variants:
+                variants.append(pl)
+
+        _add(payload)
+        if response_format:
+            _add({k: v for k, v in payload.items() if k != "response_format"})
+        if extra_body:
+            _add({k: v for k, v in payload.items()
+                  if k != "response_format" and k not in extra_body})
+        data = None
+        last_exc: Optional[urllib.error.HTTPError] = None
+        for index, pl in enumerate(variants):
+            try:
+                data = _post(pl)
+                if index:
+                    dropped_extra = bool(extra_body and any(k not in pl for k in extra_body))
+                    if dropped_extra:
+                        logging.getLogger("pulsenet.extract").warning(
+                            "сервер отклонил extra_body для модели %s (HTTP %s): "
+                            "повторяем без подавления reasoning",
+                            model, last_exc.code if last_exc is not None else "?")
+                    else:
+                        logging.getLogger("pulsenet.extract").warning(
+                            "сервер отклонил response_format для модели %s: повторяем без него",
+                            model)
+                break
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code not in (400, 422):
                     raise
-            else:
-                raise
+                continue
+        if data is None:
+            if last_exc is not None:
+                raise last_exc
+            raise ExtractionError("не удалось отправить запрос экстракции")
         message = data["choices"][0]["message"]
         content = (message.get("content") or "").strip()
         reasoning = (message.get("reasoning_content") or message.get("reasoning")

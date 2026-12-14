@@ -81,6 +81,41 @@ def test_voice_mode_does_not_remove_tool_catalog(tmp_path):
     assert executed_tools == ["web_search"]
 
 
+def test_sampling_profiles_are_mode_specific(tmp_path):
+    """Шаг с инструментами собраннее финального текста; голос — самый предсказуемый."""
+    app = _app(tmp_path)
+    seen = []
+
+    def script(model, messages, on_delta, cancelled, **kwargs):
+        seen.append(kwargs)
+        on_delta("token", "ok")
+
+    app.backend.stream = script
+    app.chat("просто ответь", "sampling-tools", lambda kind, payload: None)
+    assert seen[0]["temperature"] == 0.3 and seen[0]["top_p"] == 0.9
+
+    seen.clear()
+    app.chat("голос", "sampling-voice", lambda kind, payload: None, voice=True)
+    assert seen[0]["temperature"] == 0.4 and seen[0]["top_p"] == 0.9
+
+
+def test_time_budget_forces_final_answer_without_tools(tmp_path):
+    """Истёкший бюджет не обрывает ход: модель получает просьбу ответить текстом."""
+    app = _app(tmp_path)
+    app.limits["time_budget"] = 0.0001
+    seen = []
+
+    def script(model, messages, on_delta, cancelled, **kwargs):
+        seen.append((messages, kwargs))
+        on_delta("token", "итог")
+
+    app.backend.stream = script
+    answer = app.chat("сложная задача", "time-budget", lambda kind, payload: None)
+    assert answer == "итог"
+    assert seen[0][1].get("tools") is None
+    assert "Ответь ТОЛЬКО текстом" in seen[0][0][-1]["content"]
+
+
 def test_stream_reasoning_effort_is_optional(monkeypatch):
     class FakeResponse:
         def __enter__(self):

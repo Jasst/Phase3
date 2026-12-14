@@ -73,8 +73,8 @@ def _content_text(content) -> str:
 # Инструменты только для чтения: при сбое связи их можно повторить один раз.
 # Записи (triplex_ingest и т. п.) не повторяем, чтобы не создать дубль.
 READ_TOOLS = frozenset({"triplex_search", "triplex_think", "triplex_facts", "triplex_graph",
-                        "triplex_stats", "activity_recent", "pulsenet_guide", "whoami",
-                        "web_search", "web_fetch"})
+                        "triplex_associations", "triplex_stats", "activity_recent",
+                        "pulsenet_guide", "whoami", "web_search", "web_fetch"})
 RETRY_DELAY = 0.7
 
 
@@ -435,6 +435,15 @@ class RemoteMemory:
             args["model"] = model
         return self.client.call("triplex_ingest", args,
                                 timeout=getattr(self.client, "ingest_timeout", None))
+
+    def associations(self, fact_ids, limit: int = 8) -> List[dict]:
+        """Соседи сущностей фокуса: тот же контракт, что у TriplexMemory.associations."""
+        ids = [str(x) for x in (fact_ids or []) if str(x)]
+        if not ids:
+            return []
+        out = self.client.call("triplex_associations",
+                               {"fact_ids": ids, "limit": int(limit)})
+        return out.get("associations", []) if isinstance(out, dict) else []
 
     def stats(self) -> dict:
         return self.client.call("triplex_stats").get("memory", {})
