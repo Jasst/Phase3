@@ -157,8 +157,9 @@
   let drawerTab = null;
   let cmdItems = [];
   let cmdIndex = 0;
-  // localStorage — локальный кеш. Источник истины — сервер (/api/chats),
-  // поэтому один и тот же чат открывается на телефоне, компьютере и в PWA.
+  // История чатов — только на сервере (/api/chats), поэтому один и тот же чат
+  // открывается на телефоне, компьютере и в PWA. В localStorage остаются лишь
+  // маленькие метаданные: список сессий, текущий чат и настройки.
   const SYNC = { ready: false, busy: false, applying: false, watching: false,
                  rev: 0, pushTimer: null, events: null, streamTimer: null, watchTimer: null };
   // Метрики ответа: сервер не отдаёт usage, поэтому токены оцениваются по длине текста.
@@ -325,9 +326,36 @@
     if (!raw) return fallback;
     try { return JSON.parse(raw); } catch { return fallback; }
   }
+  // История чатов живёт на сервере (/api/chats). Старые браузерные копии
+  // сообщений занимали всю квоту localStorage (особенно на телефоне), поэтому
+  // удаляем их: сессии, текущий чат и настройки остаются локально, а сообщения
+  // подтягиваются с сервера на любом устройстве.
+  function purgeLocalMessages() {
+    let removed = 0;
+    try {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.indexOf(LS_BASE.msgs) >= 0) keys.push(key);
+      }
+      for (const key of keys) {
+        try { localStorage.removeItem(key); removed++; } catch { /* ignore */ }
+      }
+    } catch { /* localStorage недоступен — чистить нечего */ }
+    return removed;
+  }
   function writeJSON(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); return true; }
-    catch { toast('Локальное хранилище заполнено — старые сообщения могут не сохраниться'); return false; }
+    const raw = JSON.stringify(value);
+    try { localStorage.setItem(key, raw); return true; }
+    catch {
+      // Чаще всего квоту занимали копии сообщений. Освобождаем их и пробуем
+      // записать метаданные ещё раз: история всё равно уже на сервере.
+      if (purgeLocalMessages()) {
+        try { localStorage.setItem(key, raw); return true; } catch { /* ignore */ }
+      }
+      toast('Локальное хранилище заполнено — история чатов хранится на сервере');
+      return false;
+    }
   }
   function newId() {
     return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -343,10 +371,15 @@
   }
   function saveMessages(id) {
     if (!id || !Array.isArray(messages[id])) return;
-    writeJSON(LS.msgs + id, messages[id].slice(-300));
+    // Сообщения не дублируем в localStorage: они уходят на сервер через
+    // schedulePush и оттуда доступны на всех устройствах. Локальная копия
+    // с трассами и вложениями быстро выбирала квоту браузера.
     schedulePush();
   }
   function loadState() {
+    // Старые копии сообщений больше не нужны: они занимали квоту телефона,
+    // а полная история и так лежит на сервере и придёт через syncPull().
+    purgeLocalMessages();
     const stored = readJSON(LS.sessions, []);
     sessions = Array.isArray(stored) ? stored.filter((s) => s && s.id) : [];
     for (const s of sessions) {
@@ -357,20 +390,7 @@
     if (!sessions.length) sessions = [newSession()];
     currentId = readRaw(LS.current);
     if (!sessions.some((s) => s.id === currentId)) currentId = sessions[0].id;
-    for (const s of sessions) {
-      const list = readJSON(LS.msgs + s.id, []);
-      const loaded = Array.isArray(list) ? list.map((m, i) => {
-        if (!m || typeof m !== 'object') return null;
-        if (!m.id) m.id = 'm' + s.id + '-' + i;   // ключ для серверной синхронизации
-        if (m.pending) {
-          m.pending = false;
-          if (!m.note) m.note = m.text ? 'Ответ прерван' : 'Ответ не получен';
-        }
-        return m;
-      }).filter(Boolean) : [];
-      // Чистим последствия прежнего дублирования до того, как сообщения уйдут на сервер.
-      messages[s.id] = dedupeMessages(loaded);
-    }
+    for (const s of sessions) messages[s.id] = [];   // история придёт из /api/chats
     saveSessions();
   }
 
@@ -525,7 +545,7 @@
   }
 
   // ---------- синхронизация чатов между устройствами ----------
-  // Сервер хранит чаты пользователя; локальный localStorage работает как кеш.
+  // Сервер хранит чаты пользователя; в браузере — только лёгкие метаданные.
   // На другой странице EventSource сообщает об изменениях, а активную генерацию
   // можно подсмотреть через /api/chat/stream с тем же chat_id.
 
@@ -627,12 +647,15 @@
         return;
       }
       SYNC.rev = Number(data.rev) || 0;
-      const emptyLocal = !sessions.some((s) => (messages[s.id] || []).length);
+      const serverSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      // Новое устройство: текущего чата ещё нет на сервере — открываем самый
+      // свежий. На знакомом устройстве оставляем выбранный чат, даже если
+      // локального кеша сообщений больше нет.
+      const currentKnown = serverSessions.some((s) => s && s.id === currentId);
       SYNC.applying = true;
       try { mergeRemote(data); } finally { SYNC.applying = false; }
-      // Новое устройство: открываем самый свежий чат с сервера, а не пустую локальную вкладку.
-      if (emptyLocal && Array.isArray(data.sessions) && data.sessions.length) {
-        const latest = data.sessions.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+      if (!currentKnown && serverSessions.length) {
+        const latest = serverSessions.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
         const found = sessions.find((s) => s.id === latest.id);
         if (found) {
           currentId = found.id;
