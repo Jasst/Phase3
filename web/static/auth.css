@@ -1,26 +1,27 @@
 /* Единый стиль с чатом: тёплый почти-чёрный фон, моноширифт, светло-синий акцент. */
 :root {
   color-scheme: dark;
-  --bg-primary: #201d1d;
-  --bg-secondary: #282424;
-  --bg-tertiary: #302c2c;
+  --bg-primary: #181717;
+  --bg-secondary: #201e1e;
+  --bg-tertiary: #292626;
   --bg-hover: rgba(253, 252, 252, .055);
-  --glass-strong: rgba(32, 29, 29, .97);
+  --glass-strong: rgba(24, 23, 23, .97);
   --glass-border-light: rgba(253, 252, 252, .14);
-  --accent-color: #4d9dff;
-  --accent-light: #a9cdff;
-  --accent-soft: rgba(0, 122, 255, .16);
-  --accent-gradient: linear-gradient(180deg, #3a91ff 0%, #007aff 100%);
+  --accent-color: #a6bfe0;
+  --accent-light: #dbe8ff;
+  --accent-soft: rgba(166, 191, 224, .16);
+  --accent-gradient: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%);
+  --on-light: #14181f;
   --text-main: #fdfcfc;
   --text-secondary: #9a9898;
   --text-muted: #6f6c6c;
   --border-color: rgba(253, 252, 252, .1);
-  --border-focus: #4d9dff;
+  --border-focus: #a6bfe0;
   --success-color: #30d158;
   --danger-color: #ff453a;
   --shadow-xl: 0 16px 48px rgba(0, 0, 0, .6);
-  --glow-sm: 0 0 10px rgba(0, 122, 255, .14);
-  --glow-md: 0 0 20px rgba(0, 122, 255, .18);
+  --glow-sm: 0 0 10px rgba(166, 191, 224, .14);
+  --glow-md: 0 0 20px rgba(166, 191, 224, .18);
   --transition-fast: 150ms cubic-bezier(.4, 0, .2, 1);
   --radius: 6px;
   --font-mono: "Cascadia Code", "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", Consolas, "Courier New", monospace;
@@ -28,12 +29,13 @@
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+::selection { background: rgba(166, 191, 224, .28); color: var(--text-main); }
 body {
   margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
   padding: calc(20px + env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
            calc(20px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   background:
-    radial-gradient(900px 600px at 50% -12%, rgba(169, 205, 255, .05), transparent 70%),
+    radial-gradient(900px 600px at 50% -12%, rgba(219, 232, 255, .06), transparent 70%),
     var(--bg-primary);
   color: var(--text-main);
   font: 500 15px/1.55 var(--font-mono);
@@ -98,8 +100,8 @@ body {
 .btn-main {
   width: 100%; min-height: 44px; padding: 11px; margin-top: 4px; cursor: pointer;
   border: 1px solid transparent; border-radius: 9px;
-  background: var(--accent-gradient); color: #fff;
-  font: inherit; font-size: 15px; font-weight: 600; letter-spacing: .02em;
+  background: var(--accent-gradient); color: var(--on-light);
+  font: inherit; font-size: 15px; font-weight: 650; letter-spacing: .02em;
   box-shadow: var(--glow-sm);
   transition: filter var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
 }

@@ -463,6 +463,12 @@
   }
   function toast(text) {
     els.toast.textContent = text;
+    // Держим уведомление над композером: его высота меняется от вложений и числа строк.
+    const wrap = document.querySelector('.composer-wrap');
+    if (wrap) {
+      const top = wrap.getBoundingClientRect().top;
+      els.toast.style.bottom = Math.max(12, Math.round(window.innerHeight - top + 10)) + 'px';
+    }
     els.toast.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2600);
@@ -1472,7 +1478,10 @@
       list.forEach((m, i) => els.inner.appendChild(buildMessage(m, i)));
     }
     updateActions();
-    if (opts.force || (wasAtBottom && settings.autoScroll)) scrollEnd();
+    // Пустой чат — это приветствие: показываем его с начала. Иначе scrollEnd()
+    // прокручивает высокую подсказку вниз и обрезает логотип под топбаром.
+    if (!list.length) els.messages.scrollTop = 0;
+    else if (opts.force || (wasAtBottom && settings.autoScroll)) scrollEnd();
     else els.messages.scrollTop = savedTop;
     updateScrollButton();
   }
@@ -2283,8 +2292,8 @@
         els.voiceTts.innerHTML = '';
         const def = document.createElement('option');
         def.value = '';
-        def.textContent = 'по умолчанию' +
-          (ttsDefaultVoice ? ' (' + (voiceById(ttsDefaultVoice).label || ttsDefaultVoice) + ')' : '');
+        def.textContent = 'по умолчанию';
+        def.title = ttsDefaultVoice ? (voiceById(ttsDefaultVoice).label || ttsDefaultVoice) : '';
         els.voiceTts.appendChild(def);
         for (const v of ttsVoices) {
           const opt = document.createElement('option');
@@ -3016,7 +3025,10 @@
       select.innerHTML = '';
       const def = document.createElement('option');
       def.value = '';
-      def.textContent = 'по умолчанию' + (data.default ? ' (' + data.default + ')' : '');
+      // Полное имя модели не влезает в мобильный select и обрезается посреди слова.
+      // Держим короткую подпись; имя по умолчанию остаётся в title/статусе.
+      def.textContent = 'по умолчанию';
+      def.title = data.default || '';
       select.appendChild(def);
       if (settings.model && !models.includes(settings.model)) models.unshift(settings.model);
       for (const id of models) {
@@ -3137,8 +3149,8 @@
         (s.loaded_model ? ' · загружена в LM Studio: ' + s.loaded_model : '');
       els.chatSub.textContent = (s.backend || 'backend') + (s.model ? ' · ' + s.model : '') +
         ' · фактов: ' + (m.facts_active ?? 0);
-      els.sbStat.textContent = 'фактов: ' + (m.facts_active ?? 0) + ' · документов: ' + (m.docs ?? 0) +
-        ' · очередь: ' + (s.index_pending ?? 0);
+      els.sbStat.textContent = (m.facts_active ?? 0) + ' фактов · ' + (m.docs ?? 0) + ' документов' +
+        ' · очередь ' + (s.index_pending ?? 0);
       renderStatus(s);
     } catch {
       els.statusDot.className = 'status bad';

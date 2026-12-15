@@ -22,8 +22,9 @@ body.standalone { overscroll-behavior: none; -webkit-user-select: text; }
   --accent-gradient: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%);
   --page-gradient: linear-gradient(150deg, #221f1f 0%, var(--bg-primary) 45%, #121111 100%);
   --panel-gradient: linear-gradient(145deg, rgba(0, 0, 0, .10) 0%, transparent 42%, rgba(0, 0, 0, .18) 100%);
-  --accent-solid: #4682b4;   /* «Вы» — металлический синий (steelblue), белый текст читается */
+  --accent-solid: #3f74a3;   /* «Вы» — металлический синий (steelblue), белый текст читается */
   --on-accent: #fdfcfc;
+  --on-light: #14181f;       /* тёмный текст на светло-синем градиенте кнопок */
   --text-main: #fdfcfc;
   --text-secondary: #9a9898;
   --text-muted: #8a8787;
@@ -65,9 +66,17 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 button, input, textarea, select { font: inherit; color: inherit; }
+input[type="checkbox"], input[type="radio"], input[type="range"], progress { accent-color: var(--accent-color); }
 button { cursor: pointer; }
 a { color: var(--accent-hover); }
 :focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+/* Атрибут hidden должен побеждать display у компонентов (.tool, .dialog и т.п.). */
+[hidden] { display: none !important; }
+::selection { background: rgba(166, 191, 224, .28); color: var(--text-main); }
+* { scrollbar-width: thin; scrollbar-color: rgba(253, 252, 252, .16) transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: rgba(253, 252, 252, .16); border-radius: 999px; }
+*::-webkit-scrollbar-track { background: transparent; }
 
 /* ---------- каркас ---------- */
 .app { display: grid; grid-template-columns: 280px 1fr; height: 100vh; height: 100dvh; overflow: hidden; }
@@ -139,7 +148,10 @@ body.standalone .app { height: 100vh; }
   font-size: 12px; color: var(--text-secondary);
 }
 .auth-user .icon-btn { width: 26px; height: 26px; flex: 0 0 26px; }
-.sb-stat { padding: 2px 12px 4px; font-size: 11.5px; color: var(--text-muted); }
+.sb-stat {
+  padding: 2px 12px 4px; font-size: 11.5px; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .sb-link {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px;
   border: none; border-radius: 10px; background: transparent; color: var(--text-secondary); font-size: 14px;
@@ -431,7 +443,7 @@ body.standalone .app { height: 100vh; }
 #voiceModeBtn.on svg { animation: micPulse 1.4s ease-in-out infinite; }
 .send {
   width: 32px; height: 32px; flex: 0 0 32px; border-radius: var(--radius); border: none;
-  background: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%); color: var(--on-accent);
+  background: linear-gradient(180deg, #c3d7f7 0%, #a6bfe0 100%); color: var(--on-light);
   display: grid; place-items: center;
   transition: transform var(--transition-fast), opacity var(--transition-fast), background var(--transition-fast);
   animation: sendGlow 3s ease-in-out infinite;
@@ -503,7 +515,7 @@ body.standalone .app { height: 100vh; }
 
 /* ---------- прокрутка ---------- */
 .scroll-bottom {
-  position: absolute; left: 50%; bottom: 12px; z-index: 5; width: 40px; height: 40px;
+  position: absolute; left: 50%; bottom: 12px; z-index: 1; width: 40px; height: 40px;
   border-radius: 50%; padding: 0; display: grid; place-items: center;
   transform: translateX(-50%); background: var(--text-main); color: var(--bg-primary);
   border: 1px solid var(--border-color); box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
@@ -640,7 +652,12 @@ mark.hl {
 .btn-primary, .btn-ghost, .btn-danger {
   border-radius: 9px; padding: 7px 12px; font-size: 13px; border: 1px solid transparent;
 }
-.btn-primary { background: var(--accent-gradient); color: #fff; font-weight: 600; }
+.btn-primary {
+  background: var(--accent-gradient); color: var(--on-light); font-weight: 600;
+  transition: filter var(--transition-fast), box-shadow var(--transition-fast);
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.06); box-shadow: 0 0 16px rgba(166, 191, 224, .22); }
+.btn-primary:active:not(:disabled) { filter: brightness(.97); }
 .btn-primary:disabled { opacity: .45; cursor: default; }
 .btn-ghost { background: transparent; border-color: var(--border-color); color: var(--text-main); }
 .btn-ghost:hover { background: var(--bg-hover); }
@@ -770,7 +787,7 @@ mark.hl {
 }
 
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; font-size: 14px; color: var(--text-secondary); }
-.row input[type="checkbox"] { width: 18px; height: 18px; accent-color: #9aa3b2; cursor: pointer; }
+.row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent-color); cursor: pointer; }
 .row select { padding: 6px 8px; font-size: 13.5px; }
 
 /* Диалоги управления нейронами */
@@ -909,7 +926,8 @@ body.compact .welcome { padding: 16px 8px; }
   /* Мобильная раскладка композера: инструменты и отправка сверху, модель и метрики — второй строкой. */
   .composer-bar { grid-template-columns: minmax(0, 1fr) auto; row-gap: 7px; }
   .tools { grid-column: 1; grid-row: 1; }
-  .send { grid-column: 2; grid-row: 1; }
+  /* Кнопка отправки — такая же крупная цель касания, как остальные инструменты. */
+  .send { grid-column: 2; grid-row: 1; width: 44px; height: 44px; flex-basis: 44px; }
   .counter { display: none; }
   .composer-status { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
   .inline-model { max-width: 56%; min-width: 130px; }
@@ -921,8 +939,12 @@ body.compact .welcome { padding: 16px 8px; }
   .icon-btn, .tool, .act, .sess { min-width: 44px; min-height: 44px; }
   .sess { padding: 10px 12px; }
   .cmd-pop { max-height: min(50vh, 320px); overflow-y: auto; overscroll-behavior: contain; }
-  .tabs { flex-wrap: wrap; overflow-x: visible; scrollbar-width: auto; }
-  .tab { flex: 1 1 44%; min-width: 0; font-size: 16px; }
+  /* Шесть вкладок — ровной сеткой 3×2, без одинокого «Статуса» на второй строке. */
+  .tabs {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    flex-wrap: nowrap; overflow-x: visible;
+  }
+  .tab { flex: none; width: 100%; min-width: 0; font-size: 15px; }
 }
 @media (max-width: 520px) {
   .chat-sub { display: none; }
@@ -1553,20 +1575,24 @@ body.stage-open { overflow: hidden; }
   min-width: 38px; text-align: right; color: var(--text-muted);
   font-variant-numeric: tabular-nums; font-size: 12px;
 }
+#settingsDialog .row input[type="checkbox"],
 .voice-dialog input[type="checkbox"] {
   appearance: none; -webkit-appearance: none; flex: 0 0 38px; width: 38px; height: 22px;
   margin: 0; border-radius: 999px; background: var(--bg-active);
   border: 1px solid var(--border-color); position: relative; cursor: pointer;
   transition: background var(--transition-fast), border-color var(--transition-fast);
 }
+#settingsDialog .row input[type="checkbox"]::after,
 .voice-dialog input[type="checkbox"]::after {
   content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
   border-radius: 50%; background: var(--text-secondary);
   transition: transform var(--transition-fast), background var(--transition-fast);
 }
+#settingsDialog .row input[type="checkbox"]:checked,
 .voice-dialog input[type="checkbox"]:checked {
   background: var(--accent-solid); border-color: var(--accent-solid);
 }
+#settingsDialog .row input[type="checkbox"]:checked::after,
 .voice-dialog input[type="checkbox"]:checked::after {
   transform: translateX(16px); background: #fff;
 }
