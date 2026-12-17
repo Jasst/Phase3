@@ -29,8 +29,12 @@ _SAFE_UID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 SOURCE_WEIGHT = {
     "user": 1.0,      # пользователь подтвердил/принял
     "tests": 1.0,     # тесты, eval, проверяемый результат
+    "test": 1.0,      # алиас MCP
+    "eval": 1.0,      # алиас MCP
     "env": 0.75,      # среда: файл/сервис реально существует
+    "document": 0.75, # внешний документ/артефакт
     "tools": 0.25,    # инструмент отработал — слабое, но внешнее свидетельство
+    "tool_result": 0.25,  # алиас MCP
     "model": 0.0,     # самооценка модели
     "self": 0.0,
 }
@@ -57,6 +61,7 @@ class Episode:
     episode_id: str = ""
     uid: str = ""
     chat_id: str = ""
+    task_id: str = ""
     ts: str = ""
     task: str = ""
     answer_chars: int = 0
@@ -155,12 +160,34 @@ class EpisodeStore:
         self._append_line({"type": "signal", "episode_id": str(episode_id), **sig.as_dict()})
         return {"status": "recorded", "episode_id": episode_id, **sig.as_dict()}
 
+    def set_outcome(self, episode_id: str, outcome: str, *, stop_reason: str = "",
+                    thought_id: str = "", fact_ids: Optional[List[str]] = None,
+                    skills_used: Optional[List[str]] = None, note: str = "") -> dict:
+        """Зафиксировать исход эпизода отдельной append-only строкой."""
+        outcome = str(outcome or "unknown")
+        if outcome not in OUTCOMES:
+            outcome = "unknown"
+        row = {"type": "outcome", "episode_id": str(episode_id), "outcome": outcome, "ts": _now()}
+        if stop_reason:
+            row["stop_reason"] = str(stop_reason)[:200]
+        if thought_id:
+            row["thought_id"] = str(thought_id)
+        if fact_ids:
+            row["fact_ids"] = [str(x) for x in fact_ids][:20]
+        if skills_used:
+            row["skills_used"] = [str(x) for x in skills_used][:20]
+        if note:
+            row["note"] = str(note)[:300]
+        self._append_line(row)
+        return {"status": "recorded", "episode_id": episode_id, "outcome": outcome}
+
     # ---------- чтение ----------
 
     def _load(self) -> Dict[str, Episode]:
         out: Dict[str, Episode] = {}
         if not os.path.isfile(self.path):
             return out
+        allowed = set(Episode.__dataclass_fields__.keys())
         with self._lock:
             with open(self.path, "r", encoding="utf-8") as fh:
                 for line in fh:
@@ -178,13 +205,32 @@ class EpisodeStore:
                             continue
                         row.setdefault("signals", [])
                         row["signals"] = list(row.get("signals") or [])
-                        out[eid] = Episode(**row)
+                        clean = {k: v for k, v in row.items() if k in allowed}
+                        out[eid] = Episode(**clean)
                     elif kind == "signal":
                         eid = str(row.get("episode_id") or "")
                         ep = out.get(eid)
                         if ep is not None:
                             ep.signals.append({"source": row.get("source"), "valence": row.get("valence"),
                                                "note": row.get("note", ""), "ts": row.get("ts", "")})
+                    elif kind == "outcome":
+                        eid = str(row.get("episode_id") or "")
+                        ep = out.get(eid)
+                        if ep is not None:
+                            outcome = str(row.get("outcome") or "").strip()
+                            if outcome in OUTCOMES:
+                                ep.outcome = outcome
+                            if row.get("stop_reason"):
+                                ep.stop_reason = str(row["stop_reason"])[:200]
+                            if row.get("thought_id"):
+                                ep.thought_id = str(row["thought_id"])
+                            if row.get("fact_ids"):
+                                ep.fact_ids = list(dict.fromkeys(ep.fact_ids + [str(x) for x in (row.get("fact_ids") or [])]))[:20]
+                            if row.get("skills_used"):
+                                ep.skills_used = list(dict.fromkeys(ep.skills_used + [str(x) for x in (row.get("skills_used") or [])]))[:20]
+                            if row.get("note"):
+                                # note is informational; keep in signals-like trail? no, just ignore
+                                pass
         return out
 
     def all(self) -> List[Episode]:

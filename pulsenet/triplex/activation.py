@@ -268,7 +268,12 @@ def _alternatives(act: Dict[str, float], parents: Dict[str, str],
     scored: Dict[frozenset, dict] = {}
 
     def add(ids: List[str], reason: str) -> None:
-        if len(ids) < 2:
+        # Однофакторная мысль — тоже мысль: один факт может быть прямым ответом.
+        # Раньше len<2 отбрасывал primary, и orchestrated-think возвращал empty.
+        # Не добавляем однофакторные альтернативы шумом, но primary сохраняем.
+        if not ids:
+            return
+        if len(ids) < 2 and reason != "primary":
             return
         key = frozenset(ids)
         cand = {

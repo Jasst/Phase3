@@ -305,3 +305,23 @@ def test_memory_impulses_reads_remote_journal_in_mcp_mode():
     out = ct.run("memory_impulses", {"limit": 3, "min_count": 2})
     assert out.ok and "skill_candidate" in out.text and "источник: t1, t2" in out.text
     assert calls == [("triplex_impulses", {"limit": 3, "min_count": 2})]
+
+
+def test_single_fact_orchestrated_thought_is_not_empty(tmp_path):
+    """Regression: one evidence fact should still produce a usable thought path."""
+    mem = TriplexMemory(str(tmp_path / "t"), encoder=HashEncoder(256))
+    doc = mem.ingest("Alice works at Lab.", session_id="s")
+    src = {"doc_id": doc["doc_id"], "span": [0, 5]}
+    res = mem.assert_triple("Alice", "works at", "Lab", source=src)
+    fid = res["fact_id"]
+
+    th = mem.think("Alice", goal="where does Alice work", steps=2, scope="mcp:one")
+    assert th["status"] == "ok"
+    assert th["path_length"] == 1
+    assert [p["fact_id"] for p in th["path"]] == [fid]
+    assert th["paths"] and th["paths"][0]["ids"] == [fid]
+    assert th["facts"] and th["facts"][0]["fact_id"] == fid
+    assert th["activation"].get(fid, 0) > 0
+    # feedback contract should still work for a one-fact path
+    out = mem.feedback([fid], 0.5, thought_id=th["thought_id"], scope="mcp:one")
+    assert out["status"] == "ok"

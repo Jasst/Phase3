@@ -10,6 +10,23 @@
 Транспорт: Streamable HTTP, без состояния, ответы в JSON. Протокол — официальный SDK `mcp` (версия 1.x).
 Это единственный MCP-сервер проекта: чат приложения и внешние агенты работают с одним и тем же хранилищем.
 
+### Отдельный запуск (без веб-приложения)
+
+    run_mcp.bat                  # MCP + вспомогательные Docker (SearXNG) и EasyDiffusion
+    run_mcp.bat start --no-deps  # только MCP
+    run_mcp.bat status
+    run_mcp.bat stop             # остановить только MCP; веб-приложение и другие процессы не трогаются
+
+Скрипт запускает тот же сервер `python -m pulsenet.unified_mcp serve` с тем же `.env` и `PULSENET_DATA_DIR`,
+поэтому каталог инструментов, хранилище `data_unified` и токены не отличаются от запуска через
+`run_server.bat`. Веб-приложение для работы MCP не нужно; веб-чат, наоборот, без MCP теряет память и
+MCP-инструменты. Отличия только в зависимостях: LM Studio не запускается скриптом (в MCP используется уже
+загруженная модель чата; эмбеддер MCP поднимает на CPU сам), а без `--no-deps` поднимаются SearXNG и
+EasyDiffusion, иначе `web_search` уходит на DuckDuckGo, а `image_generate` — на Pollinations. Без
+доступного LM Studio `triplex_ingest` сохраняет документ без фактов, а поиск использует офлайн-хеш-эмбеддер.
+Токен владельца `owner` — `PULSENET_MCP_TOKEN` из `.env`; ключи пользователей (`chat`, `u1`, …) читаются из
+`data_unified/tokens.sqlite` и продолжают работать без запущенного веб-приложения.
+
 ## Настройка
 
 Переменные из `.env` (значения по умолчанию в скобках):
@@ -114,14 +131,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 42 инструмента:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 48 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (42)
+## Инструменты (48)
 
 У каждого инструмента есть MCP-аннотации `readOnlyHint`, `destructiveHint`, `openWorldHint`.
 Клиентам стоит считать `readOnlyHint=false` действием, `destructiveHint=true` действием, которое
@@ -141,8 +158,8 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_associations` | соседние факты сущностей фокуса: `fact_ids`, `limit`; возвращает `fact_id`, `text`, `weight` — контекст для голоса, а не доказательство |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
-| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives` |
-| `triplex_task_end` | завершить задачу: `task_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`; `triplex_feedback` + `triplex_assert`/`triplex_supersede`/`triplex_retract` + `triplex_check`; самооценка модели не публикует факты/навыки; I1 `doc_id+span` обязателен |
+| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id/episode_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint` |
+| `triplex_task_end` | завершить задачу: `task_id/episode_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; feedback + assert/supersede/retract + check; пишет эпизод/сигнал, применяет сигнал к навыкам и запускает цикл S-слоя; самооценка модели не продвигает навыки; I1 `doc_id+span` обязателен |
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
 | `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; `note_write`/`skill_write` в этом MCP не выставлены |
@@ -162,6 +179,18 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_distill` | явная дистилляция выбранных фактов в `memory=global`; `dry_run=true` по умолчанию; исходные документы не публикуются |
 
 Подробности фазы 4 — в `docs/PHASE4.md`.
+
+
+**S-слой (навыки/эпизоды, замкнутый контур)**
+
+| Инструмент | Что делает |
+|---|---|
+| `skill_list(state, limit)` | список навыков (`active`/`candidate`/`deprecated`) |
+| `skill_read(name, task_id="")` | прочитать навык; при `task_id` отмечает использование в эпизоде/реестре |
+| `skill_write(name, description, body)` | создать/обновить навык в workspace (процедура), регистрирует кандидата без автопродвижения |
+| `skill_signal(name, ok, source, note, episode_id="")` | внешний сигнал по навыку; `model/self` не продвигает |
+| `selfdev_episodes(limit)` | последние эпизоды + статистика (Brier, self-reinforcement, исходы) + сводка навыков |
+| `selfdev_cycle(min_count, limit)` | явный виток: импульсы -> observe/promote/revise/demote по воротам |
 
 **MCP-токены**
 

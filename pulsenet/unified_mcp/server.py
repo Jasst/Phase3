@@ -22,6 +22,7 @@ import functools
 import inspect
 import logging
 import os
+import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -45,6 +46,8 @@ from .image import ImageConfig, ImageGenerator
 from .auth import BearerAuthMiddleware, TokenStore
 from .code import CodeAccess, parse_roots
 from .store import IDENTITY_KINDS, IdentityStore, SharedCore, UserMemories
+from ..workspace import Workspace, WorkspaceError
+from ..selfdev import Episode, EpisodeStore, SkillLedger
 
 SERVER_NAME = "pulsenet-unified"
 SERVER_VERSION = "2.2.0"
@@ -124,6 +127,14 @@ def _err(msg: str, **extra) -> Dict[str, Any]:
     return out
 
 
+def _env_num(env: dict, key: str, default: float, lo: float, hi: float) -> float:
+    try:
+        value = float((env or {}).get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
 def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
               core: SharedCore, code: CodeAccess, transport_security=None,
               image_cfg: Optional[ImageConfig] = None, tokens: Optional[TokenStore] = None) -> FastMCP:
@@ -131,6 +142,48 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                   transport_security=transport_security)
     activity = ActivityLog(cfg.data_dir)
     images = ImageGenerator(image_cfg or ImageConfig.from_env(cfg.env or None))
+    workspace = Workspace(cfg.data_dir, skills_write=(cfg.env.get("AGENT_SKILLS_WRITE", "1") == "1"))
+    skill_cfg = {
+        "min_runs": int(_env_num(cfg.env, "PULSENET_SKILL_MIN_RUNS", 3, 1, 50)),
+        "min_rate": _env_num(cfg.env, "PULSENET_SKILL_MIN_RATE", 0.8, 0.5, 1.0),
+        "min_strong": _env_num(cfg.env, "PULSENET_SKILL_MIN_STRONG", 1.0, 0.0, 10.0),
+        "min_margin": _env_num(cfg.env, "PULSENET_SKILL_MIN_MARGIN", 0.0, -1.0, 1.0),
+    }
+    _selfdev_cache: Dict[str, tuple] = {}
+    _selfdev_lock = threading.RLock()
+
+    def selfdev_for(uid: str):
+        key = (uid or "").strip() or "shared"
+        with _selfdev_lock:
+            pair = _selfdev_cache.get(key)
+            if pair is None:
+                pair = (EpisodeStore(cfg.data_dir, key), SkillLedger(cfg.data_dir, key, workspace, skill_cfg))
+                _selfdev_cache[key] = pair
+            return pair
+
+    def _source_from_signal(signal: str) -> str:
+        s = (signal or "").strip().lower()
+        mapping = {
+            "user": "user", "tests": "tests", "test": "tests", "eval": "tests",
+            "tool_result": "tools", "tools": "tools", "document": "document", "env": "env",
+            "model": "model", "self": "self",
+        }
+        return mapping.get(s, "model")
+
+    def _episode_outcome(outcome: str, signal: str) -> str:
+        source = _source_from_signal(signal)
+        valence = 0.0
+        if outcome == "success":
+            valence = 1.0
+        elif outcome == "failed":
+            valence = -1.0
+        elif outcome == "partial":
+            valence = 0.3
+        from ..selfdev.episodes import outcome_from_credit
+        if source in ("model", "self"):
+            # модель не фиксирует исход как внешний успех; сохраняем как unknown/partial по смыслу
+            return "partial" if outcome == "partial" else ("unknown" if outcome == "success" else "error")
+        return outcome_from_credit(valence, failures=1 if outcome == "failed" else 0)
 
     # Аннотации — для клиентов вроде opencode/Claude: сразу видно, что читает,
     # что пишет и что ходит во внешний мир. Это снижает «на всякий случай»
@@ -141,6 +194,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         "triplex_task_begin", "triplex_task_end", "triplex_distill",
         "identity_propose", "identity_commit", "core_propose", "core_commit",
         "image_generate",
+        "skill_write", "skill_signal", "selfdev_cycle",
     }
     _DESTRUCTIVE_MCP = {
         "triplex_retract", "triplex_supersede", "triplex_confirm",
@@ -929,10 +983,10 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                            include_archived: bool = Field(False),
                            remember_thought: bool = Field(True),
                            ctx: Context = None) -> Dict[str, Any]:
-        """Начать автономную задачу: получить task_id, thought_id, контекст, открытые вопросы и конфликты.
+        """Начать автономную задачу: task_id/episode_id, thought_id, контекст, открытые вопросы, подходящие навыки.
 
-        Обёртка над triplex_search/triplex_think. Ничего не публикует и не подтверждает факты;
-        завершение — triplex_task_end с внешним signal."""
+        Обёртка над triplex_search/triplex_think + S-слой: создаёт эпизод и подсказывает активные навыки.
+        Завершение — triplex_task_end с внешним signal."""
         uid, mem, e = mem_of(ctx)
         if e:
             return e
@@ -940,10 +994,30 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                             activate=True, goal=goal, scope="mcp:" + uid,
                             remember_thought=remember_thought, open_questions_limit=5, min_confidence=0.7)
         thought = result.get("thought") or {}
-        task_id = "task:" + uuid.uuid4().hex[:16]
+        store, _ledger = selfdev_for(uid)
+        fact_ids = [str(x.get("fact_id") or "") for x in (result.get("facts") or []) if x.get("fact_id")][:20]
+        ep = Episode(
+            uid=uid, chat_id="mcp", task_id="",
+            task=((goal or query)[:500]),
+            thought_id=str(thought.get("thought_id") or ""),
+            fact_ids=fact_ids,
+            policy={"mode": "mcp_task", "goal": (goal or "")[:300], "query": query[:300]},
+            outcome="unknown", confidence=0.5,
+        )
+        episode_id = store.append(ep)
+        # task_id = episode_id для простого замыкания контура
+        task_id = episode_id
+        # подскажем релевантные активные навыки
+        skills_hint = []
+        try:
+            for s in workspace.skill_match(f"{query}\n{goal}", k=3, min_score=1.5):
+                skills_hint.append({"name": s.get("name"), "description": s.get("description", "")[:200]})
+        except Exception:
+            skills_hint = []
         return {
             "status": "ok",
             "task_id": task_id,
+            "episode_id": episode_id,
             "query": query,
             "goal": goal,
             "thought_id": thought.get("thought_id"),
@@ -953,12 +1027,13 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "open_questions": thought.get("open_questions") or [],
             "conflicts": thought.get("conflicts") or [],
             "alternatives": thought.get("alternatives") or [],
+            "skills_hint": skills_hint,
             "recall": result,
         }
 
     @mcp.tool()
     @audit("triplex_task_end", lambda k: f"{k.get('task_id', '')} {k.get('outcome', '')} {k.get('signal', '')}")
-    def triplex_task_end(task_id: str = Field(..., description="task_id из triplex_task_begin"),
+    def triplex_task_end(task_id: str = Field(..., description="task_id/episode_id из triplex_task_begin"),
                          thought_id: Optional[str] = Field(None, description="thought_id из triplex_task_begin"),
                          outcome: str = Field(..., description="success | partial | failed"),
                          signal: str = Field("tool_result",
@@ -972,6 +1047,9 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                          supersede: Optional[List[dict]] = Field(
                              None, description="[{old_fact_id,s,r,o,valid_from,doc_id,span,confidence?,functional?}]"),
                          retract: Optional[List[str]] = Field(None, description="fact_id для отзыва"),
+                         skills_used: Optional[List[str]] = Field(
+                             None, description="имена навыков, реально использованных в задаче (для S-слоя)"),
+                         note: str = Field("", description="короткая заметка об исходе"),
                          ctx: Context = None) -> Dict[str, Any]:
         """Завершить задачу: feedback по мысли + проверяемые факты + supersede/retract + triplex_check.
 
@@ -1074,9 +1152,57 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
 
             violations = mem.journal.check_invariants()
 
+        # S-слой: замкнуть контур задача -> эпизод -> сигнал -> навыки/импульсы.
+        selfdev: Dict[str, Any] = {}
+        try:
+            store, ledger = selfdev_for(uid)
+            episode_id = str(task_id)
+            source = _source_from_signal(signal)
+            ep_outcome = _episode_outcome(outcome, signal)
+            used = [str(x).strip() for x in (skills_used or []) if str(x).strip()]
+            ep = store.get(episode_id) if episode_id else None
+            merged_used = list(dict.fromkeys(((ep.skills_used if ep else []) + used)))[:20]
+            valence = 1.0 if outcome == "success" else (-1.0 if outcome == "failed" else 0.3)
+            if ep is not None:
+                store.set_outcome(episode_id, ep_outcome, stop_reason=outcome,
+                                  thought_id=thought_id or ep.thought_id or "",
+                                  fact_ids=[str(x.get("fact_id")) for x in asserted if isinstance(x, dict) and x.get("fact_id")],
+                                  skills_used=merged_used, note=note)
+                sig = store.add_signal(episode_id, source, valence, note or outcome)
+                selfdev["episode"] = {"episode_id": episode_id, "outcome": ep_outcome, "signal": sig}
+            else:
+                selfdev["episode"] = {"episode_id": episode_id, "status": "not_found"}
+
+            skill_results = []
+            if merged_used:
+                for name in merged_used:
+                    try:
+                        ledger.record_use(name)
+                        skill_results.append({"name": name, "signal": ledger.signal(name, outcome != "failed", source, note or outcome)})
+                    except Exception as exc:  # noqa: BLE001
+                        skill_results.append({"name": name, "status": "error", "message": str(exc)})
+            selfdev["skills"] = skill_results
+
+            # Виток: внешние сигналы могут продвинуть кандидата; самосигнал модели не продвигает.
+            if source not in ("model", "self"):
+                try:
+                    impulses = mem.thoughts.impulse_candidates(
+                        5, scope="mcp:" + uid, min_count=2,
+                        is_live=getattr(mem, "fact_is_live", None),
+                        describe=getattr(mem, "fact_text", None))
+                except Exception:
+                    impulses = []
+                selfdev["cycle"] = ledger.cycle(impulses)
+            else:
+                selfdev["cycle"] = {"skipped": "self_signal"}
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"selfdev: {exc}")
+            selfdev = {"status": "error", "message": str(exc)}
+
         return {
             "status": "ok" if not violations else "error",
             "task_id": task_id,
+            "episode_id": task_id,
             "thought_id": thought_id,
             "outcome": outcome,
             "signal": signal,
@@ -1086,6 +1212,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "superseded": superseded,
             "retracted": retracted,
             "check": {"ok": not violations, "violations": violations},
+            "selfdev": selfdev,
             "warnings": warnings,
         }
 
@@ -1174,6 +1301,134 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return row
 
     @mcp.tool()
+    @audit("skill_list", lambda k: k.get("state", ""))
+    def skill_list(state: str = Field("", description="active|candidate|deprecated|'' (все)"),
+                   limit: int = Field(50, ge=1, le=200),
+                   ctx: Context = None) -> Dict[str, Any]:
+        """Список навыков: файловые навыки workspace + реестр ворот (ledger) пользователя."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        _, ledger = selfdev_for(uid)
+        rows = ledger.list(state=(state or None))
+        try:
+            ws_rows = workspace.skill_list(include_inactive=bool(state))
+        except Exception:
+            ws_rows = []
+        return {"user": uid, "count": len(rows), "skills": rows[:limit],
+                "workspace_count": len(ws_rows), "workspace_skills": ws_rows[:limit]}
+
+    @mcp.tool()
+    @audit("skill_read", lambda k: k.get("name", ""))
+    def skill_read(name: str = Field(..., description="имя навыка (slug)"),
+                   task_id: str = Field("", description="episode_id/task_id из triplex_task_begin — отметить использование"),
+                   ctx: Context = None) -> Dict[str, Any]:
+        """Прочитать навык. Если передан task_id, отметит использование в эпизоде/реестре."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store, ledger = selfdev_for(uid)
+        try:
+            skill = workspace.skill_read(name)
+        except WorkspaceError as exc:
+            return _err(str(exc))
+        usage = None
+        if task_id:
+            usage = ledger.record_use(name)
+            ep = store.get(task_id)
+            if ep is not None:
+                merged = list(dict.fromkeys((ep.skills_used or []) + [name]))[:20]
+                store.set_outcome(task_id, ep.outcome, thought_id=ep.thought_id,
+                                  fact_ids=ep.fact_ids, skills_used=merged)
+        return {"status": "ok", "skill": skill, "usage": usage}
+
+    @mcp.tool()
+    @audit("skill_write", lambda k: k.get("name", ""))
+    def skill_write(name: str = Field(..., description="slug навыка"),
+                    description: str = Field(..., description="когда применять навык"),
+                    body: str = Field(..., description="процедура в markdown (шаги/проверки)"),
+                    ctx: Context = None) -> Dict[str, Any]:
+        """Создать/обновить навык в workspace. Это запись процедуры, не подтверждение качества."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store, ledger = selfdev_for(uid)
+        try:
+            out = workspace.skill_write(name, description, body)
+        except WorkspaceError as exc:
+            return _err(str(exc))
+        # Зарегистрируем/обновим запись в ledger как candidate (без автопродвижения).
+        ledger.observe({
+            "name": name,
+            "title": name,
+            "trigger": description,
+            "body": body,
+            "kind": "skill_candidate",
+            "source": "mcp",
+        })
+        return {"status": "ok", **out}
+
+    @mcp.tool()
+    @audit("skill_signal", lambda k: f"{k.get('name','')} {k.get('ok')} {k.get('source','')}")
+    def skill_signal(name: str = Field(..., description="имя навыка"),
+                     ok: bool = Field(..., description="применение помогло?"),
+                     source: str = Field("user", description="user|test|eval|tool_result|document|env|model"),
+                     note: str = Field("", description="короткая причина/контекст"),
+                     episode_id: str = Field("", description="episode_id/task_id для привязки сигнала"),
+                     ctx: Context = None) -> Dict[str, Any]:
+        """Внешний сигнал по навыку. source=model/self не продвигает навык."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store, ledger = selfdev_for(uid)
+        src = _source_from_signal(source)
+        res = ledger.signal(name, ok, src, note)
+        ep_res = None
+        if episode_id:
+            valence = 1.0 if ok else -1.0
+            try:
+                ep_res = store.add_signal(episode_id, src, valence, note or name)
+            except Exception as exc:  # noqa: BLE001
+                ep_res = {"status": "error", "message": str(exc)}
+        return {"status": "ok", "skill": res, "episode_signal": ep_res}
+
+    @mcp.tool()
+    @audit("selfdev_episodes", lambda k: f"limit={k.get('limit')}")
+    def selfdev_episodes(limit: int = Field(20, ge=1, le=200),
+                         ctx: Context = None) -> Dict[str, Any]:
+        """Журнал эпизодов и сводка S-слоя (калибровка, self-reinforcement, исходы)."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        store, ledger = selfdev_for(uid)
+        return {
+            "user": uid,
+            "episodes": store.stats(),
+            "skills": ledger.summary(),
+            "recent": [e.as_dict() for e in store.recent(limit)],
+        }
+
+    @mcp.tool()
+    @audit("selfdev_cycle", lambda k: f"min_count={k.get('min_count')}")
+    def selfdev_cycle(min_count: int = Field(2, ge=1, le=10),
+                      limit: int = Field(5, ge=1, le=20),
+                      ctx: Context = None) -> Dict[str, Any]:
+        """Явный виток S-слоя: импульсы -> кандидаты/продвижение/демотирование по воротам."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        _store, ledger = selfdev_for(uid)
+        try:
+            impulses = mem.thoughts.impulse_candidates(
+                limit, scope="mcp:" + uid, min_count=min_count,
+                is_live=getattr(mem, "fact_is_live", None),
+                describe=getattr(mem, "fact_text", None))
+        except Exception:
+            impulses = []
+        report = ledger.cycle(impulses)
+        return {"status": "ok", "user": uid, "impulses": len(impulses), "cycle": report, "skills": ledger.summary()}
+
+    @mcp.tool()
     def activity_recent(limit: int = Field(30, ge=1, le=200), ctx: Context = None) -> Dict[str, Any]:
         """Последние действия сервера для вас: поиски, сохранения, ошибки (новые сверху).
         Агенту — чтобы не повторять уже сделанную работу и видеть, что не удалось."""
@@ -1206,9 +1461,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                         "документов; ответы без источника не записываются."),
             "workflow": [
                 "Перед нетривиальной задачей: triplex_search с формулировкой задачи.",
-                "Автономная задача: triplex_task_begin(query, goal) → task_id/thought_id/context; "
-                "triplex_task_end(task_id, outcome, signal, verified, verdicts, facts, supersede, retract). "
-                "Факты/supersede/retract только с внешним signal и verified=true; I1 doc_id+span обязательны.",
+                "Замкнутый контур (S-слой): triplex_task_begin(query, goal) → task_id/episode_id/thought_id/context/skills_hint; "
+                "при необходимости skill_read(name, task_id) → выполнить задачу → "
+                "triplex_task_end(task_id, outcome, signal, verified, verdicts, facts, supersede, retract, skills_used, note). "
+                "task_end пишет эпизод/сигнал, применяет сигнал к навыкам и запускает цикл ворот (импульсы -> promote/demote). "
+                "Факты/supersede/retract только с внешним signal и verified=true; I1 doc_id+span обязателен.",
                 "Фаза 4+: triplex_think(query, goal) — пустить импульс и получить мысль: path, paths, "
                 "alternatives, open_questions и thought_id;",
                 "если мысль подтвердилась/опровергнулась — triplex_feedback(fact_ids из thought.path, "

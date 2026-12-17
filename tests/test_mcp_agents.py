@@ -112,8 +112,10 @@ def test_guide_describes_server_and_state(server):
     described = json.dumps(g["tools"], ensure_ascii=False)
     for name in sorted(names):
         assert name in described, f"pulsenet_guide не описывает инструмент {name}"
-    assert g["tools_count"] == len(names) == 42
+    assert g["tools_count"] == len(names)
+    assert len(names) >= 48
     assert "triplex_associations" in names
+    assert {"skill_list", "skill_read", "skill_write", "skill_signal", "selfdev_episodes", "selfdev_cycle"} <= names
 
     workflow = "\n".join(g["workflow"])
     assert "triplex_feedback(fact_ids" in workflow
