@@ -79,18 +79,49 @@ MIN_FACT_CONFIDENCE = 0.35   # ниже — экстракция сама сом
 MAX_SUBJECT_CHARS = 60       # имя сущности, а не предложение
 MAX_OBJECT_CHARS = 100
 
+# Отношение — это предикат («использует», «часть_от»), а не пересказ предложения.
+# В живом графе большинство proposed-рёбер оказались целыми фразами («проверяет
+# журнал мыслей только когда»), из-за чего пропадают транзитивность, обратные
+# связи и functional-выводы. Длинные и придаточные фразы не пропускаем.
+MAX_RELATION_CHARS = 60
+MAX_RELATION_WORDS = 8
+_CLAUSE_MARKERS = frozenset({
+    "который", "которая", "которое", "которые", "которого", "которой",
+    "которых", "которым", "которую", "которым", "когда", "если", "чтобы",
+    "потому", "поэтому", "также", "однако",
+})
+
+
+def relation_gate_reason(r: str) -> str:
+    """Причина забраковать отношение как фразу-предложение, или '' (пропустить).
+
+    Коды: empty_relation | relation_too_long | relation_clause.
+    """
+    text = " ".join((r or "").strip().split())
+    if not text:
+        return "empty_relation"
+    words = [w.strip(".,;:()\"'") for w in text.lower().replace("_", " ").split()]
+    if len(text) > MAX_RELATION_CHARS or len(words) > MAX_RELATION_WORDS:
+        return "relation_too_long"
+    if any(w in _CLAUSE_MARKERS for w in words if w):
+        return "relation_clause"
+    return ""
+
 
 def fact_gate_reason(s: str, r: str, o: str, confidence: Optional[float], *,
                      min_confidence: float = MIN_FACT_CONFIDENCE) -> str:
     """Причина отказа в записи факта или '' (пропустить).
 
-    Коды: low_confidence | empty_relation | empty_entity | self_loop |
-    overlong_subject | overlong_object.
+    Коды: low_confidence | empty_relation | relation_too_long | relation_clause |
+    empty_entity | self_loop | overlong_subject | overlong_object.
     """
     if confidence is not None and float(confidence) < float(min_confidence):
         return "low_confidence"
     if not (r or "").strip():
         return "empty_relation"
+    r_bad = relation_gate_reason(r)
+    if r_bad:
+        return r_bad
     s_n = " ".join((s or "").lower().split())
     o_n = " ".join((o or "").lower().split())
     if not s_n or not o_n:

@@ -23,7 +23,7 @@ import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -32,7 +32,8 @@ from .docstore import DocStore
 from .encoder import HashEncoder
 from .index import LSHIndex, VectorIndex, rrf
 from .journal import ConflictError, Fact, FactJournal
-from .noise import fact_gate_reason, is_noise_entity, noise_reason  # реэкспорт: совместимо с импортом из memory
+from .noise import (fact_gate_reason, is_noise_entity, noise_reason,  # реэкспорт: совместимо с импортом из memory
+                    relation_gate_reason)
 from .thoughts import ThoughtLog, ThoughtState, plan_budget, split_goal
 
 LINK_HI = 0.85       # A2: cos ≥ 0.85 → link
@@ -525,6 +526,16 @@ class TriplexMemory:
                                          "reason": s_noise or o_noise,
                                          "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
                     continue
+                # Отношение-предложение отсекаем до normalize_relation, чтобы не
+                # плодить proposed-рёбра из целых придаточных фраз.
+                r_bad = relation_gate_reason(f.get("r", ""))
+                if r_bad:
+                    out["dropped"].append({"reason": "gate:" + r_bad,
+                                           "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
+                    out["facts"].append({"status": "rejected_gate", "reason": r_bad,
+                                         "message": "отношение должно быть коротким предикатом, а не фразой",
+                                         "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
+                    continue
                 span = [a, b]
                 s_act, s_id, s_cf, s_c = self.link_entity(f["s"], types.get(f["s"].lower()))
                 o_act, o_id, o_cf, o_c = self.link_entity(f["o"], types.get(f["o"].lower()))
@@ -605,7 +616,9 @@ class TriplexMemory:
                activate: bool = False, goal: str = "", steps: int = 3,
                scope: str = "", remember_thought: bool = True, adaptive: bool = True,
                parent_thought_id: Optional[str] = None,
-               open_questions_limit: int = 5, min_confidence: float = 0.7) -> dict:
+               open_questions_limit: int = 5, min_confidence: float = 0.7,
+               min_fact_confidence: float = 0.35,
+               suppress_near_duplicates: bool = True) -> dict:
         # Эмбеддинги запроса и подцелей — вне lock: сетевой эмбеддер не должен
         # блокировать чтения памяти других чатов.
         as_of = as_of or _now()
@@ -621,6 +634,8 @@ class TriplexMemory:
             live = self.journal.query(as_of=as_of)
             if not include_archived:
                 live = [f for f in live if not self.is_archived(f, t)]
+            if min_fact_confidence and float(min_fact_confidence) > 0:
+                live = [f for f in live if f.confidence >= float(min_fact_confidence)]
             by_id = {f.fact_id: f for f in live}
             allowed = set(by_id)
 
@@ -745,7 +760,10 @@ class TriplexMemory:
                     base *= path_w.get(fid, 0.0)
                 scored.append((base, fid))
             scored.sort(key=lambda x: (-x[0], x[1]))
-            top_facts = [fid for _, fid in scored[:k_facts]]
+            if suppress_near_duplicates:
+                top_facts = self._diverse_top(scored, k_facts, by_id)
+            else:
+                top_facts = [fid for _, fid in scored[:k_facts]]
 
             # чанки: общий coarse-список + чанки-источники верхних фактов
             chunk_ids = list(dict.fromkeys(chunk_rank))
@@ -1190,6 +1208,11 @@ class TriplexMemory:
                         "message": "сущность похожа на местоимение, общее слово или обрывок фразы; "
                                    "назовите конкретный объект",
                         "reason": s_noise or o_noise}
+            r_bad = relation_gate_reason(r)
+            if r_bad:
+                return {"status": "rejected_gate", "reason": r_bad,
+                        "message": "отношение должно быть коротким предикатом "
+                                   "(например «использует», «часть_от»), а не фразой-предложением"}
             s_act, s_id, s_cf, s_c = self.link_entity(s_name)
             o_act, o_id, o_cf, o_c = self.link_entity(o_name)
             if "ask" in (s_act, o_act):
@@ -1209,6 +1232,8 @@ class TriplexMemory:
                             "overlong_object": "объект похож на предложение, сократите до сущности",
                             "self_loop": "субъект и объект совпадают",
                             "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
+                            "relation_too_long": "отношение слишком длинное — нужен короткий предикат",
+                            "relation_clause": "отношение похоже на придаточное предложение — нужен предикат",
                         }.get(gate, gate)}
             if valid_from is None and source.get("doc_id") in self.docs.docs:
                 valid_from = self.docs.docs[source["doc_id"]].recorded_at
@@ -1223,6 +1248,54 @@ class TriplexMemory:
                 self.fact_lsh.add(fact.fact_id, v)
             return {"status": "ok", "fact_id": fact.fact_id, "text": self._fact_text(fact),
                     "confidence": round(fact.confidence, 4), "relation": rel, "relation_status": how}
+
+    def _diverse_top(self, scored, k: int, by_id: dict) -> List[str]:
+        """Отбор top-k без парафраз: MMR по эмбеддингам + жёсткий фильтр лексических дублей.
+
+        Один и тот же факт из двух документов или пересказ («Нел тестирует...» /
+        «Нел testing...») занимал слоты и вытеснял другие опоры при бюджете 4k.
+        Дубликат не выбирается, а похожий кандидат штрафуется на 0.35 сходства.
+        """
+        picked: List[str] = []
+        picked_vecs = []
+        picked_toks = []
+        remaining = list(scored)
+        while remaining and len(picked) < k:
+            best_i = -1
+            best_val = None
+            for i, (base, fid) in enumerate(remaining):
+                f = by_id[fid]
+                toks = set(_tokens(self._fact_embed_text(f)))
+                pos = self.fact_index.pos.get(fid)
+                vec = self.fact_index.mat[pos] if pos is not None else None
+                dup = False
+                max_cos = 0.0
+                for pv, pt in zip(picked_vecs, picked_toks):
+                    if toks and pt:
+                        jac = len(toks & pt) / max(1, len(toks | pt))
+                        if jac >= 0.8:
+                            dup = True
+                            break
+                    if vec is not None and pv is not None:
+                        cos = float(vec @ pv)
+                        if cos > max_cos:
+                            max_cos = cos
+                        if cos >= 0.97:
+                            dup = True
+                            break
+                if dup:
+                    continue
+                val = base - 0.35 * max_cos
+                if best_val is None or val > best_val:
+                    best_val, best_i = val, i
+            if best_i < 0:
+                break
+            _, fid = remaining.pop(best_i)
+            picked.append(fid)
+            pos = self.fact_index.pos.get(fid)
+            picked_vecs.append(self.fact_index.mat[pos] if pos is not None else None)
+            picked_toks.append(set(_tokens(self._fact_embed_text(by_id[fid]))))
+        return picked
 
     def _seed_ids(self, qv, allowed: set, limit: int, pool: int = 64) -> List[str]:
         """Кандидаты Stage 1. На малом корпусе — точный косинус без LSH+RRF."""
@@ -1289,6 +1362,81 @@ class TriplexMemory:
     def retract(self, fact_id: str, at: Optional[str] = None) -> Fact:
         with self._lock:
             return self.journal.retract(fact_id, at=at)     # KeyError для неизвестного факта
+
+    def health(self, limit: int = 10) -> dict:
+        """Диагностика качества памяти: шум, дубли, фразы-отношения, хабы.
+
+        Ничего не меняет — только показывает, что лечит recall/чистка. Без этого
+        «память стала хуже» замечается только по случайному мусору в выдаче.
+        """
+        limit = max(1, min(int(limit), 50))
+        with self._lock:
+            live = self.journal.query()
+            low = [f for f in live if f.confidence < 0.35]
+            clause = []
+            for f in live:
+                why = relation_gate_reason(f.r)
+                if why:
+                    clause.append({"fact_id": f.fact_id, "text": self._fact_text(f),
+                                   "reason": why})
+            proposed = [r for r, rec in self.relations.items() if rec.get("proposed")]
+            # Near-duplicates: O(n²) по токенам, но с потолком, чтобы гигантский
+            # граф не подвесил диагностику.
+            pairs = []
+            sample = live[:1200]
+            token_sets = [(f, set(_tokens(self._fact_text(f)))) for f in sample]
+            for i in range(len(token_sets)):
+                f1, t1 = token_sets[i]
+                if not t1:
+                    continue
+                for j in range(i + 1, len(token_sets)):
+                    f2, t2 = token_sets[j]
+                    if not t2:
+                        continue
+                    jac = len(t1 & t2) / max(1, len(t1 | t2))
+                    if jac >= 0.8:
+                        pairs.append({"a": f1.fact_id, "b": f2.fact_id,
+                                      "a_text": self._fact_text(f1), "b_text": self._fact_text(f2),
+                                      "similarity": round(jac, 3)})
+                        if len(pairs) >= limit:
+                            break
+                if len(pairs) >= limit:
+                    break
+            degree = Counter()
+            for f in live:
+                degree[f.s] += 1
+                degree[f.o] += 1
+            hubs = [{"entity": self._ename(e), "degree": d}
+                    for e, d in degree.most_common(limit)]
+            noisy = sum(1 for e in self.entities.values() if e.get("noisy"))
+            suggestions = []
+            if clause:
+                suggestions.append("есть отношения-предложения: заменяйте их короткими предикатами "
+                                   "(использует, часть_от, зависит_от, создал)")
+            if low:
+                suggestions.append(f"фактов с уверенностью < 0.35: {len(low)} — они уже "
+                                   f"исключены из recall; подтвердите или отзовите")
+            if pairs:
+                suggestions.append("найдены почти-дубли: объедините сущности через triplex_link")
+            if len(proposed) > 20:
+                suggestions.append(f"proposed-отношений: {len(proposed)} — опишите канонические "
+                                   f"через triplex_define_relation и добавьте синонимы")
+            return {
+                "facts": {"total": len(self.journal.facts), "active": len(live),
+                          "low_confidence": len(low), "disputed": len(self._disputed)},
+                "low_confidence_examples": [
+                    {"fact_id": f.fact_id, "text": self._fact_text(f),
+                     "confidence": round(f.confidence, 3)} for f in low[:limit]],
+                "relations": {"defined": len(self.relations), "proposed": len(proposed),
+                              "proposed_examples": sorted(proposed)[:limit],
+                              "clause_like": len(clause),
+                              "clause_like_examples": clause[:limit]},
+                "near_duplicates": pairs[:limit],
+                "entities": {"total": len(self.entities),
+                             "noisy_marked": noisy,
+                             "hubs": hubs[:limit]},
+                "suggestions": suggestions,
+            }
 
     def clean_noise(self, dry_run: bool = True) -> dict:
         """Разовая чистка шумных сущностей, попавших в граф до включения фильтра.

@@ -2,9 +2,9 @@
 """Единый MCP-сервер (Streamable HTTP, stateless, JSON-ответы).
 
 Инструменты (все, кроме whoami, работают в контексте токена):
-  память ТРИПЛЕКСИИ : triplex_ingest, triplex_search, triplex_query, triplex_assert,
+  память ТРИПЛЕКСИИ : triplex_ingest, triplex_search, triplex_brief, triplex_query, triplex_assert,
                       triplex_supersede, triplex_retract, triplex_confirm,
-                      triplex_define_relation, triplex_stats, triplex_check
+                      triplex_define_relation, triplex_stats, triplex_health, triplex_check
   фаза 4            : triplex_think (импульс/мысль), triplex_feedback (валентность), triplex_thoughts, triplex_reflect,
                       triplex_impulses (кандидаты), triplex_speak (голос графа)
   память (сервис)   : triplex_graph (карта нейронов), activity_recent (журнал действий)
@@ -337,6 +337,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                        min_confidence: float = Field(
                            0.7, ge=0.0, le=1.0,
                            description="Минимальная уверенность факта для открытого вопроса"),
+                       min_fact_confidence: float = Field(
+                           0.35, ge=0.0, le=1.0,
+                           description="Факты ниже порога не попадают в recall (0 — не фильтровать)"),
+                       suppress_near_duplicates: bool = Field(
+                           True, description="Убирать почти-дубли и разбавлять повторы (MMR)"),
                        memory: str = Field(
                            "personal", description="personal — личная память; global — общая дистиллированная память"),
                        scope: Optional[str] = Field(None, description="scope мысли; по умолчанию mcp:<uid>"),
@@ -355,11 +360,102 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                           remember_thought=remember_thought and memory != "global",
                           open_questions_limit=open_questions_limit,
                           min_confidence=min_confidence,
+                          min_fact_confidence=min_fact_confidence,
+                          suppress_near_duplicates=suppress_near_duplicates,
                           k_chunks=k_chunks if k_chunks is not None else 4,
                           coarse=coarse if coarse is not None else 24,
                           depth=depth if depth is not None else 2,
                           budget_facts_chars=budget_facts_chars if budget_facts_chars is not None else 3200,
                           budget_chunks_chars=budget_chunks_chars if budget_chunks_chars is not None else 1600)
+
+    @mcp.tool()
+    @audit("triplex_brief", lambda k: k.get("task", ""))
+    def triplex_brief(task: str = Field(..., description="Задача/вопрос, под который собрать контекст"),
+                      goal: str = Field("", description="Цель или критерий успеха"),
+                      k: int = Field(8, ge=1, le=30),
+                      budget_chars: int = Field(4000, ge=800, le=16000,
+                                                description="Бюджет символов на итоговый brief"),
+                      memory: str = Field(
+                          "personal", description="personal — личная память; global — общая дистиллированная"),
+                      ctx: Context = None) -> Dict[str, Any]:
+        """Компактный пакет контекста под задачу за один вызов.
+
+        Вместо цепочки triplex_search + triplex_think + skill_match + selfdev_episodes:
+        факты без шума и парафраз, конфликты, пробелы, похожие прошлые задачи,
+        подходящие навыки и детерминированные следующие шаги. Возвращает готовый
+        текст `brief` и только id/метаданные — без дублирования текста фактов.
+        """
+        uid, mem, e = mem_of(ctx, memory)
+        if e:
+            return e
+        facts_budget = max(400, int(budget_chars * 0.6))
+        chunks_budget = max(200, int(budget_chars * 0.25))
+        res = mem.recall(task, k_facts=k, activate=True, goal=goal,
+                         scope="mcp:" + uid, remember_thought=(memory != "global"),
+                         open_questions_limit=5, min_confidence=0.7,
+                         budget_facts_chars=facts_budget,
+                         budget_chunks_chars=chunks_budget)
+        thought = res.get("thought") or {}
+        conflicts = thought.get("conflicts") or []
+        questions = thought.get("open_questions") or []
+        fact_ids = [str(x.get("fact_id")) for x in (res.get("facts") or []) if x.get("fact_id")]
+        similar_episodes = []
+        try:
+            store, _ledger = selfdev_for(uid)
+            similar_episodes = [
+                {key: ep.get(key) for key in ("episode_id", "task", "outcome", "credit", "ts")}
+                for ep in store.search(f"{task}\n{goal}", limit=3)
+            ]
+        except Exception:  # noqa: BLE001
+            similar_episodes = []
+        skills = []
+        try:
+            for s in workspace.skill_match(f"{task}\n{goal}", k=3, min_score=1.5):
+                skills.append({"name": s.get("name"),
+                               "description": (s.get("description") or "")[:160]})
+        except Exception:  # noqa: BLE001
+            skills = []
+        sections = []
+        if res.get("context"):
+            sections.append(str(res["context"]))
+        if conflicts:
+            sections.append("КОНФЛИКТЫ:\n" + "\n".join(
+                f"- {c.get('message') or c}" if isinstance(c, dict) else f"- {c}"
+                for c in conflicts[:5]))
+        if questions:
+            sections.append("ЧЕГО НЕ ХВАТАЕТ:\n" + "\n".join(f"- {q}" for q in questions[:5]))
+        if similar_episodes:
+            sections.append("ПОХОЖИЕ ПРОШЛЫЕ ЗАДАЧИ:\n" + "\n".join(
+                f"- [{ep.get('episode_id')}] {str(ep.get('task'))[:120]} → {ep.get('outcome')} "
+                f"(credit {ep.get('credit')}, {str(ep.get('ts'))[:10]})"
+                for ep in similar_episodes))
+        if skills:
+            sections.append("НАВЫКИ:\n" + "\n".join(
+                f"- {s['name']}: {s['description']}" for s in skills))
+        next_steps = []
+        if conflicts:
+            next_steps.append("разрешить конфликт: проверить источники и подтвердить/заменить факт")
+        if questions:
+            next_steps.append("закрыть пробелы: получить недостающие данные по открытым вопросам")
+        if any(ep.get("outcome") in ("rejected", "error", "failed") for ep in similar_episodes):
+            next_steps.append("учесть прошлую неудачу из похожих эпизодов, не повторять тот же путь")
+        if not fact_ids and not (res.get("chunks") or []):
+            next_steps.append("опоры в памяти нет: добыть источник (triplex_ingest, web_search, code_audit)")
+        brief = "\n\n".join(sections)
+        return {
+            "status": res.get("status"),
+            "task": task,
+            "goal": goal,
+            "thought_id": thought.get("thought_id"),
+            "brief": brief,
+            "fact_ids": fact_ids,
+            "conflicts": conflicts,
+            "open_questions": questions,
+            "similar_episodes": similar_episodes,
+            "skills": skills,
+            "next_steps": next_steps,
+            "budget": {"chars": budget_chars, "used": len(brief)},
+        }
 
     @mcp.tool()
     @audit("triplex_think", lambda k: f"{k.get('query', '')} | {k.get('goal', '')}")
@@ -568,6 +664,32 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             return e
         v = mem.journal.check_invariants()
         return {"ok": not v, "violations": v}
+
+    @mcp.tool()
+    def triplex_health(limit: int = Field(10, ge=1, le=50),
+                       memory: str = Field("personal", description="personal или global"),
+                       ctx: Context = None) -> Dict[str, Any]:
+        """Диагностика качества памяти: дубли, отношения-предложения, низкая уверенность,
+        хабы, эпизоды и навыки. Ничего не меняет — только показывает, что лечить."""
+        uid, mem, e = mem_of(ctx, memory)
+        if e:
+            return e
+        out = mem.health(limit=limit)
+        try:
+            store, _ledger = selfdev_for(uid)
+            out["episodes"] = store.stats()
+        except Exception as exc:  # noqa: BLE001
+            out["episodes"] = {"status": "error", "message": str(exc)}
+        try:
+            all_skills = workspace.skill_list(include_inactive=True)
+            by_state: Dict[str, int] = {}
+            for s in all_skills:
+                st = str(s.get("status") or "active")
+                by_state[st] = by_state.get(st, 0) + 1
+            out["skills"] = {"total": len(all_skills), "by_status": by_state}
+        except Exception:  # noqa: BLE001
+            out["skills"] = {}
+        return out
 
     @mcp.tool()
     @audit("triplex_consolidate", lambda k: "")
@@ -996,6 +1118,12 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         thought = result.get("thought") or {}
         store, _ledger = selfdev_for(uid)
         fact_ids = [str(x.get("fact_id") or "") for x in (result.get("facts") or []) if x.get("fact_id")][:20]
+        # Похожие прошлые задачи — до записи текущего эпизода, чтобы не найти себя.
+        similar_episodes = []
+        try:
+            similar_episodes = store.search(f"{query}\n{goal}", limit=3)
+        except Exception:  # noqa: BLE001
+            similar_episodes = []
         ep = Episode(
             uid=uid, chat_id="mcp", task_id="",
             task=((goal or query)[:500]),
@@ -1028,6 +1156,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "conflicts": thought.get("conflicts") or [],
             "alternatives": thought.get("alternatives") or [],
             "skills_hint": skills_hint,
+            "similar_episodes": similar_episodes,
             "recall": result,
         }
 

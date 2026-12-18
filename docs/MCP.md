@@ -131,14 +131,14 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 48 инструментов:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 50 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (48)
+## Инструменты (50)
 
 У каждого инструмента есть MCP-аннотации `readOnlyHint`, `destructiveHint`, `openWorldHint`.
 Клиентам стоит считать `readOnlyHint=false` действием, `destructiveHint=true` действием, которое
@@ -154,11 +154,12 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | Инструмент | Что делает |
 |---|---|
 | `triplex_ingest` | сохранить текст как документ и извлечь факты; возвращает `doc_id` |
-| `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context`; `memory=personal|global` |
+| `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context`; `memory=personal|global`; `min_fact_confidence=0.35` (0 — без фильтра) и `suppress_near_duplicates=true` убирают шум и парафразы |
+| `triplex_brief` | компактный пакет контекста под задачу за один вызов: факты без дублей, конфликты, пробелы, похожие прошлые эпизоды, навыки, `next_steps`; бюджет `budget_chars` (800–16000) |
 | `triplex_associations` | соседние факты сущностей фокуса: `fact_ids`, `limit`; возвращает `fact_id`, `text`, `weight` — контекст для голоса, а не доказательство |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
-| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id/episode_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint` |
+| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id/episode_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint`, `similar_episodes` (похожие прошлые задачи с исходом) |
 | `triplex_task_end` | завершить задачу: `task_id/episode_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; feedback + assert/supersede/retract + check; пишет эпизод/сигнал, применяет сигнал к навыкам и запускает цикл S-слоя; самооценка модели не продвигает навыки; I1 `doc_id+span` обязателен |
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
@@ -174,6 +175,7 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `triplex_link` | привязать написание к существующей сущности |
 | `triplex_define_relation` | онтология: синонимы, функциональность, срок затухания |
 | `triplex_stats` | счётчики |
+| `triplex_health` | диагностика качества памяти: дубли, отношения-предложения, низкая уверенность, хабы, эпизоды и навыки; ничего не меняет |
 | `triplex_check` | проверка инвариантов журнала |
 | `triplex_consolidate` | «Сон», сухой прогон: без обучения; `memory=personal|global` |
 | `triplex_distill` | явная дистилляция выбранных фактов в `memory=global`; `dry_run=true` по умолчанию; исходные документы не публикуются |
