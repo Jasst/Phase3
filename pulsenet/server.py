@@ -1197,7 +1197,8 @@ def _selfdev_signal(h, b, _q):
     uid = h.storage_uid() if hasattr(h, "storage_uid") else ""
     h.send_json(handler(uid, episode_id=str(b.get("episode_id") or ""),
                         skill=str(b.get("skill") or ""), ok=bool(b.get("ok", True)),
-                        source=str(b.get("source") or "user"), note=str(b.get("note") or "")))
+                        source=str(b.get("source") or "user"), note=str(b.get("note") or ""),
+                        partial=bool(b.get("partial", False))))
 
 
 def _selfdev_promote(h, b, _q):

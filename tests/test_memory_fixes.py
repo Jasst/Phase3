@@ -64,6 +64,33 @@ def test_direct_assert_links_existing_entity(mem):
     assert fact.s == ingest_fact.s
 
 
+def test_supersede_links_existing_entities_and_rejects_bad_input(mem):
+    old_doc_id = mem.ingest(TEXT, recorded_at=T0)["doc_id"]
+    old = next(f for f in mem.journal.query() if f.r == "живёт_в")
+    new_doc = mem.docs.add("Нел живёт в Париже.")
+    source = {"doc_id": new_doc.doc_id, "span": [0, len(new_doc.text)]}
+
+    bad_noise = mem.supersede(old.fact_id, "ты", "живёт_в", "Париже",
+                              valid_from=T1, source=source)
+    assert bad_noise["status"] == "rejected_noise"
+    bad_gate = mem.supersede(old.fact_id, "Нел", "живёт когда есть доступ", "Париже",
+                             valid_from=T1, source=source)
+    assert bad_gate["status"] == "rejected_gate"
+    assert old.fact_id in [f.fact_id for f in mem.journal.query()]
+
+    out = mem.supersede(old.fact_id, "Нел", "живёт_в", "Париж",
+                        valid_from=T1, source=source)
+    assert out["status"] == "ok" and out["supersedes"] == old.fact_id
+    new_fact = mem.journal.facts[out["fact_id"]]
+    assert new_fact.s == old.s                       # тот же узел «Нел», не дубль типа other
+    assert [e["canonical"] for e in mem.entities.values()].count("Нел") == 1
+    assert new_fact.supersedes == old.fact_id
+    assert mem.journal.check_invariants() == []
+    live = mem.journal.query(r="живёт_в")
+    assert [f.fact_id for f in live] == [new_fact.fact_id]
+    assert "Париж" in mem.fact_text(new_fact.fact_id)
+
+
 def test_direct_assert_normalizes_relation(mem):
     src = _source(mem)
     mem.define_relation("любит", aliases=["нравится"])

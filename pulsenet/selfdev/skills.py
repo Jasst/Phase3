@@ -116,8 +116,12 @@ class SkillRecord:
     failure: float = 0.0          # взвешенные провалы
     strong_success: float = 0.0   # только user/tests
     streak_fail: int = 0
-    uses: int = 0                 # сколько раз навык подгружали
+    uses: int = 0                 # сколько раз навык подгружали/вызывали
+    applies: int = 0              # сколько раз навык отмечен реально применённым в задаче
     last_used: str = ""
+    last_signal: str = ""
+    last_source: str = ""
+    signal_log: List[dict] = field(default_factory=list)  # последние сигналы: ts, source, ok, note, episode_id
     eval_margin: Optional[float] = None
     eval_source: str = ""
     eval_runs: int = 0
@@ -233,36 +237,55 @@ class SkillLedger:
             self._save(skills)
         return {"status": "candidate", "name": name}
 
-    def record_use(self, name: str) -> dict:
+    def record_use(self, name: str, applied: bool = False, count_use: bool = True) -> dict:
         with self._lock:
             skills = self._load()
             rec = skills.get(name)
             if rec is None:
                 return {"status": "unknown", "name": name}
-            rec.uses += 1
-            rec.last_used = _now()
-            skills[name] = rec
-            self._save(skills)
-        return {"status": "ok", "name": name, "uses": rec.uses}
+            if count_use:
+                rec.uses += 1
+            if applied:
+                rec.applies += 1
+            if count_use or applied:
+                rec.last_used = _now()
+                skills[name] = rec
+                self._save(skills)
+        return {"status": "ok", "name": name, "uses": rec.uses, "applies": rec.applies}
 
     # ---------- сигналы ----------
 
-    def signal(self, name: str, ok: bool, source: str = "user", note: str = "") -> dict:
-        """Подтверждение применения. Самооценка модели не учитывается."""
+    def signal(self, name: str, ok: bool, source: str = "user", note: str = "",
+               episode_id: str = "", partial: bool = False) -> dict:
+        """Подтверждение применения. Самооценка модели не учитывается.
+
+        episode_id включает идемпотентность: один и тот же навык в одном эпизоде
+        от одного источника не может повторно раздувать счётчики. partial — успех
+        с половинным весом (не strong_success): частичный исход не равен полному.
+        """
         weight = float(SOURCE_WEIGHT.get(source, 0.0))
         if weight <= 0:
             return {"status": "ignored_self_signal", "name": name,
                     "reason": "модель не может подтверждать собственный навык"}
+        episode_id = str(episode_id or "").strip()
         with self._lock:
             skills = self._load()
             rec = skills.get(name)
             if rec is None:
                 return {"status": "unknown", "name": name}
+            if episode_id and any(
+                    isinstance(row, dict) and row.get("episode_id") == episode_id
+                    and row.get("source") == source for row in rec.signal_log):
+                return {"status": "duplicate_signal", "name": name,
+                        "episode_id": episode_id, "source": source}
             rec.runs += 1
             rec.updated = _now()
+            rec.last_signal = rec.updated
+            rec.last_source = source
             if ok:
-                rec.success += weight
-                if source in ("user", "tests"):
+                earned = weight * (0.5 if partial else 1.0)
+                rec.success += earned
+                if source in ("user", "tests") and not partial:
                     rec.strong_success += weight
                 rec.streak_fail = 0
             else:
@@ -271,10 +294,31 @@ class SkillLedger:
             rec.reason = str(note)[:300] if not ok else ""
             if not ok and str(note).strip():
                 rec.lessons = list(dict.fromkeys(rec.lessons + [str(note).strip()[:200]]))[-10:]
+            row = {"ts": rec.updated, "source": source, "ok": bool(ok),
+                   "partial": bool(partial and ok), "note": str(note)[:200]}
+            if episode_id:
+                row["episode_id"] = episode_id
+            rec.signal_log = (rec.signal_log + [row])[-20:]
             skills[name] = rec
             self._save(skills)
         return {"status": "recorded", "name": name, "runs": rec.runs,
-                "success_rate": _rate(rec), "streak_fail": rec.streak_fail}
+                "success_rate": _rate(rec), "streak_fail": rec.streak_fail,
+                "partial": bool(partial and ok)}
+
+    def detail(self, name: str) -> dict:
+        """Подробная карточка навыка: запись, ворота, активные версии и сигналы."""
+        rec = self._load().get(name)
+        if rec is None:
+            return {"status": "unknown", "name": name}
+        out = rec.as_dict()
+        out["status"] = "ok"
+        out["gates"] = self.gates(rec)
+        if rec.pending:
+            view = self._pending_view(rec)
+            out["pending_gates"] = self.gates(view)
+            out["pending"] = {k: v for k, v in rec.pending.items() if k != "body"}
+            out["pending"]["body_preview"] = str(rec.pending.get("body") or "")[:500]
+        return out
 
     # ---------- ворота ----------
 
@@ -551,6 +595,8 @@ class SkillLedger:
             "total": len(items),
             "states": {s: sum(1 for r in items.values() if r.state == s) for s in SKILL_STATES},
             "active": [{"name": r.name, "version": r.version, "uses": r.uses,
+                        "applies": r.applies, "last_used": r.last_used,
+                        "last_signal": r.last_signal, "last_source": r.last_source,
                         "success_rate": _rate(r), "eval": r.eval_margin,
                         "pending_revision": bool(r.pending), "lessons": len(r.lessons),
                         "pending": ({"created": r.pending.get("created", ""),
@@ -559,6 +605,8 @@ class SkillLedger:
                                     if r.pending else None)}
                        for r in items.values() if r.state == "active"],
             "candidates": [{"name": r.name, "runs": r.runs, "strong": r.strong_success,
+                            "uses": r.uses, "applies": r.applies,
+                            "last_signal": r.last_signal, "last_source": r.last_source,
                             "success_rate": _rate(r), "gates": self.gates(r)}
                            for r in items.values() if r.state == "candidate"],
         }

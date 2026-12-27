@@ -41,6 +41,8 @@ EasyDiffusion, иначе `web_search` уходит на DuckDuckGo, а `image_g
 | `MCP_ALLOWED_HOSTS` | принимаемые значения заголовка Host; для домена через nginx добавьте его сюда |
 | `MCP_ALLOWED_ORIGINS` | принимаемые значения заголовка Origin, если клиент его шлёт |
 | `MCP_MEMORY_SCOPE` | `per_user` — личная память на каждого `user_id` + отдельная глобальная; `shared` — legacy-режим одной глобальной памяти для всех (`per_user`) |
+| `MCP_TOOL_PROFILE` | профиль инструментов по умолчанию: `all` / `core` / `agent` / `maintainer` / `admin` (`all`) |
+| `MCP_USER_TOOL_PROFILES` | переопределение профиля по пользователю: `alice=core,bob=agent` |
 | `MCP_TOKEN_SECRET` | секрет шифрования токенов; без него сервер создаёт `mcp_token.key` рядом с данными |
 | `CODE_ACCESS_USERS` | кто читает код; пусто — никому |
 | `CODE_ROOTS` | корни для чтения кода в виде `имя=путь`, несколько через `;` |
@@ -131,14 +133,21 @@ project-local (`opencode.json(c)` / `.opencode/opencode.json(c)`). В этом �
 Заголовок `Authorization` не сбрасывается. Домен добавьте в `MCP_ALLOWED_HOSTS`, при необходимости
 Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксируется отдельно.
 
-**Проверка.** Вызов `tools/list` с токеном должен вернуть 50 инструментов:
+**Проверка.** Вызов `tools/list` с токеном должен вернуть 59 инструментов:
 
     curl -s -X POST http://127.0.0.1:8010/mcp \
       -H "Authorization: Bearer <токен>" -H "Content-Type: application/json" \
       -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
-## Инструменты (50)
+## Инструменты (59)
+
+При `initialize` сервер отдаёт `instructions` — короткий контракт работы: brief перед задачей, проверка
+факта по первоисточнику, внешняя проверка, запись только подтверждённого, замыкание задачи через
+`triplex_task_begin`/`triplex_task_end`. Кроме инструментов доступны MCP resources (`pulsenet://profile`,
+`pulsenet://identity`, `pulsenet://skills`, `pulsenet://state`) — чтение состояния без вызова инструмента —
+и prompts `pulsenet_start_task`, `pulsenet_verify_claim`, `pulsenet_save_decision` — готовые шаблоны
+рабочих циклов. `pulsenet_guide(topic="context")` показывает их и инструкцию.
 
 У каждого инструмента есть MCP-аннотации `readOnlyHint`, `destructiveHint`, `openWorldHint`.
 Клиентам стоит считать `readOnlyHint=false` действием, `destructiveHint=true` действием, которое
@@ -149,28 +158,36 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 инструмент вернул `status=ok`. Не повторяйте тот же вызов без нового аргумента. Аргументы
 проверяются по схеме; клиентам PulseNet ошибка возвращается короткой подсказкой, что исправить.
 
+**Профили инструментов.** `MCP_TOOL_PROFILE=core|agent|maintainer|all|admin` (по умолчанию `all`)
+сужает `tools/list` и отклоняет вызовы инструментов вне профиля; `MCP_USER_TOOL_PROFILES=user=profile,...`
+задаёт исключения по `user_id`. `core` — чтение и внешние запросы, `agent` — плюс запись в память
+и задачи, `maintainer` — плюс навыки/selfdev, `all` — полный каталог для обратной совместимости.
+Текущий профиль виден в `whoami` (`tool_profile`, `tools_count`).
+
 **Память (`triplex_*`)**
 
 | Инструмент | Что делает |
 |---|---|
 | `triplex_ingest` | сохранить текст как документ и извлечь факты; возвращает `doc_id` |
+| `triplex_remember` | сохранить текст и сразу записать факты за один вызов: `facts=[{s, r, o, quote?|span?, confidence?, functional?}]`; `span` ищется по цитате; результат содержит `doc_id`, `asserted`, `asserted_ok` |
 | `triplex_search` | гибридный поиск; возвращает факты, фрагменты и готовый `context`; `memory=personal|global`; `min_fact_confidence=0.35` (0 — без фильтра) и `suppress_near_duplicates=true` убирают шум и парафразы |
-| `triplex_brief` | компактный пакет контекста под задачу за один вызов: факты без дублей, конфликты, пробелы, похожие прошлые эпизоды, навыки, `next_steps`; бюджет `budget_chars` (800–16000) |
+| `triplex_brief` | компактный пакет контекста под задачу за один вызов: общее ядро, личная идентичность, факты без дублей, конфликты, пробелы, похожие прошлые эпизоды, навыки, `next_steps`; бюджет `budget_chars` (800–16000) соблюдается по секциям: строки не режутся посередине, `budget.sections`/`budget.omitted` показывают, что вошло и что вытеснено |
+| `triplex_evidence` | проверить факт по первоисточнику: `fact_id`, `memory=personal\|global`, `context_chars`; возвращает факт, точную цитату по `span`, `span_valid`, выдержку вокруг цитаты, документ и `trust` (`tier`: роль источника, агент; I1 подтверждает цитату, не истинность) |
+| `triplex_read_document` | прочитать сохранённый документ по `doc_id` с пагинацией: `start`, `max_chars`; возвращает текст, `next_offset`, `truncated`, роль/автора документа и `trust` |
 | `triplex_associations` | соседние факты сущностей фокуса: `fact_ids`, `limit`; возвращает `fact_id`, `text`, `weight` — контекст для голоса, а не доказательство |
 | `triplex_think` | пустить импульс по графу; возвращает `path`, `paths`, `alternatives`, `open_questions`, `streams`/`stream_steps` (диагностика потоков), `thought_id`; есть `parent_thought_id` |
 | `triplex_feedback` | подкрепить/ослабить путь: `fact_ids` из `thought.path`, `valence`, `thought_id`; или `verdicts=[{fact_id, valence, reason}]` + `outcome` |
-| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`; возвращает `task_id/episode_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint`, `similar_episodes` (похожие прошлые задачи с исходом) |
-| `triplex_task_end` | завершить задачу: `task_id/episode_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; feedback + assert/supersede/retract + check; пишет эпизод/сигнал, применяет сигнал к навыкам и запускает цикл S-слоя; самооценка модели не продвигает навыки; I1 `doc_id+span` обязателен |
+| `triplex_task_begin` | начать задачу: `query`, `goal`, `k`, `as_of`, `include_archived`, `remember_thought`, `compact=true`; возвращает `task_id/episode_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint`, `similar_episodes`; при `compact=true` вместо повторного полного `recall` — `recall_summary` (`compact=false` возвращает прежний `recall`, включая `context_sections` для brief) |
+| `triplex_task_end` | завершить задачу: `task_id/episode_id`, `thought_id`, `outcome=success|partial|failed`, `signal=user|test|eval|tool_result|document|model`, `verified`, `facts`, `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; feedback + assert/supersede/retract + check; пишет эпизод/сигнал, начисляет сигнал навыкам только при внешнем `signal` и `verified=true` (`partial` — половинный вес без `strong_success`, повтор по тому же `episode_id` не дублируется), запускает цикл S-слоя; самооценка модели не продвигает навыки; для `facts`/`supersede` нужен `doc_id` + `span` или дословная `quote` (общий `doc_id` можно передать полем верхнего уровня), I1 обязателен |
 | `triplex_thoughts` | история мыслей: `limit`, фильтр `goal`; мысли переживают перезапуск |
 | `triplex_reflect` | разбор мысли по `thought_id`: все пути, альтернативы, открытые вопросы, обратная связь |
-| `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; `note_write`/`skill_write` в этом MCP не выставлены |
-| `triplex_speak` | голос графа: `query`, `goal`, `model`, `limit`, `include_impulses`, `min_confirmed` (сколько импульсов с ≥2 подтверждениями требовать); мысль + импульсы → `text` со ссылками на `fact_id`, структура `narrative`, `evidence`, `readiness`. Цитаты проверяются по пакету; при нехватке данных — `status=insufficient`, при отказе LLM — `template`. Ничего не публикует: показ и TTS решает клиент |
-| `triplex_query` | действующие факты на момент `as_of`; `memory=personal|global` |
+| `triplex_impulses` | автономные мысли: дистиллят принятых импульсов в кандидаты `note`/`skill_candidate` с источником; сервер ничего не публикует сам; навык создаётся через `skill_write`, `note_write` в этом MCP не выставлен |
+| `triplex_query` | действующие факты на момент `as_of`; `s`/`o` — имя, алиас или `entity_id`, `r` — отношение; `memory=personal|global`, `limit=200` (1–2000); в ответе `count` (всего найдено), `returned`, `truncated`, у фактов `text`, читаемые `s`/`o` и id узлов `s_id`/`o_id` |
 | `triplex_facts` | список действующих фактов с полем `agent` (кто записал); `memory=personal|global` |
 | `triplex_graph` | узлы и связи памяти (карта); при живом следе мысли — `path`, `paths`, `alternatives`, `subgoals`, `open_fact_ids`, `conflicts` |
-| `triplex_assert` | записать факт; нужны `doc_id` и `span=[start,end]` из `triplex_ingest` |
-| `triplex_supersede` | заменить факт новым; обязательны `valid_from`, `doc_id`, `span` |
-| `triplex_retract` | отозвать (запись остаётся) |
+| `triplex_assert` | записать факт; нужны `s`, `r`, `o`, `doc_id` существующего документа из `triplex_ingest` и `span=[start,end]` в границах его текста (или дословная `quote`); можно пакет `facts=[{s, r, o, doc_id, span?|quote?, confidence?, functional?}]` |
+| `triplex_supersede` | заменить факт новым; `old_fact_id`, `s`, `r`, `o`, `valid_from`, `doc_id`, `span` (или `quote` / пакет `facts`); старый закрывается на `valid_from` |
+| `triplex_retract` | отозвать факт (`fact_id`) или пакет `fact_ids`; запись остаётся в журнале |
 | `triplex_confirm` | подтвердить или опровергнуть уже записанный факт (`fact_id`, `yes`) |
 | `triplex_link` | привязать написание к существующей сущности |
 | `triplex_define_relation` | онтология: синонимы, функциональность, срок затухания |
@@ -187,10 +204,13 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 
 | Инструмент | Что делает |
 |---|---|
-| `skill_list(state, limit)` | список навыков (`active`/`candidate`/`deprecated`) |
-| `skill_read(name, task_id="")` | прочитать навык; при `task_id` отмечает использование в эпизоде/реестре |
-| `skill_write(name, description, body)` | создать/обновить навык в workspace (процедура), регистрирует кандидата без автопродвижения |
-| `skill_signal(name, ok, source, note, episode_id="")` | внешний сигнал по навыку; `model/self` не продвигает |
+| `skill_list(state, limit)` | список навыков (`active`/`candidate`/`deprecated`); сводка показывает `uses` (чтение/вызовы) и `applies` (отмеченное применение) отдельно |
+| `skill_read(name, task_id="", applied=true)` | прочитать навык; при `task_id` отмечает использование; `applied=false` — только чтение, навык не попадёт в `skills_used` эпизода |
+| `skill_detail(name)` | подробная карточка навыка: счётчики, ворота (`gates`), `pending` и его ворота, последние сигналы, сверка файла workspace с реестром |
+| `skill_write(name, description, body)` | создать/обновить навык в workspace (процедура), регистрирует кандидата без автопродвижения; для активного навыка предупреждает и советует `skill_revise` |
+| `skill_revise(name, body, description="", reason="")` | предложить новую версию активного навыка через `pending`: текущая версия работает, пока новая не пройдёт ворота на применениях после пересмотра |
+| `skill_rollback(name, version=-1)` | откатить файл навыка из `.history` (`-1` предыдущая, `-2` перед ней, `0` самая старая) и синхронизировать реестр |
+| `skill_signal(name, ok, source, note="", episode_id="", partial=false)` | внешний сигнал по навыку; `model/self` не продвигает; `partial=true` даёт половинный вес и не `strong_success`; повтор с тем же `episode_id` и `source` возвращает `duplicate_signal` и не раздувает счётчики |
 | `selfdev_episodes(limit)` | последние эпизоды + статистика (Brier, self-reinforcement, исходы) + сводка навыков |
 | `selfdev_cycle(min_count, limit)` | явный виток: импульсы -> observe/promote/revise/demote по воротам |
 
@@ -213,8 +233,17 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 | `core_get` | общее ядро (читают все) |
 | `core_propose`, `core_commit` | изменить ядро — только администраторы (`MCP_ADMIN_USERS`) |
 
-**Интернет:** `web_search` (`query` **или** `queries`, до 4 запросов, `max_results` 1–10), `web_fetch`
-(только публичные http(s) без редиректов; защита от SSRF). Результаты кэшируются на `WEB_CACHE_TTL` секунд.
+**Интернет:**
+
+| Инструмент | Что делает |
+|---|---|
+| `web_search` | `query` **или** `queries` (до 4), `max_results` 1–10; `freshness=day\|week\|month\|year`, `language` (пусто — `SEARCH_LANGUAGE`, `ru`), `site=[домены]`, `exclude_domains`, `safesearch=true`, `snippet_chars`; возвращает `sources`, `results` по запросам, `backend(s)`, `errors` |
+| `web_read` | поиск + чтение верхних страниц: `query`, `max_sources` 1–5, `max_chars` 500–20000, `freshness`/`language`/`site`/`exclude_domains`/`safesearch`; возвращает `sources` и `pages` с `status`/`text`/`error` |
+| `web_fetch` | `url` (только публичные http(s)); `max_chars` 200–200000, `start` (смещение), `format=text\|markdown\|links`, `include_links`; возвращает `title`, основной текст, `links`, `chars_total`, `truncated`, `next_offset`, `redirects` |
+
+Редиректы `web_fetch` проверяются на SSRF на каждом хопе (до 5), поддерживается `charset` из
+заголовка/`meta`/детектора, HTML-страницы очищаются от навигации и подвала с приоритетом
+`main`/`article`. Результаты кэшируются на `WEB_CACHE_TTL` секунд.
 
 **Изображения:** `image_generate` — параметры: `prompt`, `seed`, `steps` (1–60), `width`/`height`
 (64–1536, кратно 8), `cfg_scale` (1–30), `sampler`, `negative_prompt`, `backends`, `return_image`.
@@ -223,16 +252,19 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
 с метаданными (`status`, `backend`, `file_path`, `url`, `seed`, `attempts`). Если
 `return_image: false` или файл больше `IMAGE_INLINE_MAX_BYTES` — только JSON.
 
-**Код:** два инструмента вместо трёх старых (`code_list`, `code_read`, `code_search` удалены).
+**Код:** пять инструментов вместо трёх старых (`code_list`, `code_read`, `code_search` удалены).
 
 | Инструмент | Что делает |
 |---|---|
-| `code_glob(pattern, content, start, end, symbol, outline, context, limit)` | glob по `CODE_ROOTS`; возвращает `base`, `abs_path`, SHA-256, outline и при необходимости пронумерованный фрагмент или определение функции/класса по `symbol` (вместе с декораторами). Префикс именем корня (`phase3/...`) сужает поиск; абсолютный путь из ответа принимается обратно. По умолчанию до 20 файлов, фрагмент до 300 строк. |
-| `code_audit(pattern, glob, regex, context, symbols_only, limit, files_limit, hashes)` | проверяемый поиск: полные пути, строки до/после, счётчики `files_scanned/files_truncated/hits/truncated`, SHA-256 файлов с совпадениями. `symbols_only=true` ищет по именам определений из AST/regex-разметки. |
+| `code_glob(pattern, content, start, end, symbol, outline, context, limit, exclude, sort, all_matches, outline_depth)` | glob по `CODE_ROOTS`; возвращает `base`, `abs_path`, SHA-256, outline и при необходимости пронумерованный фрагмент или определение функции/класса по `symbol` (вместе с декораторами). `all_matches=true` отдаёт все определения, `outline_depth` ограничивает qualname; `sort=path\|mtime\|size`, `exclude` исключает файлы/каталоги. Префикс именем корня (`phase3/...`) сужает поиск; абсолютный путь из ответа принимается обратно. |
+| `code_audit(pattern, glob, regex, context, symbols_only, limit, files_limit, hashes, case_sensitive, whole_word, fixed_string, max_hits_per_file, count_only)` | проверяемый поиск: полные пути, строки до/после, счётчики `files_scanned/files_truncated/hits/truncated`, SHA-256 файлов с совпадениями. `symbols_only=true` ищет по именам определений из AST/regex-разметки; `whole_word`, `case_sensitive`, `fixed_string`, `max_hits_per_file`, `count_only` уточняют поиск. |
+| `code_tree(path, depth, limit)` | дерево каталогов внутри `CODE_ROOTS` (`dir`/`file`, размер, признак текстового файла); закрытые каталоги скрыты, усечение видно в `audit`. |
+| `code_references(symbol, glob, context, limit, files_limit)` | где символ упоминается/вызывается: whole-word поиск с учётом регистра. |
+| `code_git(action, path, limit, ref, staged, start, end)` | read-only git внутри `CODE_ROOTS`: `action=log\|diff\|blame`, без shell; `ref` не может начинаться с `-`, корень репозитория проверяется на принадлежность `CODE_ROOTS`. |
 
-Оба доступны только для `CODE_ACCESS_USERS`, только внутри `CODE_ROOTS`; `.env` и секреты запрещены.
+Доступ только для `CODE_ACCESS_USERS`, только внутри `CODE_ROOTS`; `.env` и секреты запрещены.
 `whoami` дополнительно возвращает `code_root_paths` — соответствие имени корня абсолютному пути.
-`pulsenet_guide` содержит готовый `code_workflow`: `whoami → code_audit(symbols_only) → code_glob(symbol)`.
+`pulsenet_guide` содержит готовый `code_workflow`: `whoami → code_tree → code_audit(symbols_only) / code_references → code_glob(symbol)`; `code_git` — история и авторство строк.
 
 Граница чтения (v2.1.0):
 
@@ -248,8 +280,9 @@ Origin — в `MCP_ALLOWED_ORIGINS`. Раздача `/images/` проксиру�
   совпало до применения `limit`; `code_audit` ставит `truncated=true` только когда есть хиты
   сверх `limit`.
 
-**Служебные:** `activity_recent(limit)` (журнал действий), `pulsenet_guide` (описание сервера и порядок работы;
-вызывайте первым, если не уверены), `whoami`.
+**Служебные:** `activity_recent(limit)` (журнал действий), `pulsenet_guide(topic="")` (описание сервера
+и порядок работы; `topic=tools|web|code|memory|task|workflow|state|profile` возвращает только раздел),
+`whoami` (права, профиль инструментов, `code_root_paths`, число доступных инструментов).
 
 ## Ошибки
 

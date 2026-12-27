@@ -35,7 +35,8 @@ def server():
         if srv.started:
             break
         time.sleep(0.05)
-    yield {"url": f"http://127.0.0.1:{port}/mcp", "alice": alice, "bob": bob}
+    yield {"url": f"http://127.0.0.1:{port}/mcp", "alice": alice, "bob": bob,
+           "tokens": app.state.tokens}
     srv.should_exit = True
 
 
@@ -90,6 +91,10 @@ def test_tools_have_safety_annotations(server):
     assert annotations["web_fetch"].openWorldHint is True
     assert annotations["image_generate"].openWorldHint is True
     assert annotations["image_generate"].readOnlyHint is False
+    assert annotations["triplex_evidence"].readOnlyHint is True
+    assert annotations["triplex_read_document"].readOnlyHint is True
+    assert annotations["triplex_evidence"].openWorldHint is False
+    assert annotations["triplex_read_document"].openWorldHint is False
 
 
 def test_guide_describes_server_and_state(server):
@@ -210,3 +215,196 @@ def test_link_and_facts_tools(server):
     res = _call(server["url"], server["alice"], "triplex_link",
                 {"entity_id": "несуществующая", "alias": "X"})
     assert res["status"] == "error"
+
+
+def test_assert_source_checks_and_query_resolves_labels(server):
+    text = "Мария Соколова тестирует сервис через FastAPI."
+    doc = _call(server["url"], server["alice"], "triplex_ingest", {"text": text})
+    doc_id = doc["doc_id"]
+
+    bad_doc = _call(server["url"], server["alice"], "triplex_assert", {
+        "s": "Мария Соколова", "r": "тестирует_через", "o": "FastAPI",
+        "doc_id": "d:missing", "span": [0, 4]})
+    assert bad_doc["status"] == "error"
+    bad_span = _call(server["url"], server["alice"], "triplex_assert", {
+        "s": "Мария Соколова", "r": "тестирует_через", "o": "FastAPI",
+        "doc_id": doc_id, "span": [0, 9999]})
+    assert bad_span["status"] == "error"
+
+    ok = _call(server["url"], server["alice"], "triplex_assert", {
+        "s": "Мария Соколова", "r": "тестирует_через", "o": "FastAPI",
+        "doc_id": doc_id, "quote": text})
+    assert ok["status"] == "ok"
+
+    q = _call(server["url"], server["alice"], "triplex_query", {
+        "s": "Мария Соколова", "o": "FastAPI"})
+    assert q["count"] == 1 and q["returned"] == 1 and q["truncated"] is False
+    f = q["facts"][0]
+    assert f["s"] == "Мария Соколова" and f["o"] == "FastAPI"
+    assert f["s_id"].startswith("e:") and f["o_id"].startswith("e:")
+    assert "Мария Соколова" in f["text"] and "FastAPI" in f["text"]
+    assert f["fact_id"] == ok["fact_id"]
+
+    by_id = _call(server["url"], server["alice"], "triplex_query", {
+        "s": f["s_id"], "r": "тестирует_через"})
+    assert by_id["count"] == 1 and by_id["facts"][0]["fact_id"] == f["fact_id"]
+
+    defined = _call(server["url"], server["alice"], "triplex_define_relation", {
+        "canonical": "тестирует_через", "aliases": ["проверяет_через"]})
+    assert defined.get("status", "ok") != "error"
+    by_alias = _call(server["url"], server["alice"], "triplex_query", {
+        "r": "проверяет_через", "o": "FastAPI"})
+    assert by_alias["count"] == 1 and by_alias["facts"][0]["fact_id"] == f["fact_id"]
+
+    d1 = _call(server["url"], server["alice"], "triplex_ingest",
+               {"text": "Олег Смирнов работает в Северном офисе.",
+                "recorded_at": "2026-01-01T00:00:00+00:00"})
+    old = _call(server["url"], server["alice"], "triplex_assert", {
+        "s": "Олег Смирнов", "r": "работает_в", "o": "Северный офис",
+        "doc_id": d1["doc_id"], "quote": "Олег Смирнов работает в Северном офисе"})
+    assert old["status"] == "ok"
+    d2 = _call(server["url"], server["alice"], "triplex_ingest",
+               {"text": "Олег Смирнов перешёл в Южный офис.",
+                "recorded_at": "2026-01-02T00:00:00+00:00"})
+    sup = _call(server["url"], server["alice"], "triplex_supersede", {
+        "old_fact_id": old["fact_id"], "s": "Олег Смирнов", "r": "работает_в",
+        "o": "Южный офис", "valid_from": "2026-01-03T00:00:00+00:00",
+        "doc_id": d2["doc_id"], "quote": "Олег Смирнов перешёл в Южный офис"})
+    assert sup["status"] == "ok" and sup["supersedes"] == old["fact_id"]
+    current = _call(server["url"], server["alice"], "triplex_query", {
+        "s": "Олег Смирнов", "r": "работает_в"})
+    assert current["count"] == 1 and current["facts"][0]["o"] == "Южный офис"
+    gone = _call(server["url"], server["alice"], "triplex_query", {
+        "s": "Олег Смирнов", "o": "Северный офис"})
+    assert gone["count"] == 0
+
+
+def test_instructions_resources_and_prompts(server):
+    """Клиент получает контракт в initialize, состояние — через resources, шаблоны — через prompts."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    token = server["tokens"].issue("erin")
+
+    async def collect():
+        async with streamablehttp_client(server["url"],
+                                         headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+            async with ClientSession(r, w) as sess:
+                init = await sess.initialize()
+                resources = await sess.list_resources()
+                prompts = await sess.list_prompts()
+                profile = await sess.read_resource("pulsenet://profile")
+                identity = await sess.read_resource("pulsenet://identity")
+                skills = await sess.read_resource("pulsenet://skills")
+                state = await sess.read_resource("pulsenet://state")
+                prompt = await sess.get_prompt("pulsenet_start_task",
+                                               {"task": "Проверить X", "goal": "Критерий Y"})
+                return init, resources, prompts, profile, identity, skills, state, prompt
+
+    init, resources, prompts, profile, identity, skills, state, prompt = asyncio.run(collect())
+    assert init.instructions and "triplex_brief" in init.instructions
+    assert "triplex_evidence" in init.instructions and "triplex_read_document" in init.instructions
+
+    uris = {str(r.uri) for r in resources.resources}
+    assert {"pulsenet://profile", "pulsenet://identity",
+            "pulsenet://skills", "pulsenet://state"} <= uris
+    names = {p.name for p in prompts.prompts}
+    assert {"pulsenet_start_task", "pulsenet_verify_claim",
+            "pulsenet_save_decision"} <= names
+
+    prof = json.loads(profile.contents[0].text)
+    assert prof["status"] == "ok" and prof["user"] == "erin"
+    assert prof["tools_count"] == 59 and "agent" in prof["profiles"]
+    ident = json.loads(identity.contents[0].text)
+    assert ident["status"] == "ok" and ident["user"] == "erin"
+    sk = json.loads(skills.contents[0].text)
+    assert sk["status"] == "ok" and isinstance(sk["skills"], list)
+    st = json.loads(state.contents[0].text)
+    assert st["status"] == "ok" and st["user"] == "erin" and "state" in st
+
+    assert prompt.messages
+    text = prompt.messages[0].content.text
+    assert "Проверить X" in text and "Критерий Y" in text and "triplex_task_end" in text
+
+
+def test_evidence_and_document_reading(server):
+    """triplex_evidence показывает цитату, span и trust; read_document читает первоисточник по частям."""
+    token = server["tokens"].issue("frank")
+    unit = "Проект использует Python 3.12 для сервисов. "
+    text = unit * 4
+    doc = _call(server["url"], token, "triplex_ingest", {"text": text})
+    ok = _call(server["url"], token, "triplex_assert", {
+        "s": "Проект", "r": "использует", "o": "Python 3.12",
+        "doc_id": doc["doc_id"], "quote": "Python 3.12"})
+    assert ok["status"] == "ok"
+    fid = ok["fact_id"]
+
+    ev = _call(server["url"], token, "triplex_evidence",
+               {"fact_id": fid, "context_chars": 20})
+    assert ev["status"] == "ok" and ev["fact_id"] == fid
+    assert ev["fact"]["active"] is True and ev["fact"]["text"].startswith("Проект")
+    assert ev["evidence"]["verified"] is True and ev["evidence"]["span_valid"] is True
+    assert ev["evidence"]["quote"] == "Python 3.12"
+    assert ev["document"]["doc_id"] == doc["doc_id"]
+    assert ev["trust"]["tier"] == "user_reported"
+    assert ev["trust"]["role"] == "user" and ev["trust"]["note"]
+
+    first = _call(server["url"], token, "triplex_read_document",
+                  {"doc_id": doc["doc_id"], "start": 0, "max_chars": 100})
+    assert first["status"] == "ok" and first["chars_total"] == len(text)
+    assert first["truncated"] is True and first["next_offset"] == 100
+    assert first["text"] == text[:100] and first["trust"]["tier"] == "user_reported"
+    rest = _call(server["url"], token, "triplex_read_document",
+                 {"doc_id": doc["doc_id"], "start": first["next_offset"], "max_chars": 4000})
+    assert rest["truncated"] is False and rest["next_offset"] is None
+    assert first["text"] + rest["text"] == text
+
+    missing = _call(server["url"], token, "triplex_evidence", {"fact_id": "f:missing"})
+    assert missing["status"] == "error" and missing["code"] == "fact_not_found"
+    # чужая память не видна
+    other_token = server["tokens"].issue("gina")
+    other = _call(server["url"], other_token, "triplex_evidence", {"fact_id": fid})
+    assert other["status"] == "error"
+    no_doc = _call(server["url"], token, "triplex_read_document", {"doc_id": "d:missing"})
+    assert no_doc["status"] == "error" and no_doc["code"] == "doc_not_found"
+
+
+def test_brief_budget_and_compact_task_begin(server):
+    """brief упаковывает секции целыми строками; task_begin по умолчанию не дублирует recall."""
+    token = server["tokens"].issue("dana")
+    sentences = [f"Компонент C{i} использует модуль M{i}." for i in range(12)]
+    text = " ".join(sentences)
+    facts = [{"s": f"Компонент C{i}", "r": "использует", "o": f"модуль M{i}",
+              "quote": f"Компонент C{i} использует модуль M{i}"} for i in range(12)]
+    rem = _call(server["url"], token, "triplex_remember",
+                {"text": text, "facts": facts, "role": "user"})
+    assert rem["status"] == "ok" and rem["asserted_ok"] == 12
+
+    brief = _call(server["url"], token, "triplex_brief",
+                  {"task": "какие компоненты используют модули", "goal": "собрать карту",
+                   "budget_chars": 800})
+    assert brief["status"] == "ok" and brief["fact_ids"]
+    assert len(brief["brief"]) <= 800
+    assert brief["budget"]["used"] <= 800 and brief["budget"]["truncated"] is True
+    assert brief["budget"]["omitted"] and brief["budget"]["sections"]
+    # строки фактов в brief не обрезаны посередине: каждая начинается с факта и закрыта целиком
+    fact_lines = [ln for ln in brief["brief"].splitlines() if ln.startswith("- [")]
+    assert fact_lines and all(ln.endswith((")", "»")) for ln in fact_lines)
+    assert "triplex_evidence" in " ".join(brief["next_steps"])
+
+    begun = _call(server["url"], token, "triplex_task_begin",
+                  {"query": "какие компоненты используют модули", "goal": "карта"})
+    assert begun["status"] == "ok" and begun["recall_summary"]["compact"] is True
+    assert "recall" not in begun and "context" in begun
+    assert "context_sections" not in begun
+    full = _call(server["url"], token, "triplex_task_begin",
+                 {"query": "какие компоненты используют модули", "compact": False})
+    assert "recall" in full and "context_sections" in full["recall"]
+    assert set(full["recall"]["context_sections"]) == {"facts", "chunks"}
+    search = _call(server["url"], token, "triplex_search",
+                   {"query": "какие компоненты используют модули"})
+    assert "context" in search and "context_sections" not in search
+
+    guide = _call(server["url"], token, "pulsenet_guide", {"topic": "context"})
+    assert guide["resources"] and guide["prompts"]
+    assert "triplex_brief" in guide["instructions"]

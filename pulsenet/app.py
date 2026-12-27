@@ -1093,7 +1093,8 @@ class App:
                 "recent": [e.as_dict() for e in store.recent(10)]}
 
     def selfdev_signal(self, uid: Optional[str], episode_id: str = "", skill: str = "",
-                       ok: bool = True, source: str = "user", note: str = "") -> dict:
+                       ok: bool = True, source: str = "user", note: str = "",
+                       partial: bool = False) -> dict:
         """Внешний сигнал по эпизоду или навыку.
 
         Оценка эпизода не должна теряться между журналами: она пишется в эпизод,
@@ -1108,11 +1109,14 @@ class App:
         if episode_id:
             out["episode"] = store.add_signal(episode_id, source, valence, note)
         if skill:
-            out["skill"] = ledger.signal(skill, ok, source, note)
+            out["skill"] = ledger.signal(skill, ok, source, note,
+                                         episode_id=episode_id, partial=partial)
         elif ep is not None and ep.skills_used:
             # Один сигнал на эпизод применяется к каждому навыку хода: если модель
             # не сказала, какой именно сработал, терять остальные хуже, чем завысить.
-            out["skills"] = [ledger.signal(name, ok, source, note) for name in ep.skills_used]
+            out["skills"] = [ledger.signal(name, ok, source, note,
+                                           episode_id=episode_id, partial=partial)
+                             for name in ep.skills_used]
         if (ep is not None and self.memory_enabled
                 and source in ("user", "tests")
                 and (ep.fact_ids or ep.thought_id)):

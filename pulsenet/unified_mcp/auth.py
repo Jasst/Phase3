@@ -22,9 +22,20 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextvars import ContextVar
 from typing import Optional
 
 log = logging.getLogger("pulsenet.mcp.auth")
+
+# Текущий пользователь HTTP-запроса. Нужен обработчикам MCP, у которых нет
+# Context (например, tools/list): middleware кладёт user_id в ContextVar, а
+# сервер по нему выбирает профиль инструментов. ContextVar наследуется
+# задачами asyncio внутри запроса и сбрасывается после его завершения.
+CURRENT_USER: ContextVar[Optional[str]] = ContextVar("pulsenet_mcp_user", default=None)
+
+
+def current_user() -> Optional[str]:
+    return CURRENT_USER.get()
 
 _UID_RE = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
 
@@ -208,4 +219,10 @@ class BearerAuthMiddleware:
                 await send({"type": "http.response.body", "body": body})
                 return
             scope.setdefault("state", {})["user_id"] = uid
+            token = CURRENT_USER.set(uid)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                CURRENT_USER.reset(token)
+            return
         await self.app(scope, receive, send)

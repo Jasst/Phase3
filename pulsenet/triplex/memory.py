@@ -391,18 +391,57 @@ class TriplexMemory:
 
     def supersede(self, old_fact_id: str, s_name: str, r: str, o_name: str, valid_from: str,
                   source: dict, confidence: float = 0.8, functional: bool = False) -> dict:
+        """Вытеснить факт новым через тот же путь A2/A3/ворота, что и assert_triple.
+
+        Раньше здесь создавались сущности с типом other напрямую: при замене факта
+        «Иван Петров» из графа появлялся дубль-узел другого типа, а шумные и
+        фразовые отношения обходили ворота."""
         with self._lock:
-            s_id = self._create_entity(s_name, "other")
-            o_id = self._create_entity(o_name, "other")
-            rel, _ = self.normalize_relation(r)
+            err, prepared = self._prepare_direct_triple(
+                s_name, r, o_name, confidence=confidence, functional=functional)
+            if err is not None:
+                return err
+            s_id, rel, o_id, conf, functional, how = prepared
             fact = self.journal.supersede(old_fact_id, s_id, rel, o_id, source=source, valid_from=valid_from,
-                                          confidence=confidence, functional=functional)
+                                          confidence=conf, functional=functional)
             if fact.fact_id not in self.fact_index.pos:
                 v = self.encoder.embed([self._fact_embed_text(fact)])[0]
                 self.fact_index.add(fact.fact_id, v)
                 self.fact_lsh.add(fact.fact_id, v)
             return {"status": "ok", "fact_id": fact.fact_id, "supersedes": old_fact_id,
-                    "text": self._fact_text(fact)}
+                    "text": self._fact_text(fact), "confidence": round(fact.confidence, 4),
+                    "relation": rel, "relation_status": how}
+
+    def resolve_entity_id(self, name_or_id: Optional[str]) -> Optional[str]:
+        """Найти id сущности по id, каноническому имени или алиасу.
+
+        Нужен для чтения (triplex_query), где пользователь передаёт имя, а журнал
+        хранит id сущностей. Неизвестное значение возвращается как есть — так
+        продолжают работать старые/сырые записи и пустой результат запроса.
+        """
+        if name_or_id is None:
+            return None
+        raw = str(name_or_id).strip()
+        if not raw:
+            return raw
+        if raw in self.entities:
+            return raw
+        return self._alias_to_entity.get(raw.lower(), raw)
+
+    def resolve_relation_name(self, r: Optional[str]) -> Optional[str]:
+        """Каноническое имя отношения для чтения: точное, алиас или регистр."""
+        if r is None:
+            return None
+        raw = str(r).strip()
+        if not raw or raw in self.relations:
+            return raw
+        key = raw.lower()
+        if key in self._rel_alias:
+            return self._rel_alias[key]
+        for canon in self.relations:
+            if canon.lower() == key:
+                return canon
+        return raw
 
     def _ename(self, eid: str) -> str:
         return self.entities[eid]["canonical"] if eid in self.entities else eid
@@ -792,6 +831,7 @@ class TriplexMemory:
                 status = "ok"
                 self.journal.access(top_facts, at=as_of)       # I10: только top-k
 
+            fact_ctx_lines, chunk_ctx_lines = [], []
             ctx_lines, used = [], 0
             for fid in top_facts:
                 f = by_id[fid]
@@ -804,6 +844,7 @@ class TriplexMemory:
                 if used + len(line) > budget_facts_chars:
                     break
                 ctx_lines.append(line)
+                fact_ctx_lines.append(line)
                 used += len(line)
             used = 0
             for cid in top_chunks:
@@ -811,6 +852,7 @@ class TriplexMemory:
                 if used + len(line) > budget_chunks_chars:
                     break
                 ctx_lines.append(line)
+                chunk_ctx_lines.append(line)
                 used += len(line)
 
             return {
@@ -821,6 +863,10 @@ class TriplexMemory:
                            "confidence": by_id[fid].confidence} for fid in top_facts],
                 "chunks": [{"chunk_id": cid, "text": chunk_by_id[cid].text} for cid in top_chunks],
                 "context": "\n".join(ctx_lines),
+                # Раздельные секции нужны brief-у: он упаковывает их по приоритету,
+                # не обрезая строку факта посередине.
+                "context_sections": {"facts": "\n".join(fact_ctx_lines),
+                                     "chunks": "\n".join(chunk_ctx_lines)},
                 "thought": thought_meta,
             }
 
@@ -1195,6 +1241,46 @@ class TriplexMemory:
         self._adj_cache = (key, adj)
         return adj
 
+    def _prepare_direct_triple(self, s_name: str, r: str, o_name: str, *,
+                               confidence: float = 0.8,
+                               functional: bool = False) -> Tuple[Optional[dict], Optional[tuple]]:
+        """Общая проверка и нормализация для assert_triple и supersede (A2/A3 + ворота)."""
+        s_noise, o_noise = noise_reason(s_name), noise_reason(o_name)
+        if s_noise or o_noise:
+            return {"status": "rejected_noise",
+                    "message": "сущность похожа на местоимение, общее слово или обрывок фразы; "
+                               "назовите конкретный объект",
+                    "reason": s_noise or o_noise}, None
+        r_bad = relation_gate_reason(r)
+        if r_bad:
+            return {"status": "rejected_gate", "reason": r_bad,
+                    "message": "отношение должно быть коротким предикатом "
+                               "(например «использует», «часть_от»), а не фразой-предложением"}, None
+        s_act, s_id, s_cf, s_c = self.link_entity(s_name)
+        o_act, o_id, o_cf, o_c = self.link_entity(o_name)
+        if "ask" in (s_act, o_act):
+            return {"status": "ambiguous",
+                    "message": "несколько похожих сущностей: уточните, какую имеете в виду",
+                    "candidates": s_c or o_c}, None
+        s_id = s_id or self._create_entity(s_name, "other")
+        o_id = o_id or self._create_entity(o_name, "other")
+        rel, how = self.normalize_relation(r)
+        functional = self.relations[rel]["functional"] or functional
+        conf = confidence * min(s_cf, o_cf)
+        gate = fact_gate_reason(s_name, rel, o_name, conf)
+        if gate:
+            return {"status": "rejected_gate", "reason": gate, "confidence": round(conf, 4),
+                    "message": "факт не прошёл ворота: " + {
+                        "low_confidence": "низкая уверенность",
+                        "overlong_subject": "субъект похож на предложение, назовите сущность",
+                        "overlong_object": "объект похож на предложение, сократите до сущности",
+                        "self_loop": "субъект и объект совпадают",
+                        "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
+                        "relation_too_long": "отношение слишком длинное — нужен короткий предикат",
+                        "relation_clause": "отношение похоже на придаточное предложение — нужен предикат",
+                    }.get(gate, gate)}, None
+        return None, (s_id, rel, o_id, conf, functional, how)
+
     def assert_triple(self, s_name: str, r: str, o_name: str, *, source: dict, confidence: float = 0.8,
                       functional: bool = False, valid_from: Optional[str] = None) -> dict:
         """Единая точка прямой записи факта (MCP triplex_assert). Тот же путь, что и у ingest:
@@ -1202,39 +1288,11 @@ class TriplexMemory:
         индекс факта. Раньше инструмент писал в журнал напрямую: сущности не связывались,
         факт не попадал в поиск до перезапуска, дубли не отсекались."""
         with self._lock:
-            s_noise, o_noise = noise_reason(s_name), noise_reason(o_name)
-            if s_noise or o_noise:
-                return {"status": "rejected_noise",
-                        "message": "сущность похожа на местоимение, общее слово или обрывок фразы; "
-                                   "назовите конкретный объект",
-                        "reason": s_noise or o_noise}
-            r_bad = relation_gate_reason(r)
-            if r_bad:
-                return {"status": "rejected_gate", "reason": r_bad,
-                        "message": "отношение должно быть коротким предикатом "
-                                   "(например «использует», «часть_от»), а не фразой-предложением"}
-            s_act, s_id, s_cf, s_c = self.link_entity(s_name)
-            o_act, o_id, o_cf, o_c = self.link_entity(o_name)
-            if "ask" in (s_act, o_act):
-                return {"status": "ambiguous", "message": "несколько похожих сущностей: уточните, какую имеете в виду",
-                        "candidates": s_c or o_c}
-            s_id = s_id or self._create_entity(s_name, "other")
-            o_id = o_id or self._create_entity(o_name, "other")
-            rel, how = self.normalize_relation(r)
-            functional = self.relations[rel]["functional"] or functional
-            conf = confidence * min(s_cf, o_cf)
-            gate = fact_gate_reason(s_name, rel, o_name, conf)
-            if gate:
-                return {"status": "rejected_gate", "reason": gate, "confidence": round(conf, 4),
-                        "message": "факт не прошёл ворота: " + {
-                            "low_confidence": "низкая уверенность",
-                            "overlong_subject": "субъект похож на предложение, назовите сущность",
-                            "overlong_object": "объект похож на предложение, сократите до сущности",
-                            "self_loop": "субъект и объект совпадают",
-                            "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
-                            "relation_too_long": "отношение слишком длинное — нужен короткий предикат",
-                            "relation_clause": "отношение похоже на придаточное предложение — нужен предикат",
-                        }.get(gate, gate)}
+            err, prepared = self._prepare_direct_triple(
+                s_name, r, o_name, confidence=confidence, functional=functional)
+            if err is not None:
+                return err
+            s_id, rel, o_id, conf, functional, how = prepared
             if valid_from is None and source.get("doc_id") in self.docs.docs:
                 valid_from = self.docs.docs[source["doc_id"]].recorded_at
             try:
