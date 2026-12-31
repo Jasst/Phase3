@@ -3,6 +3,7 @@
 MCP-клиенту по HTTP, с проверкой изоляции между пользователями."""
 import asyncio
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -12,7 +13,7 @@ import pytest
 
 pytest.importorskip("mcp.server.fastmcp")
 
-from pulsenet.unified_mcp.server import Settings, create_app  # noqa: E402
+from pulsenet.unified_mcp.server import SERVER_VERSION, Settings, create_app  # noqa: E402
 
 
 def _free_port():
@@ -36,7 +37,7 @@ def server():
             break
         time.sleep(0.05)
     yield {"url": f"http://127.0.0.1:{port}/mcp", "alice": alice, "bob": bob,
-           "tokens": app.state.tokens}
+           "tokens": app.state.tokens, "data_dir": cfg.data_dir}
     srv.should_exit = True
 
 
@@ -304,6 +305,9 @@ def test_instructions_resources_and_prompts(server):
     init, resources, prompts, profile, identity, skills, state, prompt = asyncio.run(collect())
     assert init.instructions and "triplex_brief" in init.instructions
     assert "triplex_evidence" in init.instructions and "triplex_read_document" in init.instructions
+    assert "pulsenet_metrics" in init.instructions
+    assert "pulsenet_record_generation" in init.instructions
+    assert init.serverInfo.version == SERVER_VERSION
 
     uris = {str(r.uri) for r in resources.resources}
     assert {"pulsenet://profile", "pulsenet://identity",
@@ -314,7 +318,7 @@ def test_instructions_resources_and_prompts(server):
 
     prof = json.loads(profile.contents[0].text)
     assert prof["status"] == "ok" and prof["user"] == "erin"
-    assert prof["tools_count"] == 59 and "agent" in prof["profiles"]
+    assert prof["tools_count"] == 61 and "agent" in prof["profiles"]
     ident = json.loads(identity.contents[0].text)
     assert ident["status"] == "ok" and ident["user"] == "erin"
     sk = json.loads(skills.contents[0].text)
@@ -408,3 +412,171 @@ def test_brief_budget_and_compact_task_begin(server):
     guide = _call(server["url"], token, "pulsenet_guide", {"topic": "context"})
     assert guide["resources"] and guide["prompts"]
     assert "triplex_brief" in guide["instructions"]
+
+
+def test_remember_skips_extractor_and_task_end_finds_open_task(server):
+    """Быстрый путь записи и закрытие задачи без task_id: открытые задачи видны в brief и state."""
+    token = server["tokens"].issue("open-task-user")
+    text = "Сервис памяти использует журнал фактов."
+    rem = _call(server["url"], token, "triplex_remember", {
+        "text": text,
+        "facts": [{"s": "Сервис памяти", "r": "использует", "o": "журнал фактов",
+                   "quote": "журнал фактов"}],
+    })
+    assert rem["status"] == "ok" and rem["asserted_ok"] == 1
+    assert rem["ingest_status"] == "ok" and rem["extracted"] == []   # LLM-экстрактор не звался
+    ing = _call(server["url"], token, "triplex_ingest", {"text": "Только документ.", "extract": False})
+    assert ing["status"] == "ok" and ing["extraction_skipped"] is True and ing["doc_id"]
+
+    begun = _call(server["url"], token, "triplex_task_begin",
+                  {"query": "проверить журнал фактов", "goal": "закрыть задачу"})
+    brief = _call(server["url"], token, "triplex_brief", {"task": "журнал фактов"})
+    assert any(t["task_id"] == begun["task_id"] for t in brief["open_tasks"])
+    assert any("triplex_task_end" in step for step in brief["next_steps"])
+
+    async def read_state():
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        async with streamablehttp_client(server["url"],
+                                         headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+            async with ClientSession(r, w) as sess:
+                await sess.initialize()
+                res = await sess.read_resource("pulsenet://state")
+                return json.loads(res.contents[0].text)
+
+    st = asyncio.run(read_state())
+    assert any(t["task_id"] == begun["task_id"] for t in st["open_tasks"])
+
+    ended = _call(server["url"], token, "triplex_task_end",
+                  {"outcome": "success", "signal": "tool_result", "verified": True})
+    assert ended["status"] == "ok" and ended["task_id"] == begun["task_id"]
+    again = _call(server["url"], token, "triplex_task_end", {"outcome": "success"})
+    assert again["status"] == "error" and again["code"] == "no_open_task"
+
+    # Если открытых задач несколько, без task_id не угадываем — возвращаем кандидатов.
+    token2 = server["tokens"].issue("two-open-tasks")
+    b1 = _call(server["url"], token2, "triplex_task_begin", {"query": "задача один"})
+    b2 = _call(server["url"], token2, "triplex_task_begin", {"query": "задача два"})
+    amb = _call(server["url"], token2, "triplex_task_end", {"outcome": "success"})
+    assert amb["status"] == "error" and amb["code"] == "ambiguous_open_task"
+    assert {c["task_id"] for c in amb["candidates"]} >= {b1["task_id"], b2["task_id"]}
+    for tid in (b1["task_id"], b2["task_id"]):
+        done = _call(server["url"], token2, "triplex_task_end",
+                     {"task_id": tid, "outcome": "success", "signal": "tool_result", "verified": True})
+        assert done["status"] == "ok" and done["task_id"] == tid
+
+
+def test_search_min_confidence_filters_facts_and_does_not_store_thoughts(server):
+    """Явный min_confidence поднимает порог и для фактов; обычный поиск не создаёт мысль."""
+    token = server["tokens"].issue("search-thresholds")
+    text = ("Модуль Альфа использует базу данных. "
+            "Модуль Бета использует кэш запросов.")
+    rem = _call(server["url"], token, "triplex_remember", {
+        "text": text,
+        "facts": [
+            {"s": "Модуль Альфа", "r": "использует", "o": "базу данных",
+             "quote": "Модуль Альфа использует базу данных", "confidence": 0.9},
+            {"s": "Модуль Бета", "r": "использует", "o": "кэш запросов",
+             "quote": "Модуль Бета использует кэш запросов", "confidence": 0.5},
+        ],
+    })
+    assert rem["status"] == "ok" and rem["asserted_ok"] == 2
+
+    def texts(found):
+        return " | ".join(str(f.get("text", "")) for f in found["facts"])
+
+    loose = _call(server["url"], token, "triplex_search", {"query": "модуль использует"})
+    assert loose["thresholds"] == {"min_confidence": 0.7, "min_fact_confidence": 0.35}
+    assert "базу данных" in texts(loose) and "кэш запросов" in texts(loose)
+    assert any(f.get("confidence") == 0.5 for f in loose["facts"])
+    assert _call(server["url"], token, "triplex_thoughts", {})["count"] == 0
+
+    strict = _call(server["url"], token, "triplex_search",
+                   {"query": "модуль использует", "min_confidence": 0.7})
+    assert strict["thresholds"] == {"min_confidence": 0.7, "min_fact_confidence": 0.7}
+    assert "базу данных" in texts(strict) and "кэш запросов" not in texts(strict)
+    assert _call(server["url"], token, "triplex_thoughts", {})["count"] == 0
+
+
+def test_metrics_tool_records_calls_and_reports_speed(server):
+    """pulsenet_metrics: реальные вызовы пишутся в журнал, ошибки видны, аргументы не сохраняются."""
+    token = server["tokens"].issue("metrics-user")
+    profile = _call(server["url"], token, "whoami", {})
+    assert profile["user"] == "metrics-user" and profile["tools_count"] == 61
+    bad = _call(server["url"], token, "triplex_read_document", {"doc_id": "d:missing"})
+    assert bad["status"] == "error"
+
+    report = _call(server["url"], token, "pulsenet_metrics", {})
+    assert report["status"] == "ok" and report["user"] == "metrics-user"
+    tool = report["speed"]["tool"]
+    assert tool["calls"] >= 2 and tool["errors"] >= 1
+    assert tool["error_rate"] > 0
+    assert tool["by_tool"]["triplex_read_document"]["errors"] >= 1
+    assert tool["latency_ms"]["p50_ms"] is not None
+    assert report["speed"]["latency_score"] is not None
+    assert report["intelligence"]["scale"] == "0-100"
+    assert set(report["intelligence"]["components"]) >= {
+        "memory_quality", "task_success", "calibration", "thought_acceptance",
+        "retrieval_success", "skill_effectiveness", "tool_reliability"}
+    assert "note" in report["intelligence"]
+    assert report["quality"]["memory"]["score"] is None   # память пользователя ещё пуста
+
+    guide = _call(server["url"], token, "pulsenet_guide", {"topic": "metrics"})
+    assert guide["user"] == "metrics-user"
+    assert guide["metrics"]["speed"]["tool"]["calls"] >= 3
+    assert guide["metrics"]["intelligence"]["scale"] == "0-100"
+
+    path = os.path.join(server["data_dir"], "users", "metrics-user", "metrics.jsonl")
+    rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    names = [r["name"] for r in rows]
+    assert "whoami" in names and "triplex_read_document" in names
+    assert all(set(r) <= {"t", "epoch", "kind", "name", "ok", "ms", "chars", "tokens", "error",
+                          "ttft_ms", "reasoning_tokens", "estimated", "source"}
+               for r in rows)
+    assert all("doc_id" not in json.dumps(r) for r in rows)
+
+
+def test_generation_metric_recorded_via_mcp(server):
+    """Клиент присылает замер генерации; pulsenet_metrics показывает TTFT, скорость и оценки."""
+    token = server["tokens"].issue("gen-user")
+    first = _call(server["url"], token, "pulsenet_record_generation", {
+        "model": "test/model 1", "elapsed_ms": 2000, "tokens_out": 300,
+        "reasoning_tokens": 100, "ttft_ms": 500, "chars": 900, "source": "client"})
+    assert first["status"] == "ok"
+    row = first["recorded"]
+    assert row["kind"] == "generation" and row["name"] == "test/model_1"
+    assert row["tokens"] == 400 and row["reasoning_tokens"] == 100
+    assert row["ttft_ms"] == 500 and row["source"] == "client"
+    gen = first["generation"]
+    assert gen["calls"] == 1 and gen["tokens_per_sec"] == 200.0
+    assert gen["decode_tokens_per_sec"] == round(400 / 1.5, 1)
+    assert gen["estimated_calls"] == 0
+
+    second = _call(server["url"], token, "pulsenet_record_generation", {
+        "model": "test/model 1", "elapsed_ms": 1000, "tokens_out": 100,
+        "ttft_ms": 250, "estimated": True, "source": "client", "ok": False})
+    gen = second["generation"]
+    assert gen["calls"] == 2 and gen["errors"] == 1
+    assert gen["tokens"]["total"] == 500
+    assert gen["tokens_per_sec"] == round(500 / 3.0, 1)
+    # decode: (2000-500) + (1000-250) = 2250 мс на 500 токенов
+    assert gen["decode_tokens_per_sec"] == round(500 / 2.25, 1)
+    assert gen["ttft_ms"]["avg_ms"] == 375.0
+    assert gen["reasoning_tokens"] == 100
+    assert gen["estimated_calls"] == 1 and gen["by_source"] == {"client": 2}
+
+    report = _call(server["url"], token, "pulsenet_metrics", {})
+    assert report["speed"]["generation"]["calls"] == 2
+    assert report["speed"]["generation"]["estimated_calls"] == 1
+    assert report["speed"]["generation"]["ttft_ms"]["avg_ms"] == 375.0
+    assert ("pulsenet_record_generation" in report["speed"]["note"]
+            and "estimated_calls" in report["speed"]["note"])
+
+    path = os.path.join(server["data_dir"], "users", "gen-user", "metrics.jsonl")
+    rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+    gen_rows = [r for r in rows if r["kind"] == "generation"]
+    assert len(gen_rows) == 2
+    assert all(set(r) <= {"t", "epoch", "kind", "name", "ok", "ms", "chars", "tokens", "error",
+                          "ttft_ms", "reasoning_tokens", "estimated", "source"}
+               for r in gen_rows)
+    assert all("prompt" not in json.dumps(r) and "answer" not in json.dumps(r) for r in gen_rows)

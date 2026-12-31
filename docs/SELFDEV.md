@@ -183,19 +183,31 @@ curl -X POST http://127.0.0.1:8000/api/consensus ^
 
 ## 8. Что измерять
 
-- `task_success` на замороженном наборе 40–60 задач (**пока его нет** — это P0);
-- `tool_error_rate`, `time_to_answer`;
-- `skill_reuse_rate`, `regression_rate`;
+Реализовано в `pulsenet/metrics.py` (`pulsenet_metrics` в MCP, `eval/agent_eval.py`, см. `eval/README.md`):
+
+- `task_success` — замороженный набор `eval/agent_tasks.jsonl` из 50 детерминированных задач
+  (16 графовых `think`, 8 `recall`, 4 `evidence`, 4 диагностики памяти, 18 задач по коду);
+  `retrieval_top5_hit_rate` отдельно показывает ранг найденного факта;
+- `tool_error_rate`, `time_to_answer` (среднее, p50/p95/max) — из `MetricsLog` и `EpisodeStore`;
+- `skill_reuse_rate`, `regression_rate` — по эпизодам и относительно baseline/замороженных ожиданий;
 - `self_reinforcement_ratio` — выше 0.5 цикл останавливается;
-- `brier` — калибровка консилиума.
+- `brier` — калибровка консилиума;
+- скорость: `latency_ms` p50/p95/p99, `latency_score`, `chars_per_sec`, `tokens_per_sec`
+  (для генерации токены — usage провайдера или явно помеченная оценка; клиент/harness передаёт
+  замер через `pulsenet_record_generation`, в отчёте также `ttft_ms` и `decode_tokens_per_sec`);
+- `pulsenet_metrics` отдаёт операционный индекс 0–100 (`intelligence.index`) только по измеримым
+  компонентам (`memory_quality`, `task_success`, `calibration`, `thought_acceptance`,
+  `retrieval_success`, `skill_effectiveness`, `tool_reliability`); отсутствующие данные перечислены
+  в `intelligence.missing` и не заменяются нулями. Это не IQ модели и не оценка сознания.
 
 Правило: новая ступень включается только при приросте на **отложенном** наборе.
 Если прироста нет две недели — ступень не нужна, и это нормальный результат.
 
 ## 9. Что дальше (по порядку отдачи)
 
-1. **Eval-набор** 40–60 реальных задач + baseline `task_success`. Без него всё
-   выше — вера. (`ROADMAP P0.2`)
+1. **Eval-набор** 40–60 реальных задач + baseline `task_success` — реализован
+   (`eval/agent_eval.py`, 50 задач); расширять реальными задачами и хранить baseline в `eval/results/`.
+   (`ROADMAP P0.2`)
 2. **Ежедневный `review` + отчёт** в `/api/selfdev/summary` (уже отдаёт данные).
 3. **UI-панель «Развитие»** (реализовано): вкладка «Развитие» в панели памяти.
 ### UI-панель «Развитие»

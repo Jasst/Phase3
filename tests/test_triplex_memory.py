@@ -232,6 +232,8 @@ def test_extraction_failure_keeps_document_and_falls_back_to_rag(mem):
     mem.extractor = boom
     out = mem.ingest("Кот лежит на коврике.", recorded_at=T0)
     assert out["status"] == "extraction_failed" and out["facts"] == []   # I8
+    assert out["retryable"] is True and "triplex_assert" in out["hint"]
+    assert out["doc_id"] in mem.docs.docs
     assert len(mem.docs.docs) == 1
     r = mem.recall("где кот")
     assert r["status"] == "rag_fallback" and r["facts"] == []
@@ -241,6 +243,19 @@ def test_extraction_failure_keeps_document_and_falls_back_to_rag(mem):
 def test_no_extractor_still_keeps_document(mem):
     out = mem.ingest("Просто текст.", recorded_at=T0)
     assert out["status"] == "no_extractor" and len(mem.docs.docs) == 1
+
+
+def test_ingest_extract_false_skips_llm_but_keeps_document(mem):
+    called = []
+
+    def boom(text):
+        called.append(text)
+        raise AssertionError("экстрактор не должен вызываться при extract=False")
+
+    mem.extractor = boom
+    out = mem.ingest("Текст для ручного triplex_assert.", extract=False, recorded_at=T0)
+    assert out["status"] == "ok" and out["extraction_skipped"] is True
+    assert out["facts"] == [] and out["doc_id"] in mem.docs.docs and called == []
 
 
 def test_functional_relation_supersedes_across_documents(mem):
@@ -332,6 +347,29 @@ def test_phrase_with_short_entity_not_linked_by_mid_cosine(mem, monkeypatch):
     phrase = "работу whoami, triplex_search, triplex_think, triplex_feedback и triplex_check"
     action, got, cf, _ = mem.link_entity(phrase)
     assert action == "create" and got is None and cf == 1.0
+
+
+def test_new_entity_not_linked_when_heads_and_qualifiers_differ(mem, monkeypatch):
+    """Боевой случай: «Экран Creality K1 SE» ≠ «камера Creality K1 (пайплайн)»."""
+    eid = mem._create_entity("камера Creality K1 (пайплайн)", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.78)])
+    action, got, cf, _ = mem.link_entity("Экран Creality K1 SE")
+    assert action == "create" and got is None and cf == 1.0
+
+
+def test_shared_head_subset_still_links_at_mid_cosine(mem, monkeypatch):
+    eid = mem._create_entity("Алиса Селезнёва", "other")
+    monkeypatch.setattr(mem.entity_index, "topk", lambda v, k: [(eid, 0.78)])
+    action, got, cf, _ = mem.link_entity("Алиса")
+    assert action == "link" and got == eid and cf == 0.7
+
+
+def test_overlong_object_reports_field_limit_and_length(mem):
+    out = mem.assert_triple("Проект", "включает", "о" * 150,
+                            source={"doc_id": "d:test", "span": [0, 1]}, confidence=0.9)
+    assert out["status"] == "rejected_gate" and out["reason"] == "overlong_object"
+    assert out["field"] == "o" and out["limit"] == 100 and out["got"] == 150
+    assert "100" in out["message"]
 
 
 def test_assert_triple_keeps_confidence_for_phrase_not_linked_to_substring(mem, monkeypatch):
@@ -584,3 +622,35 @@ def test_speaker_name_is_passed_into_prompt():
         return '{"facts": []}'
     make_extractor(llm, speaker="Нел")("Я устал.")
     assert "Говорящий в тексте — Нел" in seen[0] and "Я устал." in seen[0]
+
+
+def test_memory_quality_empty_seeded_and_after_retract(tmp_path):
+    empty = TriplexMemory(str(tmp_path / "empty"), encoder=HashEncoder(256))
+    q0 = empty.quality()
+    assert q0["score"] is None and q0["facts_active"] == 0 and q0["suggestions"]
+
+    mem = TriplexMemory(str(tmp_path / "quality"), encoder=HashEncoder(256))
+    text = "Алиса работает в Lab. Lab находится в Москве."
+    doc = mem.ingest(text)
+    doc_id = doc["doc_id"]
+    mem.define_relation("работает_в")
+    mem.define_relation("находится_в")
+    a = mem.assert_triple("Алиса", "работает_в", "Lab",
+                          source={"doc_id": doc_id, "span": [0, 20]}, confidence=0.85)
+    b = mem.assert_triple("Lab", "находится_в", "Москва",
+                          source={"doc_id": doc_id, "span": [21, 44]}, confidence=0.85)
+    assert a["status"] == "ok" and b["status"] == "ok"
+
+    q1 = mem.quality()
+    assert q1["score"] == 1.0
+    assert q1["facts_active"] == 2 and q1["facts_records"] == 2
+    assert q1["components"] == {"active_ratio": 1.0, "confidence": 1.0,
+                                "relations_clean": 1.0, "ontology": 1.0,
+                                "uniqueness": 1.0}
+    assert q1["counts"]["near_duplicate_pairs"] == 0
+
+    mem.retract(b["fact_id"])
+    q2 = mem.quality()
+    assert q2["facts_active"] == 1 and q2["facts_records"] == 2
+    assert q2["components"]["active_ratio"] == 0.5
+    assert q2["score"] < q1["score"] and q2["score"] is not None

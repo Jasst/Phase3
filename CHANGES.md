@@ -1,3 +1,75 @@
+## Память: быстрая запись, честные пороги, закрытие задач без task_id
+
+- **`triplex_remember`**: при переданных `facts` LLM-экстрактор по умолчанию не запускается
+  (`extract=null` — авто, `true`/`false` — принудительно). Раньше вызов ждал таймаут экстрактора,
+  хотя факты уже были заданы вручную. `triplex_ingest` получил `extract=false` — только документ и
+  чанки для последующего `triplex_assert`; при `extraction_failed` документ сохранён, возвращаются
+  `retryable=true` и `hint`, а `triplex_remember` пробрасывает `ingest_hint`.
+- **`TRIPLEX_EXTRACT_TIMEOUT`** (сек, 5–600, по умолчанию 60) прокинут в `openai_chat_caller`
+  экстрактора; таймаут больше не жёсткие 120 с.
+- **Авто-связывание сущностей** (`link_entity`): в среднем диапазоне косинуса требуется совпадение
+  токенов имени (тот же набор слов или строгое вложение с общей первой головой). «Экран Creality K1 SE»
+  больше не склеивается с «камера Creality K1 (пайплайн)» из-за cos 0.78; для синонимов есть явный
+  `triplex_link`.
+- **Ворота фактов** возвращают диагностику `field`, `limit`, `got` для `overlong_subject`,
+  `overlong_object` и `relation_too_long`; в сообщении указано, сколько символов пришло.
+- **`triplex_task_end`**: `task_id` необязателен — без него закрывается единственная открытая задача
+  (`outcome` ещё `unknown`); при нескольких возвращается `ambiguous_open_task` со списком `candidates`.
+  Открытые задачи видны в `triplex_brief.open_tasks` и `pulsenet://state.open_tasks`, а brief
+  подсказывает в `next_steps`, что задачу пора закрыть.
+- **`triplex_search`**: явный `min_confidence` теперь поднимает и порог фактов
+  (`max(min_fact_confidence, min_confidence)`), а без него факты фильтрует `min_fact_confidence=0.35`,
+  открытые вопросы — 0.7; фактические пороги возвращаются в `thresholds`. `remember_thought` по
+  умолчанию `false`, чтобы обычный поиск не плодил мысли (задача — `triplex_task_begin`).
+
+## Метрики скорости и качества, eval агента, улучшенные code-инструменты
+
+### Метрики и память (`pulsenet/metrics.py`, `pulsenet/triplex/`, `pulsenet/selfdev/`)
+
+- **`pulsenet_metrics(window_hours, limit)`** (60-й инструмент MCP, версия сервера `2.4.0`):
+  латентность p50/p95/p99, `error_rate`, `chars_per_sec`/`tokens_per_sec`, качество памяти,
+  мыслей, эпизодов и навыков, `task_success`, `brier`, `self_reinforcement_ratio` и операционный
+  индекс 0–100. Индекс собран только из измеримых компонент; отсутствующие данные перечислены в
+  `intelligence.missing` и не заменяются нулями. Это не IQ модели.
+- **`pulsenet_record_generation(...)`** (61-й инструмент, профили `agent`/`maintainer`/`all`):
+  клиент/harness после ответа LLM передаёт `model`, `elapsed_ms`, `tokens_out`, опционально
+  `reasoning_tokens`, `ttft_ms`, `chars`, `estimated`, `source`, `ok`. Пишутся только числа и
+  очищенное имя модели, без промпта и текста ответа. `pulsenet_metrics.speed.generation` показывает
+  `tokens_per_sec`, `decode_tokens_per_sec`, `ttft_ms`, `estimated_calls`, `by_source`; замеры
+  self-reported и не входят в `intelligence.index`. Чат `pulsenet/app.py` пишет туда же свои ходы
+  (`source="app"`, `estimated=true`, токены — оценка по длине).
+- **`initialize.instructions`** дополнен пунктом (7): `pulsenet_metrics`, `pulsenet_record_generation`
+  и `pulsenet_guide(topic)` — новый агент видит контракт метрик сразу при подключении.
+  `serverInfo.version` в `initialize` выровнен с `SERVER_VERSION` (`2.4.0`) вместо версии SDK
+  FastMCP (`1.30.0`).
+- Каждый вызов MCP измеряется в `MetricsLog`: `<data_dir>/users/<uid>/metrics.jsonl` хранит только
+  имя, успех, длительность, размер ответа и краткий текст ошибки (без аргументов/результатов),
+  файл ротируется. Ошибки разбираются и из обёрток FastMCP (`convert_result`).
+- **`TriplexMemory.quality()`** — качество памяти 0..1 по действующим фактам, уверенности,
+  отношениям-фразам, proposed-онтологии и почти-дублям; `None` для пустой памяти.
+- **`ThoughtLog.stats()`** — принятие мыслей и `retrieval_success` (доля мыслей с путём/фактами),
+  учитывает старый формат `feedback(fact_ids, valence)`.
+- **`Episode`/`EpisodeStore`** — `elapsed_ms`, `tokens_out`, `tokens_per_sec`; в `stats()` добавлены
+  `task_success`, `skill_reuse_rate`, `tool_error_rate`, `time_to_answer_ms`, перцентили времени
+  ответа, скорость токенов и эффективные исходы с учётом внешних сигналов. Время ответа и оценка
+  токенов пишутся из хода чата (`pulsenet/app.py`).
+
+### Eval-набор (`eval/agent_eval.py`, `eval/agent_tasks.jsonl`)
+
+- Замороженный набор из 50 детерминированных задач без сети и LLM (граф, recall, evidence,
+  диагностика памяти, код на временном мини-репозитории) и отчёт по метрикам SELFDEV §8,
+  включая `retrieval_top5_hit_rate` и `regression_rate` относительно baseline/замороженных ожиданий.
+  Запуск: `python eval/agent_eval.py`.
+
+### Code-инструменты (`pulsenet/unified_mcp/code.py`, версия `2.3.0`)
+
+- `code_audit`: `matches_total` (все совпадения до `limit`), `sort=path|relevance` (плотные файлы
+  первыми, работает и с `count_only`), запись вызовов в журнал активности.
+- `code_glob`: `audit.extensions` и `audit.bytes_total` показывают состав выборки.
+- `code_references`: `is_definition`/`definition_kind` в каждом хите, блоки `definitions`,
+  `definition_count`, `usage_count` отделяют объявления от использований.
+- `code_git`: `action=status` (ветка, изменённые файлы, `count`, `clean`, `truncated`), read-only.
+
 ## Чаты: история только на сервере, без заполнения localStorage
 
 - `web/static/app.js`: сообщения больше не дублируются в `localStorage`; там

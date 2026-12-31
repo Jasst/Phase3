@@ -1,0 +1,50 @@
+{"id":"g01","category":"graph","kind":"think","query":"Алиса","goal":"где работает Алиса","expect":{"fact":["Алиса","работает_в","Lab"]},"confidence":0.92,"skill":"graph-recall"}
+{"id":"g02","category":"graph","kind":"think","query":"Алиса","goal":"что пьёт Алиса","expect":{"fact":["Алиса","пьёт","чай"]},"confidence":0.90,"skill":"graph-recall"}
+{"id":"g03","category":"graph","kind":"think","query":"Lab","goal":"где находится Lab","expect":{"fact":["Lab","находится_в","Москва"]},"confidence":0.94,"skill":"graph-recall"}
+{"id":"g04","category":"graph","kind":"think","query":"Python","goal":"где применяется Python","expect":{"fact":["Python","применяется_в","PulseNet"]},"confidence":0.86,"skill":"graph-recall"}
+{"id":"g05","category":"graph","kind":"think","query":"PulseNet","goal":"где хранится память PulseNet","expect":{"fact":["PulseNet","хранит_память_в","SQLite"]},"confidence":0.84,"skill":"graph-recall"}
+{"id":"g06","category":"graph","kind":"think","query":"Phase3","goal":"что использует Phase3","expect":{"fact":["Phase3","использует","MCP"]},"confidence":0.88,"skill":"graph-recall"}
+{"id":"g07","category":"graph","kind":"think","query":"MCP","goal":"на чём написан MCP","expect":{"fact":["MCP","написан_на","Python"]},"confidence":0.90,"skill":"graph-recall"}
+{"id":"g08","category":"graph","kind":"think","query":"Борис","goal":"кем руководит Борис","expect":{"fact":["Борис","руководит","Lab"]},"confidence":0.88,"skill":"graph-recall"}
+{"id":"g09","category":"graph","kind":"think","query":"Москва","goal":"где находится Москва","expect":{"fact":["Москва","находится_в","Россия"]},"confidence":0.92,"skill":"graph-recall"}
+{"id":"g10","category":"graph","kind":"think","query":"Офис","goal":"где находится офис","expect":{"fact":["Офис","находится_на","Тверская"]},"confidence":0.80,"skill":"graph-recall"}
+{"id":"g11","category":"graph","kind":"think","query":"Lab","goal":"на чём работает Lab","expect":{"fact":["Lab","использует","Python"]},"confidence":0.82,"skill":"graph-recall"}
+{"id":"g12","category":"graph","kind":"think","query":"чай","goal":"когда пьют чай","expect":{"fact":["чай","пьют_в","утро"]},"confidence":0.88,"skill":"graph-recall"}
+{"id":"g13","category":"graph","kind":"think","query":"Иван","goal":"где работает Иван","expect":{"fact":["Иван","работает_в","Lab"]},"confidence":0.93,"skill":"graph-recall"}
+{"id":"g14","category":"graph","kind":"think","query":"Lab","goal":"кто руководит Lab","expect":{"fact":["Борис","руководит","Lab"]},"confidence":0.78,"skill":"graph-recall"}
+{"id":"g15","category":"graph","kind":"think","query":"Алиса","goal":"где работает Алиса и что она пьёт","expect":{"fact":["Алиса","работает_в","Lab"]},"confidence":0.90,"skill":"graph-recall"}
+{"id":"g16","category":"graph","kind":"think","query":"PulseNet","goal":"какой язык используется в PulseNet","expect":{"fact":["Python","применяется_в","PulseNet"]},"confidence":0.75,"skill":"graph-recall"}
+{"id":"r01","category":"recall","kind":"recall","query":"Алиса Lab","expect":{"fact":["Алиса","работает_в","Lab"]},"confidence":0.90}
+{"id":"r02","category":"recall","kind":"recall","query":"Lab Москва","expect":{"fact":["Lab","находится_в","Москва"]},"confidence":0.92}
+{"id":"r03","category":"recall","kind":"recall","query":"Иван Lab","expect":{"fact":["Иван","работает_в","Lab"]},"confidence":0.91}
+{"id":"r04","category":"recall","kind":"recall","query":"Lab Python","expect":{"fact":["Lab","использует","Python"]},"confidence":0.88}
+{"id":"r05","category":"recall","kind":"recall","query":"Python PulseNet","expect":{"fact":["Python","применяется_в","PulseNet"]},"confidence":0.88}
+{"id":"r06","category":"recall","kind":"recall","query":"PulseNet SQLite","expect":{"fact":["PulseNet","хранит_память_в","SQLite"]},"confidence":0.87}
+{"id":"r07","category":"recall","kind":"recall","query":"MCP Python","expect":{"fact":["MCP","написан_на","Python"]},"confidence":0.89}
+{"id":"r08","category":"recall","kind":"recall","query":"Борис Lab","expect":{"fact":["Борис","руководит","Lab"]},"confidence":0.90}
+{"id":"e01","category":"evidence","kind":"evidence","expect":{"fact":["Алиса","работает_в","Lab"],"quote":"Алиса работает в Lab"},"confidence":0.95}
+{"id":"e02","category":"evidence","kind":"evidence","expect":{"fact":["Lab","находится_в","Москва"],"quote":"Lab находится в Москве"},"confidence":0.95}
+{"id":"e03","category":"evidence","kind":"evidence","expect":{"fact":["Python","применяется_в","PulseNet"],"quote":"Python применяется в PulseNet"},"confidence":0.95}
+{"id":"e04","category":"evidence","kind":"evidence","expect":{"fact":["MCP","написан_на","Python"],"quote":"MCP написан на Python"},"confidence":0.95}
+{"id":"d01","category":"diagnostics","kind":"health","expect":{"active_min":14,"low_confidence_max":0,"clause_like_max":0},"confidence":0.95}
+{"id":"d02","category":"diagnostics","kind":"quality","expect":{"min_score":0.85},"confidence":0.93}
+{"id":"d03","category":"diagnostics","kind":"stats","expect":{"facts_active_min":14,"docs_min":1},"confidence":0.95}
+{"id":"d04","category":"diagnostics","kind":"facts","expect":{"count_min":14},"confidence":0.95}
+{"id":"c01","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"connect","glob":"**/*.py","symbols_only":true},"expect":{"paths_include":["pkg/core.py"],"symbols_include":["connect"]},"confidence":0.90}
+{"id":"c02","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"check_health","glob":"**/*.py"},"expect":{"paths_include":["pkg/core.py","pkg/api.py"],"hits_min":2},"confidence":0.90}
+{"id":"c03","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"@route\\(","glob":"**/*.py","regex":true},"expect":{"paths_include":["pkg/routes.py"],"hits_min":2},"confidence":0.88}
+{"id":"c04","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"Session","glob":"**/*.py","whole_word":true},"expect":{"paths_include":["pkg/core.py","pkg/api.py"],"hits_min":2},"confidence":0.89}
+{"id":"c05","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"TIMEOUT","glob":"**/*.py","fixed_string":true,"count_only":true},"expect":{"count_path":"pkg/core.py","count_min":1},"confidence":0.91}
+{"id":"c06","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"connect","glob":"**/*.py","sort":"relevance","limit":20},"expect":{"sort":"relevance","first_hit_path":"pkg/api.py","hits_min":4},"confidence":0.85}
+{"id":"c07","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"return","glob":"pkg/*.py","max_hits_per_file":1,"limit":50},"expect":{"hits_min":2,"max_hits_per_path":1},"confidence":0.87}
+{"id":"c08","category":"code","kind":"code_audit","skill":"code-navigation","args":{"pattern":"nonexistent_xyz","glob":"**/*.py"},"expect":{"hits_max":0,"truncated":false},"confidence":0.90}
+{"id":"c09","category":"code","kind":"code_glob","skill":"code-navigation","args":{"pattern":"proj/pkg/*.py","outline":false},"expect":{"paths_include":["pkg/core.py","pkg/api.py","pkg/routes.py","pkg/util.py"],"audit_extensions_include":[".py"],"sha256_present":true},"confidence":0.92}
+{"id":"c10","category":"code","kind":"code_glob","skill":"code-navigation","args":{"pattern":"proj/**/*.py","symbol":"execute","content":true,"outline":true},"expect":{"symbol_found_contains":{"symbol":"execute","text":"def execute"}},"confidence":0.86}
+{"id":"c11","category":"code","kind":"code_glob","skill":"code-navigation","args":{"pattern":"proj/pkg/core.py","outline":true},"expect":{"outline_includes":["connect","check_health","Session"]},"confidence":0.90}
+{"id":"c12","category":"code","kind":"code_glob","skill":"code-navigation","args":{"pattern":"proj/**/*.py","outline":false,"exclude":["tests"]},"expect":{"paths_include":["pkg/core.py"],"paths_absent_prefix":["tests/"]},"confidence":0.88}
+{"id":"c13","category":"code","kind":"code_references","skill":"code-navigation","args":{"symbol":"connect","glob":"**/*.py"},"expect":{"definitions_min":1,"usage_min":1,"definitions_path_include":"pkg/core.py"},"confidence":0.89}
+{"id":"c14","category":"code","kind":"code_references","skill":"code-navigation","args":{"symbol":"missing_symbol_xyz","glob":"**/*.py"},"expect":{"hits_max":0,"definitions_min":0,"usage_min":0},"confidence":0.90}
+{"id":"c15","category":"code","kind":"code_tree","skill":"code-navigation","args":{"path":"proj/pkg","depth":2,"limit":100},"expect":{"entries_include":["pkg/core.py"],"entries_min":4},"confidence":0.92}
+{"id":"c16","category":"code","kind":"code_git","skill":"code-navigation","args":{"action":"log","limit":5},"expect":{"commits_min":1},"confidence":0.90}
+{"id":"c17","category":"code","kind":"code_git","skill":"code-navigation","args":{"action":"status"},"expect":{"clean":true,"branch_nonempty":true},"confidence":0.90}
+{"id":"c18","category":"code","kind":"code_glob","skill":"code-navigation","args":{"pattern":"proj/pkg/core.py","content":true,"start":1,"end":12},"expect":{"sha256_present":true,"content_contains":"def connect"},"confidence":0.91}

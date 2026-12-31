@@ -21,17 +21,20 @@
   изображения       : image_generate (локальный EasyDiffusion с цепочкой бэкендов)
   код               : code_glob, code_audit, code_tree, code_references, code_git —
                       только CODE_ACCESS_USERS
-  служебное         : whoami, pulsenet_guide (описание для агентов), mcp_*_token
+  служебное         : whoami, pulsenet_guide (описание для агентов), pulsenet_metrics,
+                      pulsenet_record_generation (замер генерации LLM от клиента), mcp_*_token
 """
 from __future__ import annotations
 
 import asyncio
 import functools
 import inspect
+import json
 import logging
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -57,9 +60,10 @@ from .code import CodeAccess, parse_roots
 from .store import IDENTITY_KINDS, IdentityStore, SharedCore, UserMemories
 from ..workspace import Workspace, WorkspaceError
 from ..selfdev import Episode, EpisodeStore, SkillLedger
+from ..metrics import MetricsLog, collect_report
 
 SERVER_NAME = "pulsenet-unified"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.4.0"
 
 # Явно «не извлекать факты»: отличается от None («использовать экстрактор по умолчанию»).
 _NO_EXTRACT = lambda _text: {"entities": [], "facts": []}
@@ -77,10 +81,16 @@ SERVER_INSTRUCTIONS = (
     "(3) внешние и свежие утверждения проверяй через web_search/web_fetch или code_audit/code_glob; "
     "(4) сохраняй только подтверждённое: triplex_remember(text, facts=[{s,r,o,quote}]) или "
     "triplex_ingest → triplex_assert(doc_id, span|quote); устаревшее — triplex_supersede/retract; "
-    "(5) задачу замыкай через triplex_task_begin → работа → triplex_task_end(task_id, outcome, "
-    "signal, verified); signal=model/self не считается внешним подтверждением; "
+    "(5) задачу замыкай через triplex_task_begin → работа → triplex_task_end(outcome, task_id, "
+    "signal, verified); если task_id потерян, task_end закроет единственную открытую задачу "
+    "(список — в triplex_brief и pulsenet://state); signal=model/self не считается внешним подтверждением; "
     "(6) не выдумывай fact_id, doc_id и URL, не говори «записано» без status=ok, не записывай "
-    "секреты и догадки. Ресурсы pulsenet://profile, pulsenet://identity, pulsenet://skills, "
+    "секреты и догадки; "
+    "(7) скорость и качество: pulsenet_metrics(window_hours) — латентность, ошибки и "
+    "speed.generation; harness после ответа модели может передать замер генерации через "
+    "pulsenet_record_generation(model, elapsed_ms, tokens_out, ttft_ms, estimated, source) — "
+    "только числа, без промпта и ответа; полный справочник — pulsenet_guide(topic). "
+    "Ресурсы pulsenet://profile, pulsenet://identity, pulsenet://skills, "
     "pulsenet://state дают состояние без вызова инструмента."
 )
 
@@ -166,13 +176,14 @@ CORE_TOOLS = frozenset({
     "skill_list", "skill_read", "skill_detail", "identity_chain",
     "web_search", "web_fetch", "web_read",
     "code_glob", "code_audit", "code_tree", "code_references", "code_git",
-    "activity_recent", "pulsenet_guide", "whoami",
+    "activity_recent", "pulsenet_metrics", "pulsenet_guide", "whoami",
 })
 AGENT_TOOLS = CORE_TOOLS | frozenset({
     "triplex_ingest", "triplex_remember", "triplex_assert", "triplex_supersede",
     "triplex_retract", "triplex_confirm", "triplex_link", "triplex_define_relation",
     "triplex_feedback", "triplex_task_begin", "triplex_task_end", "triplex_consolidate",
     "identity_propose", "identity_commit", "image_generate",
+    "pulsenet_record_generation",
 })
 MAINTAINER_TOOLS = AGENT_TOOLS | frozenset({
     "triplex_distill", "skill_write", "skill_signal", "skill_revise", "skill_rollback",
@@ -250,6 +261,54 @@ def _uid(ctx) -> tuple:
     return uid, None
 
 
+def _result_metrics(result: Any) -> tuple:
+    """(ok, error, chars) для журнала метрик: без сохранения аргументов и текста ответа.
+
+    FastMCP с convert_result=True отдаёт либо список content-блоков, либо пару
+    (unstructured_content, structured_content), поэтому разбираем обёртку, не
+    полагаясь только на dict.
+    """
+    def check(obj: Any) -> tuple:
+        if isinstance(obj, dict):
+            status = str(obj.get("status") or "").lower()
+            if status in ("error", "failed") or obj.get("isError"):
+                return False, str(obj.get("message") or obj.get("error") or status or "error")
+            return True, ""
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                ok_item, err_item = check(item)
+                if not ok_item:
+                    return False, err_item
+            return True, ""
+        if getattr(obj, "isError", False):
+            return False, "error"
+        structured = getattr(obj, "structuredContent", None)
+        if isinstance(structured, dict):
+            return check(structured)
+        text = getattr(obj, "text", None)
+        if isinstance(text, str) and text.lstrip().startswith(("{", "[")):
+            try:
+                return check(json.loads(text))
+            except ValueError:
+                pass
+        return True, ""
+
+    ok, error = check(result)
+    payload: Any = result
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+        payload = result[1]
+    elif isinstance(result, list) and result and all(hasattr(x, "text") for x in result):
+        payload = [getattr(x, "text", "") for x in result]
+    try:
+        chars = len(json.dumps(payload, ensure_ascii=False, default=str))
+    except Exception:  # noqa: BLE001
+        try:
+            chars = len(str(payload))
+        except Exception:  # noqa: BLE001
+            chars = 0
+    return ok, error[:200], int(chars)
+
+
 def _err(msg: str, **extra) -> Dict[str, Any]:
     """Стабильная ошибка инструмента: логика не ломает транспорт, агент видит code/retryable."""
     code = extra.pop("code", "error")
@@ -278,7 +337,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
     mcp = FastMCP(SERVER_NAME, instructions=SERVER_INSTRUCTIONS,
                   stateless_http=True, json_response=True,
                   transport_security=transport_security)
+    # FastMCP не принимает version: в initialize уходит версия пакета SDK (1.x).
+    # Подменяем на версию сервера, чтобы serverInfo совпадал с whoami/guide.
+    mcp._mcp_server.version = SERVER_VERSION
     activity = ActivityLog(cfg.data_dir)
+    metrics = MetricsLog(cfg.data_dir)
     images = ImageGenerator(image_cfg or ImageConfig.from_env(cfg.env or None))
     workspace = Workspace(cfg.data_dir, skills_write=(cfg.env.get("AGENT_SKILLS_WRITE", "1") == "1"))
     skill_cfg = {
@@ -331,7 +394,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         "triplex_confirm", "triplex_link", "triplex_define_relation", "triplex_feedback",
         "triplex_task_begin", "triplex_task_end", "triplex_distill",
         "identity_propose", "identity_commit", "core_propose", "core_commit",
-        "image_generate",
+        "image_generate", "pulsenet_record_generation",
         "skill_write", "skill_signal", "skill_revise", "skill_rollback", "selfdev_cycle",
         "mcp_issue_token", "mcp_rotate_token", "mcp_revoke_token",
     }
@@ -403,11 +466,27 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             allowed = _allowed_for(uid)
             if allowed is not None and name not in allowed:
                 profile = _profile_for(uid)
+                if uid:
+                    metrics.record(uid, name, False, 0.0, error="profile_denied")
                 raise ToolError(
                     f"инструмент {name} недоступен в профиле {profile}; "
                     f"доступно {len(allowed)} инструментов. Смените профиль "
                     f"(MCP_TOOL_PROFILE / MCP_USER_TOOL_PROFILES) или используйте pulsenet_guide(topic).")
-            return await orig_call(name, arguments, context=context, convert_result=convert_result)
+            started = time.perf_counter()
+            try:
+                result = await orig_call(name, arguments, context=context,
+                                         convert_result=convert_result)
+            except Exception as exc:
+                if uid:
+                    metrics.record(uid, name, False,
+                                   (time.perf_counter() - started) * 1000.0,
+                                   error=f"{type(exc).__name__}: {exc}")
+                raise
+            if uid:
+                ok, error, chars = _result_metrics(result)
+                metrics.record(uid, name, ok, (time.perf_counter() - started) * 1000.0,
+                               chars=chars, error=error)
+            return result
 
         mgr.list_tools = filtered_list
         mgr.call_tool = guarded_call
@@ -576,8 +655,15 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             state = memories.for_user(uid).stats()
         except (ValueError, OSError) as exc:
             return {"status": "error", "message": str(exc)}
+        open_tasks = []
+        try:
+            store, _ledger = selfdev_for(uid)
+            open_tasks = store.open_tasks(limit=10)
+        except Exception:  # noqa: BLE001
+            open_tasks = []
         return {"status": "ok", "user": uid, "memory_scope": cfg.memory_scope,
-                "state": state, "recent_activity": activity.recent(uid, 10)}
+                "state": state, "open_tasks": open_tasks,
+                "recent_activity": activity.recent(uid, 10)}
 
     MCP_RESOURCE_URIS = ("pulsenet://profile", "pulsenet://identity",
                          "pulsenet://skills", "pulsenet://state")
@@ -642,12 +728,15 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                                                           "(иначе TRIPLEX_LLM_MODEL). Без переключения модели"),
                        recorded_at: str = Field("", description="Стабильная ISO-метка для идемпотентной "
                                                                 "загрузки чата; пусто — время сервера"),
+                       extract: bool = Field(True, description="Запускать LLM-экстракцию фактов; "
+                                                               "false — только сохранить документ и чанки"),
                        ctx: Context = None) -> Dict[str, Any]:
         """Сохранить документ в память и извлечь из него факты. Документ сохраняется даже при сбое
         извлечения. Возвращает doc_id: его нужно указать как source при triplex_assert.
 
         model — модель извлечения: чат передаёт свою текущую модель; пусто — уже загруженная
-        в LM Studio. Экстракция не загружает и не переключает модель."""
+        в LM Studio. Экстракция не загружает и не переключает модель.
+        extract=false пропускает LLM и сразу возвращает doc_id для ручного triplex_assert."""
         uid, mem, e = mem_of(ctx)
         if e:
             return e
@@ -655,9 +744,10 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             # Пустой model теперь не «модель из .env»: build_extractor берёт загруженную
             # в LM Studio модель на момент вызова. TRIPLEX_EXTRACT=0 сохраняет старое
             # поведение: без явной модели — no_extractor, с явной — документ без фактов.
-            extractor = _extractor_for(model)
+            extractor = _extractor_for(model) if extract else None
             return mem.ingest(text, session_id=session_id, role=role, agent=uid,
-                              recorded_at=(recorded_at or None), extractor=extractor)
+                              recorded_at=(recorded_at or None), extractor=extractor,
+                              extract=extract)
         except ValueError as exc:
             return _err(str(exc))
 
@@ -671,21 +761,26 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                          model: str = Field("", description="Модель экстракции; пусто — уже загруженная в LM Studio"),
                          recorded_at: str = Field("", description="Стабильная ISO-метка для идемпотентной загрузки"),
                          confidence: float = Field(0.8, ge=0, le=1, description="Уверенность фактов по умолчанию"),
+                         extract: Optional[bool] = Field(
+                             None, description="Запускать LLM-экстракцию: null — авто "
+                                               "(не запускать, если передан facts), true — да, false — нет"),
                          ctx: Context = None) -> Dict[str, Any]:
         """Сохранить текст и записать факты за один вызов: ingest + assert.
 
-        Если экстрактор уже извлёк факты, их можно не дублировать. Если экстрактор не настроен
-        или не нашёл нужное, передайте facts=[{s, r, o, quote}] — span ищется по дословной
-        цитате из текста (или принимается готовый span). Инвариант I1 сохраняется: факт без
-        найденного span отклоняется.
+        Если переданы facts=[{s, r, o, quote}], LLM-экстрактор по умолчанию не запускается:
+        это быстрый путь без ожидания модели. span ищется по дословной цитате из текста
+        (или принимается готовый span). Инвариант I1 сохраняется: факт без найденного span
+        отклоняется. extract=true позволяет дополнительно извлечь факты моделью.
         """
         uid, mem, e = mem_of(ctx)
         if e:
             return e
         try:
-            extractor = _extractor_for(model)
+            do_extract = (not facts) if extract is None else bool(extract)
+            extractor = _extractor_for(model) if do_extract else None
             out = mem.ingest(text, session_id=session_id, role=role, agent=uid,
-                             recorded_at=(recorded_at or None), extractor=extractor)
+                             recorded_at=(recorded_at or None), extractor=extractor,
+                             extract=do_extract)
         except ValueError as exc:
             return _err(str(exc))
         doc_id = out.get("doc_id", "")
@@ -728,6 +823,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "status": "ok" if not failed else ("partial" if ok_count else "error"),
             "doc_id": doc_id,
             "ingest_status": out.get("status"),
+            "ingest_hint": out.get("hint", ""),
             "extracted": out.get("facts", []),
             "needs_confirmation": out.get("needs_confirmation", []),
             "dropped": out.get("dropped", []),
@@ -745,12 +841,14 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                        goal: str = Field("", description="Активная цель: задаёт направление импульса"),
                        activate: bool = Field(True, description="Пускать активационный поток по графу"),
                        remember_thought: bool = Field(
-                           True, description="Сохранять мысль для графа и обратной связи"),
+                           False, description="Сохранять мысль для графа и обратной связи "
+                                              "(для задачи используйте triplex_task_begin)"),
                        open_questions_limit: int = Field(
                            5, ge=0, le=10, description="Сколько открытых вопросов показать"),
-                       min_confidence: float = Field(
-                           0.7, ge=0.0, le=1.0,
-                           description="Минимальная уверенность факта для открытого вопроса"),
+                       min_confidence: Optional[float] = Field(
+                           None, ge=0.0, le=1.0,
+                           description="Порог уверенности для открытых вопросов (по умолчанию 0.7). "
+                                       "Если задан явно, поднимает и порог фактов до этого значения"),
                        min_fact_confidence: float = Field(
                            0.35, ge=0.0, le=1.0,
                            description="Факты ниже порога не попадают в recall (0 — не фильтровать)"),
@@ -769,12 +867,17 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         uid, mem, e = mem_of(ctx, memory)
         if e:
             return e
+        # Явный min_confidence — это порог «установленных» фактов, а не только вопросов:
+        # иначе агент, попросивший >=0.7, получал факты с 0.4. Без него факты фильтрует
+        # отдельный min_fact_confidence (по умолчанию 0.35).
+        fact_floor = (max(float(min_fact_confidence), float(min_confidence))
+                      if min_confidence is not None else float(min_fact_confidence))
         res = mem.recall(query, as_of=as_of, k_facts=k, include_archived=include_archived,
                          activate=activate, goal=goal, scope=scope or ("mcp:" + uid),
                          remember_thought=remember_thought and memory != "global",
                          open_questions_limit=open_questions_limit,
                          min_confidence=min_confidence,
-                         min_fact_confidence=min_fact_confidence,
+                         min_fact_confidence=fact_floor,
                          suppress_near_duplicates=suppress_near_duplicates,
                          k_chunks=k_chunks if k_chunks is not None else 4,
                          coarse=coarse if coarse is not None else 24,
@@ -784,6 +887,10 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         # context_sections — внутренний формат для brief; в ответе поиска секции уже
         # разложены в facts/chunks/context, дублировать тот же текст не нужно.
         res.pop("context_sections", None)
+        res["thresholds"] = {
+            "min_confidence": 0.7 if min_confidence is None else float(min_confidence),
+            "min_fact_confidence": fact_floor,
+        }
         return res
 
     @mcp.tool()
@@ -821,14 +928,17 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         questions = thought.get("open_questions") or []
         fact_ids = [str(x.get("fact_id")) for x in (res.get("facts") or []) if x.get("fact_id")]
         similar_episodes = []
+        open_tasks = []
         try:
             store, _ledger = selfdev_for(uid)
             similar_episodes = [
                 {key: ep.get(key) for key in ("episode_id", "task", "outcome", "credit", "ts")}
                 for ep in store.search(f"{task}\n{goal}", limit=3)
             ]
+            open_tasks = store.open_tasks(limit=5)
         except Exception:  # noqa: BLE001
             similar_episodes = []
+            open_tasks = []
         skills = []
         try:
             for s in workspace.skill_match(f"{task}\n{goal}", k=3, min_score=1.5):
@@ -907,6 +1017,9 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                               "и при необходимости triplex_read_document(doc_id)")
         if any(ep.get("outcome") in ("rejected", "error", "failed") for ep in similar_episodes):
             next_steps.append("учесть прошлую неудачу из похожих эпизодов, не повторять тот же путь")
+        if open_tasks:
+            next_steps.append("закрыть открытую задачу: triplex_task_end(task_id=..., outcome=..., "
+                              "signal=..., verified=...); task_id можно не указывать, если она одна")
         if not fact_ids and not (res.get("chunks") or []):
             next_steps.append("опоры в памяти нет: добыть источник (triplex_ingest, web_search, code_audit)")
         return {
@@ -919,6 +1032,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "conflicts": conflicts,
             "open_questions": questions,
             "similar_episodes": similar_episodes,
+            "open_tasks": open_tasks,
             "skills": skills,
             "next_steps": next_steps,
             "budget": {"chars": budget_chars, "used": len(brief), "truncated": packed["truncated"],
@@ -1815,6 +1929,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return uid, None
 
     @mcp.tool()
+    @audit("code_glob", lambda k: str(k.get("pattern", ""))[:200])
     def code_glob(
             pattern: str = Field(..., description="glob относительно CODE_ROOTS; префикс именем корня "
                                                   "сужает поиск, например 'phase3/pulsenet/**/*.py'"),
@@ -1843,6 +1958,7 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                                    outline_depth=outline_depth)
 
     @mcp.tool()
+    @audit("code_audit", lambda k: str(k.get("pattern", ""))[:200])
     def code_audit(
             pattern: str = Field(..., description="текст или регулярное выражение"),
             glob: str = Field("**/*", description="фильтр файлов, тот же glob-синтаксис"),
@@ -1857,21 +1973,24 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             fixed_string: bool = Field(False, description="regex=true, но pattern — дословная строка"),
             max_hits_per_file: int = Field(0, ge=0, description="лимит хитов на файл; 0 — без лимита"),
             count_only: bool = Field(False, description="вернуть только counts по файлам без hits"),
+            sort: str = Field("path", description="path | relevance (сначала файлы с большим числом совпадений)"),
             ctx: Context = None) -> Dict[str, Any]:
         """Проверяемый поиск по коду: полные пути, строки, контекст, счётчики и хеши.
 
         symbols_only ищет по именам определений из AST/regex-разметки, а не по телу файла —
-        быстро находит, где именно реализован инструмент. Ограничения и количество
-        просканированных файлов всегда видны в блоке audit.
+        быстро находит, где именно реализован инструмент. sort=relevance ставит плотные
+        по совпадениям файлы первыми. Ограничения и количество просканированных файлов
+        всегда видны в блоке audit.
         """
         uid, e = _code_gate(ctx)
         return e or code.audit(uid, pattern, glob=glob, regex=regex, context=context,
                                symbols_only=symbols_only, limit=limit, files_limit=files_limit,
                                hashes=hashes, case_sensitive=case_sensitive, whole_word=whole_word,
                                fixed_string=fixed_string, max_hits_per_file=max_hits_per_file,
-                               count_only=count_only)
+                               count_only=count_only, sort=sort)
 
     @mcp.tool()
+    @audit("code_tree", lambda k: str(k.get("path", ""))[:200])
     def code_tree(path: str = Field("", description="корень или каталог внутри CODE_ROOTS"),
                   depth: int = Field(2, ge=1, le=10, description="глубина обхода"),
                   limit: int = Field(200, ge=1, le=2000, description="максимум записей"),
@@ -1885,19 +2004,24 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return e or code.tree(uid, path=path, depth=depth, limit=limit)
 
     @mcp.tool()
+    @audit("code_references", lambda k: str(k.get("symbol", ""))[:200])
     def code_references(symbol: str = Field(..., description="имя символа (целое слово)"),
                         glob: str = Field("**/*", description="фильтр файлов"),
                         context: int = Field(1, ge=0, le=5, description="строки контекста"),
                         limit: int = Field(50, ge=1, le=200),
                         files_limit: int = Field(200, ge=1, le=2000),
                         ctx: Context = None) -> Dict[str, Any]:
-        """Где символ упоминается или вызывается: whole-word поиск с учётом регистра."""
+        """Где символ определён, упоминается или вызывается (whole-word, с учётом регистра).
+
+        В каждом хите есть is_definition; блоки definitions/usage_count отделяют объявление
+        от использований по AST/regex-outline, не выдавая это за вывод о связях."""
         uid, e = _code_gate(ctx)
         return e or code.references(uid, symbol, glob=glob, context=context, limit=limit,
                                     files_limit=files_limit)
 
     @mcp.tool()
-    def code_git(action: str = Field("log", description="log | diff | blame"),
+    @audit("code_git", lambda k: f"{k.get('action', 'log')} {k.get('path', '')}"[:200])
+    def code_git(action: str = Field("log", description="log | diff | blame | status"),
                  path: str = Field("", description="файл или каталог внутри CODE_ROOTS"),
                  limit: int = Field(20, ge=1, le=200, description="коммитов/строк"),
                  ref: str = Field("", description="ветка/коммит для log или diff (без опций)"),
@@ -1905,10 +2029,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                  start: int = Field(1, ge=1, description="первая строка для blame"),
                  end: int = Field(0, ge=0, description="последняя строка для blame; 0 — по limit"),
                  ctx: Context = None) -> Dict[str, Any]:
-        """Read-only git внутри CODE_ROOTS: log (коммиты), diff (изменения), blame (строки файла).
+        """Read-only git внутри CODE_ROOTS: log (коммиты), diff (изменения), blame (строки файла),
+        status (ветка и изменённые файлы, porcelain-подобно).
 
-        Команды только читают историю, без shell, и проверяют, что корень репозитория внутри
-        CODE_ROOTS; ref не может начинаться с '-' (защита от инъекции опций).
+        Команды только читают состояние и историю, без shell, и проверяют, что корень
+        репозитория внутри CODE_ROOTS; ref не может начинаться с '-' (защита от инъекции опций).
         """
         uid, e = _code_gate(ctx)
         return e or code.git(uid, action=action, path=path, limit=limit, ref=ref,
@@ -2015,9 +2140,10 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
 
     @mcp.tool()
     @audit("triplex_task_end", lambda k: f"{k.get('task_id', '')} {k.get('outcome', '')} {k.get('signal', '')}")
-    def triplex_task_end(task_id: str = Field(..., description="task_id/episode_id из triplex_task_begin"),
+    def triplex_task_end(outcome: str = Field(..., description="success | partial | failed"),
+                         task_id: str = Field("", description="task_id/episode_id из triplex_task_begin; "
+                                                             "пусто — закрыть единственную открытую задачу"),
                          thought_id: Optional[str] = Field(None, description="thought_id из triplex_task_begin"),
-                         outcome: str = Field(..., description="success | partial | failed"),
                          signal: str = Field("tool_result",
                                              description="user | test | eval | tool_result | document | model"),
                          verified: bool = Field(False, description="есть внешняя проверка; без неё факты/навыки не пишем"),
@@ -2036,6 +2162,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                          ctx: Context = None) -> Dict[str, Any]:
         """Завершить задачу: feedback по мысли + проверяемые факты + supersede/retract + triplex_check.
 
+        task_id можно не указывать, если открытая задача одна: она будет найдена в журнале эпизодов
+        (открытые задачи также возвращают triplex_brief и pulsenet://state).
         Самообучение запрещено: feedback/facts/supersede/retract выполняются только при внешнем
         signal, а facts/supersede/retract требуют verified=true. signal=model не считается подтверждением.
         Факты всё равно требуют doc_id + span (или дословную quote) из triplex_ingest (инвариант I1);
@@ -2048,6 +2176,21 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         signal = (signal or "").strip()
         if not signal:
             return _err("нужен внешний signal", code="missing_signal", retryable=False)
+        task_id = str(task_id or "").strip()
+        if not task_id:
+            try:
+                open_store, _open_ledger = selfdev_for(uid)
+                open_eps = open_store.open_tasks(limit=10)
+            except Exception as exc:  # noqa: BLE001
+                return _err(f"не удалось прочитать открытые задачи: {exc}",
+                            code="open_tasks_error", retryable=True)
+            if not open_eps:
+                return _err("нет открытых задач: передайте task_id из triplex_task_begin",
+                            code="no_open_task", retryable=False)
+            if len(open_eps) > 1:
+                return _err(f"открытых задач несколько ({len(open_eps)}): укажите task_id явно",
+                            code="ambiguous_open_task", retryable=False, candidates=open_eps)
+            task_id = open_eps[0]["episode_id"]
         feedback_allowed = signal in _EXTERNAL_SIGNALS
         writes_allowed = bool(verified) and feedback_allowed
         warnings: List[str] = []
@@ -2489,9 +2632,74 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
         return {"user": uid, "items": activity.recent(uid, limit)}
 
     @mcp.tool()
+    @audit("pulsenet_metrics", lambda k: f"window_hours={k.get('window_hours', 0)}")
+    def pulsenet_metrics(
+            window_hours: float = Field(0, ge=0, le=8760,
+                                        description="окно в часах; 0 — вся история журнала"),
+            limit: int = Field(5000, ge=1, le=20000, description="сколько последних записей читать"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Метрики сервера: скорость (латентность p50/p95/p99, ошибки, пропускная способность,
+        в т.ч. speed.generation от pulsenet_record_generation), качество памяти/мыслей/эпизодов/
+        навыков и честный операционный индекс 0–100.
+
+        Индекс собирается только из измеримых компонент; отсутствующие данные перечислены
+        в intelligence.missing и не заменяются нулями. Это не IQ модели и не оценка сознания.
+        Аргументы и результаты инструментов в журнал не пишутся — только имя, успех,
+        длительность и размер ответа (и числа замера генерации)."""
+        uid, mem, e = mem_of(ctx)
+        if e:
+            return e
+        store, ledger = selfdev_for(uid)
+        report = collect_report(uid, metrics, memory=mem, episodes=store, ledger=ledger,
+                                window_hours=window_hours, limit=limit)
+        report["status"] = "ok"
+        return report
+
+    @mcp.tool()
+    @audit("pulsenet_record_generation",
+           lambda k: f"model={str(k.get('model') or '')[:40]} tokens={k.get('tokens_out', 0)}")
+    def pulsenet_record_generation(
+            model: str = Field("", max_length=80,
+                               description="id модели, например deepseek-v4.1-flash"),
+            elapsed_ms: float = Field(..., gt=0, le=3_600_000,
+                                      description="полное время генерации, мс"),
+            tokens_out: int = Field(0, ge=0, le=1_000_000,
+                                    description="выходные токены: usage провайдера или оценка"),
+            reasoning_tokens: int = Field(0, ge=0, le=1_000_000,
+                                          description="reasoning-токены, если провайдер отдаёт отдельно"),
+            ttft_ms: float = Field(0, ge=0, le=3_600_000,
+                                   description="время до первого токена, мс; 0 — не измерено"),
+            chars: int = Field(0, ge=0, le=10_000_000,
+                               description="символов в ответе (необязательно)"),
+            estimated: bool = Field(False,
+                                    description="True, если tokens_out — оценка, а не usage провайдера"),
+            source: str = Field("client", max_length=24,
+                                description="кто прислал замер: client | app | proxy"),
+            ok: bool = Field(True, description="False — генерация завершилась ошибкой"),
+            ctx: Context = None) -> Dict[str, Any]:
+        """Записать замер скорости одной генерации LLM: только числа и имя модели, без
+        промпта и текста ответа. Вызывается клиентом/harness после ответа модели — сам
+        MCP-сервер генерацию клиента не видит. Замер попадает в speed.generation отчёта
+        pulsenet_metrics: latency, tokens_per_sec, decode_tokens_per_sec, ttft_ms."""
+        uid, err = _uid(ctx)
+        if err:
+            return _err(err)
+        safe_model = (re.sub(r"[^A-Za-z0-9_.:/@+-]", "_", (model or "").strip())[:80]
+                      or "generation")
+        safe_source = re.sub(r"[^A-Za-z0-9_.:-]", "", source or "client")[:24] or "client"
+        total_tokens = int(tokens_out) + int(reasoning_tokens)
+        row = metrics.record(
+            uid, safe_model, bool(ok), elapsed_ms, kind="generation",
+            chars=int(chars), tokens=total_tokens, ttft_ms=float(ttft_ms),
+            reasoning_tokens=int(reasoning_tokens), estimated=bool(estimated),
+            source=safe_source)
+        return {"status": "ok", "recorded": row,
+                "generation": metrics.summary(uid, kind="generation")}
+
+    @mcp.tool()
     def pulsenet_guide(
             topic: str = Field("", description="Раздел для краткого ответа: tools | web | code | memory | "
-                                              "task | workflow | state | profile (пусто — полный справочник)"),
+                                              "task | workflow | state | profile | metrics (пусто — полный справочник)"),
             ctx: Context = None) -> Dict[str, Any]:
         """Описание сервера для агентов: назначение, инструменты, когда их звать, текущее состояние.
 
@@ -2549,22 +2757,32 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                 "(format=markdown|text|links, max_chars, start) для полного текста; web_read — поиск + чтение топ-страниц.",
                 "Картинка по описанию: image_generate (локальный EasyDiffusion, fallback на Pollinations).",
                 "Что уже делалось и что сорвалось: activity_recent.",
+                "Скорость и качество: pulsenet_metrics(window_hours) — латентность, ошибки, "
+                "task_success, Brier, self_reinforcement_ratio, навыки, качество памяти и индекс.",
+                "Скорость своей генерации: harness после ответа модели вызывает "
+                "pulsenet_record_generation(model, elapsed_ms, tokens_out, reasoning_tokens, "
+                "ttft_ms, estimated, source) — только числа, без промпта/ответа; "
+                "замер виден в pulsenet_metrics.speed.generation.",
                 "Что накоплено: triplex_graph (узлы и связи) или triplex_stats.",
                 "Код: whoami → code_root_paths (имена и абсолютные пути корней).",
-                "Код: code_audit(pattern, glob, symbols_only=true, case_sensitive, whole_word, count_only) — "
-                "найти definition и полный путь; результат содержит счётчики и SHA-256 для проверки.",
+                "Код: code_audit(pattern, glob, symbols_only=true, case_sensitive, whole_word, "
+                "count_only, sort=path|relevance) — найти definition и полный путь; результат "
+                "содержит счётчики и SHA-256 для проверки.",
                 "Код: code_glob('phase3/**/*.py', symbol='имя') — прочитать функцию/класс вместе "
                 "с декораторами и outline файла; abs_path из ответа можно передать обратно.",
-                "Код: code_tree — структура каталогов; code_references — где символ используется; "
-                "code_git(action=log|diff|blame) — read-only история внутри CODE_ROOTS.",
+                "Код: code_tree — структура каталогов; code_references — определения и места "
+                "использования символа; code_git(action=log|diff|blame|status) — read-only "
+                "история и состояние внутри CODE_ROOTS.",
             ],
             "code_workflow": [
                 "1. whoami: code_root_paths",
                 "2. code_tree(path=root): понять структуру, если путь незнаком",
-                "3. code_audit(..., symbols_only=true / code_references): где определено или используется, полный путь, хеш",
-                "4. code_glob(pattern=abs_path или 'root/**/*.py', symbol=..., content=true): нужный фрагмент",
+                "3. code_audit(..., symbols_only=true, sort=relevance / code_references): плотные файлы первыми; "
+                "code_references отделяет definitions от usage_count",
+                "4. code_glob(pattern=abs_path или 'root/**/*.py', symbol=..., content=true): нужный фрагмент; "
+                "audit.extensions/bytes_total показывают состав выборки",
                 "5. code_glob(..., outline=true, outline_depth=N): схема файла, если нужно понять соседние функции",
-                "6. code_git(action=log|diff|blame, path=...): история изменений и авторство строк",
+                "6. code_git(action=log|diff|blame|status, path=...): история, авторство строк и рабочее дерево",
             ],
             "tools": tools,
             "tools_count": len(tools),
@@ -2591,7 +2809,8 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
             "profiles": sorted(TOOL_PROFILES),
             "resources": [{"uri": uri, "description": uri} for uri in MCP_RESOURCE_URIS],
             "prompts": list(MCP_PROMPT_NAMES),
-            "topics": ["tools", "web", "code", "memory", "task", "workflow", "state", "profile", "context"],
+            "topics": ["tools", "web", "code", "memory", "task", "workflow", "state", "profile",
+                       "context", "metrics"],
             "state": mem.stats(),
             "recent_activity": activity.recent(uid, 5),
         }
@@ -2629,6 +2848,11 @@ def build_mcp(cfg: Settings, memories: UserMemories, identity: IdentityStore,
                     "available_tools": sorted(tools)}
         if topic == "state":
             return {**base, "state": full["state"], "recent_activity": full["recent_activity"]}
+        if topic == "metrics":
+            store, ledger = selfdev_for(uid)
+            report = collect_report(uid, metrics, memory=mem, episodes=store, ledger=ledger)
+            report["status"] = "ok"
+            return {**base, "metrics": report}
         if topic == "workflow":
             return {**base, "workflow": full["workflow"], "code_workflow": full["code_workflow"],
                     "agent_loop": full["agent_loop"]}

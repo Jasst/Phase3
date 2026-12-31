@@ -32,7 +32,8 @@ from .docstore import DocStore
 from .encoder import HashEncoder
 from .index import LSHIndex, VectorIndex, rrf
 from .journal import ConflictError, Fact, FactJournal
-from .noise import (fact_gate_reason, is_noise_entity, noise_reason,  # реэкспорт: совместимо с импортом из memory
+from .noise import (MAX_OBJECT_CHARS, MAX_RELATION_CHARS, MAX_SUBJECT_CHARS,
+                    fact_gate_reason, is_noise_entity, noise_reason,  # реэкспорт: совместимо с импортом из memory
                     relation_gate_reason)
 from .thoughts import ThoughtLog, ThoughtState, plan_budget, split_goal
 
@@ -120,6 +121,38 @@ def _lex_overlap(a: str, b: str) -> float:
     if len(larger) > 2 * len(smaller) and smaller < larger:
         return 0.0
     return len(ta & tb) / min(len(ta), len(tb))
+
+
+def _lex_entity_match(name: str, canonical: str) -> bool:
+    """Одно ли это имя для авто-связывания сущностей (без явного triplex_link).
+
+    Косинус на коротких именах завышен, поэтому требуем совпадение токенов:
+    тот же набор слов (порядок не важен) или строгое вложение с общим первым
+    словом («Алиса» → «Алиса Селезнёва»). Разные головы и лишние уникальные
+    слова («Экран Creality K1 SE» vs «камера Creality K1») — разные сущности;
+    для синонимов есть явный triplex_link.
+    """
+    ta, tb = _tokens(name), _tokens(canonical)
+    sa, sb = set(ta), set(tb)
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    return (sa < sb or sb < sa) and ta[0] == tb[0]
+
+
+def _gate_details(s_name: str, r_name: str, o_name: str, gate: str) -> dict:
+    """Короткая диагностика ворот: какое поле, лимит и сколько символов пришло."""
+    fields = {
+        "overlong_subject": ("s", MAX_SUBJECT_CHARS, s_name),
+        "overlong_object": ("o", MAX_OBJECT_CHARS, o_name),
+        "relation_too_long": ("r", MAX_RELATION_CHARS, r_name),
+    }
+    if gate not in fields:
+        return {}
+    field, limit, value = fields[gate]
+    got = len(" ".join(str(value or "").lower().split()))
+    return {"field": field, "limit": limit, "got": got}
 
 
 def _question_relevant(text: str, query: str, goal: str = "") -> bool:
@@ -343,7 +376,7 @@ class TriplexMemory:
             # Синонимы/написания связываются явно через triplex_link, а не по косинусу.
             strong = [c for c in cands if c[1] >= LINK_HI
                       and _same_version(name, self.entities[c[0]]["canonical"])
-                      and _lex_overlap(name, self.entities[c[0]]["canonical"]) >= LEX_LINK_MIN]
+                      and _lex_entity_match(name, self.entities[c[0]]["canonical"])]
             if len(strong) >= 2:
                 return "ask", None, 1.0, [{"entity_id": e, "canonical": self.entities[e]["canonical"],
                                            "cos": round(c, 3)} for e, c in strong]
@@ -352,7 +385,7 @@ class TriplexMemory:
             mid = [c for c in cands
                    if LINK_LO <= c[1] < LINK_HI
                    and _same_version(name, self.entities[c[0]]["canonical"])
-                   and _lex_overlap(name, self.entities[c[0]]["canonical"]) >= LEX_LINK_MIN]
+                   and _lex_entity_match(name, self.entities[c[0]]["canonical"])]
             if mid:
                 return "link", mid[0][0], 0.7, []
             return "create", None, 1.0, []
@@ -475,9 +508,12 @@ class TriplexMemory:
 
     def ingest(self, text: str, session_id: str = "", role: str = "user",
                recorded_at: Optional[str] = None, agent: str = "",
-               extractor: Optional[Callable[[str], Dict[str, List[dict]]]] = None) -> dict:
+               extractor: Optional[Callable[[str], Dict[str, List[dict]]]] = None,
+               extract: bool = True) -> dict:
         """extractor — разовый экстрактор для этого документа (например, под выбранную в чате модель).
-        Без него используется экстрактор памяти по умолчанию."""
+        Без него используется экстрактор памяти по умолчанию.
+        extract=False — только сохранить документ и чанки, без LLM-экстракции фактов
+        (факты можно записать вручную через triplex_assert)."""
         # 1) Документ и чанки фиксируются быстро; сетевые эмбеддинги и LLM-экстрактор
         #    идут вне глобального lock. Иначе один ingest на 30 секунд останавливал
         #    recall/think всех пользователей.
@@ -492,6 +528,9 @@ class TriplexMemory:
         if need_chunks:                       # документ ищется сразу, ещё до экстракции
             with self._lock:
                 self._add_chunk_vectors(need_chunks, chunk_vecs)
+        if not extract:
+            out["extraction_skipped"] = True
+            return out
         use_extractor = extractor or self.extractor
         if use_extractor is None:
             out["status"] = "no_extractor"
@@ -501,6 +540,9 @@ class TriplexMemory:
         except Exception as exc:                          # I8: документ сохранён, фактов нет
             out["status"] = "extraction_failed"
             out["error"] = str(exc)
+            out["retryable"] = True
+            out["hint"] = ("документ сохранён; факты можно записать вручную через triplex_assert "
+                           "с quote/span по этому doc_id или повторить позже")
             return out
 
         # 2) Прогреваем кэш эмбеддингов для сущностей/отношений одним батчем:
@@ -569,10 +611,12 @@ class TriplexMemory:
                 # плодить proposed-рёбра из целых придаточных фраз.
                 r_bad = relation_gate_reason(f.get("r", ""))
                 if r_bad:
+                    details = _gate_details(str(f["s"]), str(f["r"]), str(f["o"]), r_bad)
                     out["dropped"].append({"reason": "gate:" + r_bad,
                                            "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
                     out["facts"].append({"status": "rejected_gate", "reason": r_bad,
                                          "message": "отношение должно быть коротким предикатом, а не фразой",
+                                         **details,
                                          "fact": {"s": f["s"], "r": f["r"], "o": f["o"]}})
                     continue
                 span = [a, b]
@@ -590,9 +634,11 @@ class TriplexMemory:
                 conf = f["conf"] * CONF_PRIOR * min(s_cf, o_cf)
                 gate = fact_gate_reason(f["s"], rel, f["o"], conf)
                 if gate:
+                    details = _gate_details(str(f["s"]), rel, str(f["o"]), gate)
                     out["dropped"].append({"reason": "gate:" + gate,
                                            "fact": {"s": f["s"], "r": rel, "o": f["o"], "conf": round(conf, 4)}})
                     out["facts"].append({"status": "rejected_gate", "reason": gate,
+                                         **details,
                                          "fact": {"s": f["s"], "r": rel, "o": f["o"]}})
                     continue
                 try:
@@ -655,11 +701,13 @@ class TriplexMemory:
                activate: bool = False, goal: str = "", steps: int = 3,
                scope: str = "", remember_thought: bool = True, adaptive: bool = True,
                parent_thought_id: Optional[str] = None,
-               open_questions_limit: int = 5, min_confidence: float = 0.7,
+               open_questions_limit: int = 5, min_confidence: Optional[float] = 0.7,
                min_fact_confidence: float = 0.35,
                suppress_near_duplicates: bool = True) -> dict:
         # Эмбеддинги запроса и подцелей — вне lock: сетевой эмбеддер не должен
         # блокировать чтения памяти других чатов.
+        if min_confidence is None:
+            min_confidence = 0.7
         as_of = as_of or _now()
         t = _dt(as_of)
         qv = self.encoder.embed_query([query])[0]     # запрос: у nomic/e5 свой префикс
@@ -1269,16 +1317,21 @@ class TriplexMemory:
         conf = confidence * min(s_cf, o_cf)
         gate = fact_gate_reason(s_name, rel, o_name, conf)
         if gate:
+            details = _gate_details(s_name, rel, o_name, gate)
+            message = {
+                "low_confidence": "низкая уверенность",
+                "overlong_subject": f"субъект похож на предложение ({details.get('got', '?')} > "
+                                    f"{details.get('limit', MAX_SUBJECT_CHARS)} символов): назовите сущность",
+                "overlong_object": f"объект похож на предложение ({details.get('got', '?')} > "
+                                   f"{details.get('limit', MAX_OBJECT_CHARS)} символов): сократите до сущности",
+                "self_loop": "субъект и объект совпадают",
+                "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
+                "relation_too_long": f"отношение слишком длинное ({details.get('got', '?')} > "
+                                     f"{details.get('limit', MAX_RELATION_CHARS)} символов) — нужен короткий предикат",
+                "relation_clause": "отношение похоже на придаточное предложение — нужен предикат",
+            }.get(gate, gate)
             return {"status": "rejected_gate", "reason": gate, "confidence": round(conf, 4),
-                    "message": "факт не прошёл ворота: " + {
-                        "low_confidence": "низкая уверенность",
-                        "overlong_subject": "субъект похож на предложение, назовите сущность",
-                        "overlong_object": "объект похож на предложение, сократите до сущности",
-                        "self_loop": "субъект и объект совпадают",
-                        "empty_relation": "нет отношения", "empty_entity": "пустая сущность",
-                        "relation_too_long": "отношение слишком длинное — нужен короткий предикат",
-                        "relation_clause": "отношение похоже на придаточное предложение — нужен предикат",
-                    }.get(gate, gate)}, None
+                    "message": "факт не прошёл ворота: " + message, **details}, None
         return None, (s_id, rel, o_id, conf, functional, how)
 
     def assert_triple(self, s_name: str, r: str, o_name: str, *, source: dict, confidence: float = 0.8,
@@ -1494,6 +1547,78 @@ class TriplexMemory:
                              "noisy_marked": noisy,
                              "hubs": hubs[:limit]},
                 "suggestions": suggestions,
+            }
+
+    def quality(self, sample_limit: int = 300) -> dict:
+        """Интегральное качество памяти 0..1 для метрик (не оценка интеллекта).
+
+        Считается только по наблюдаемым свойствам: доля действующих записей,
+        уверенность, отношения-фразы, proposed-онтология и почти-дубли.
+        Нет действующих фактов — score=None: пустая память не «идеальна» и не «плоха».
+        """
+        with self._lock:
+            live = self.journal.query()
+            total_records = len(self.journal.facts)
+            if not live:
+                return {"score": None, "facts_active": 0, "facts_records": total_records,
+                        "components": {}, "suggestions": ["память пуста: сохраните подтверждённые факты"],
+                        "note": "score=None, пока нет действующих фактов"}
+            n = max(1, len(live))
+            low = sum(1 for f in live if f.confidence < 0.35)
+            clause = sum(1 for f in live if relation_gate_reason(f.r))
+            relations = max(1, len(self.relations))
+            proposed = sum(1 for r in self.relations.values() if r.get("proposed"))
+            sample = live[:max(1, min(int(sample_limit), 600))]
+            token_sets = [set(_tokens(self._fact_text(f))) for f in sample]
+            duplicate_pairs = 0
+            for i in range(len(token_sets)):
+                t1 = token_sets[i]
+                if not t1:
+                    continue
+                for j in range(i + 1, len(token_sets)):
+                    t2 = token_sets[j]
+                    if not t2:
+                        continue
+                    jac = len(t1 & t2) / max(1, len(t1 | t2))
+                    if jac >= 0.8:
+                        duplicate_pairs += 1
+                        if duplicate_pairs >= max(10, len(sample)):
+                            break
+                if duplicate_pairs >= max(10, len(sample)):
+                    break
+            active_ratio = len(live) / max(1, total_records)
+            confidence = 1.0 - low / n
+            relations_clean = 1.0 - clause / n
+            ontology = 1.0 - proposed / relations
+            uniqueness = 1.0 - min(1.0, duplicate_pairs / max(1, len(sample)))
+            parts = {
+                "active_ratio": round(active_ratio, 4),
+                "confidence": round(confidence, 4),
+                "relations_clean": round(relations_clean, 4),
+                "ontology": round(ontology, 4),
+                "uniqueness": round(uniqueness, 4),
+            }
+            weights = {"active_ratio": 0.15, "confidence": 0.25, "relations_clean": 0.25,
+                       "ontology": 0.15, "uniqueness": 0.20}
+            score = round(sum(parts[k] * w for k, w in weights.items()), 4)
+            suggestions = []
+            if low:
+                suggestions.append(f"подтвердите или отзовите факты с уверенностью < 0.35: {low}")
+            if clause:
+                suggestions.append(f"замените отношения-фразы короткими предикатами: {clause}")
+            if proposed > 20:
+                suggestions.append(f"опишите канонические отношения: proposed={proposed}")
+            if duplicate_pairs:
+                suggestions.append(f"объедините почти-дубли через triplex_link: {duplicate_pairs}")
+            return {
+                "score": score,
+                "facts_active": len(live),
+                "facts_records": total_records,
+                "components": parts,
+                "counts": {"low_confidence": low, "clause_like": clause,
+                           "relations_proposed": proposed, "near_duplicate_pairs": duplicate_pairs},
+                "suggestions": suggestions,
+                "note": "интегральное качество памяти по наблюдаемым свойствам",
             }
 
     def clean_noise(self, dry_run: bool = True) -> dict:

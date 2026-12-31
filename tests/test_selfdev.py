@@ -43,6 +43,36 @@ def test_episode_store_rejects_bad_uid(tmp_path):
         EpisodeStore(str(tmp_path), "u 1")
 
 
+def test_episode_stats_speed_and_effective_success(tmp_path):
+    store = EpisodeStore(str(tmp_path), "u1")
+    store.append(Episode(task="a", confidence=0.8, outcome="accepted", elapsed_ms=100,
+                         tokens_out=20, tools=["code_audit"], skills_used=["s1"]))
+    eid = store.append(Episode(task="b", confidence=0.6, outcome="unknown", elapsed_ms=300,
+                               tokens_out=60, tools=["code_audit", "x"], failures=1))
+    store.add_signal(eid, "eval", 1.0, "ok")
+    stats = store.stats()
+    assert stats["outcomes"] == {"accepted": 1, "unknown": 1}
+    assert stats["effective_outcomes"] == {"accepted": 2}
+    assert stats["rated"] == 2 and stats["task_success"] == 1.0
+    assert stats["skill_reuse_rate"] == 0.5
+    assert stats["tool_error_rate"] == round(1 / 3, 4)
+    assert stats["time_to_answer_ms"] == 200.0
+    assert stats["latency_ms"] == {"avg_ms": 200.0, "p50_ms": 100.0, "p95_ms": 300.0,
+                                   "max_ms": 300.0, "n": 2}
+    assert stats["tokens_out"] == 80
+    assert stats["tokens_per_sec"] == 200.0
+    assert stats["brier"] == pytest.approx(0.10, abs=1e-6)
+
+    bare = EpisodeStore(str(tmp_path / "bare"), "u1")
+    empty = bare.stats()
+    assert empty["task_success"] is None and empty["time_to_answer_ms"] is None
+    assert empty["latency_ms"]["p50_ms"] is None and empty["tokens_per_sec"] is None
+    bare.append(Episode(task="c", outcome="accepted"))
+    only = bare.stats()
+    assert only["task_success"] == 1.0 and only["skill_reuse_rate"] == 0.0
+    assert only["tool_error_rate"] is None and only["time_to_answer_ms"] is None
+
+
 def test_episode_index_is_per_uid(tmp_path):
     EpisodeStore(str(tmp_path), "u1").append(Episode(task="a"))
     EpisodeStore(str(tmp_path), "u2").append(Episode(task="b"))

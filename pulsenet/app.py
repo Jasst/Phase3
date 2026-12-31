@@ -37,6 +37,7 @@ from .triplex import trajectory as conversation_trajectory
 from .triplex.trajectory import ConversationTrajectory
 from .selfdev import Episode, EpisodeStore, SkillLedger, run_debate
 from .selfdev.consensus import as_system_block
+from .metrics import MetricsLog
 from .toolcalls import (COMMANDS, ToolCallFilter, agent_limits, find_bare_call,
                          find_bare_call_span, compact_model_text, parse_calls, parse_command,
                          strip_native_calls, tool_result_block)
@@ -509,6 +510,9 @@ class App:
                    or os.path.join(os.path.dirname(os.path.abspath(data_dir)), "data_unified"))
         self.workspace = Workspace(ws_root,
                                    skills_write=self.env.get("AGENT_SKILLS_WRITE", "1") == "1")
+        # Журнал метрик тот же, что читает unified MCP (PULSENET_DATA_DIR/data_unified):
+        # сюда пишется скорость генерации хода, и pulsenet_metrics видит её через MCP.
+        self.metrics = MetricsLog(ws_root)
         # Файловые инструменты чата: читаем те же корни, что видит MCP (CODE_ROOTS),
         # пишем только в workspace, пока пользователь явно не разрешит другие корни.
         self.files = FileSandbox(
@@ -1041,8 +1045,22 @@ class App:
         return []
 
     def _record_episode(self, *, uid: Optional[str], chat_id: str, message: str, answer: str,
-                        stop_reason: str, failures: int, trace: List[str], tools) -> str:
+                        stop_reason: str, failures: int, trace: List[str], tools,
+                        elapsed_ms: int = 0, tokens_out: int = 0,
+                        tokens_per_sec: float = 0.0) -> str:
         """Записать ход в журнал эпизодов. Возвращает id или "" при отключённом слое."""
+        # Скорость генерации хода — в общий MetricsLog, который читает MCP-инструмент
+        # pulsenet_metrics. Токены здесь оценка по длине (usage бэкенда не отдаётся).
+        try:
+            if uid and (elapsed_ms > 0 or tokens_out > 0):
+                self.metrics.record(
+                    uid, self.model_id() or self.active_model or "chat",
+                    stop_reason not in ("llm_error", "cancelled"),
+                    max(0.0, float(elapsed_ms or 0)), kind="generation",
+                    chars=len(answer or ""), tokens=max(0, int(tokens_out or 0)),
+                    estimated=True, source="app")
+        except Exception:  # noqa: BLE001 — телеметрия не должна ломать ход
+            pass
         if not self.selfdev_enabled:
             return ""
         try:
@@ -1061,6 +1079,10 @@ class App:
             confidence = 0.2 if outcome == "error" else (0.55 if outcome == "partial" else 0.8)
             if not answer:
                 confidence = min(confidence, 0.4)
+            elapsed_ms = max(0, int(elapsed_ms or 0))
+            tokens_out = max(0, int(tokens_out or 0))
+            if tokens_per_sec <= 0 and elapsed_ms > 0 and tokens_out > 0:
+                tokens_per_sec = round(tokens_out * 1000.0 / elapsed_ms, 1)
             ep = Episode(
                 uid=uid or "", chat_id=chat_id or "", task=message[:500], answer_chars=len(answer or ""),
                 confidence=confidence,
@@ -1070,7 +1092,9 @@ class App:
                 tools=[row.split("(", 1)[0] for row in (trace or [])][:20],
                 policy={"model": self.model_id(), "memory": self.memory_backend},
                 outcome=outcome, stop_reason=stop_reason or "", failures=int(failures or 0),
-                gaps=list(getattr(tools, "gaps", None) or [])[:10], signals=signals)
+                gaps=list(getattr(tools, "gaps", None) or [])[:10],
+                elapsed_ms=elapsed_ms, tokens_out=tokens_out,
+                tokens_per_sec=float(tokens_per_sec or 0.0), signals=signals)
             episode_id = store.append(ep)
             for name in ep.skills_used:
                 ledger.record_use(name)
@@ -3063,8 +3087,12 @@ class App:
                 answer = "".join(parts).strip()
         # Эпизод пишется после финального текста: в нём уже есть реальный исход,
         # использованные навыки и внешние сигналы (ошибки инструментов, обрыв).
+        answer_tokens = _estimate_tokens(answer)
+        answer_ms = int((time.monotonic() - started_wall) * 1000)
         self._record_episode(uid=uid, chat_id=chat_id, message=message, answer=answer,
-                             stop_reason=stop_reason, failures=failures, trace=trace, tools=tools)
+                             stop_reason=stop_reason, failures=failures, trace=trace, tools=tools,
+                             elapsed_ms=answer_ms, tokens_out=answer_tokens,
+                             tokens_per_sec=(answer_tokens * 1000.0 / answer_ms if answer_ms > 0 else 0.0))
         self._task_add_step(uid, chat_id, {
             "at": time.time(), "message": _preview(message, 200), "stop": stop_reason,
             "tools": list(trace[:12]), "failures": int(failures or 0),

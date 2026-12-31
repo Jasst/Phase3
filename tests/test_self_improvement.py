@@ -209,3 +209,32 @@ def test_cycle_promotes_candidate_that_passes_gates(tmp_path):
     report = led.cycle([])
     assert name in report["promoted"]
     assert led._load()[name].state == "active"
+
+
+def test_thought_log_stats_counts_feedback_and_retrieval(tmp_path):
+    log = ThoughtLog(str(tmp_path / "thoughts.jsonl"))
+    empty = log.stats()
+    assert empty["total"] == 0 and empty["acceptance_rate"] is None
+    assert empty["retrieval_success"] is None
+
+    log.append(ThoughtState(thought_id="a", query="q", goal="g", path=["f1"],
+                            paths=[{"ids": ["f1"], "score": 1.0}], status="ok"))
+    # Старый формат feedback(fact_ids, valence) пишет outcome="ok" и общую валентность:
+    # stats восстанавливает по ней accepted.
+    log.event("a", "feedback", outcome="ok", overall_valence=1.0, verdicts=[])
+    log.append(ThoughtState(thought_id="b", query="q", goal="g", path=[], paths=[],
+                            status="empty"))
+    log.event("b", "feedback", outcome="rejected", overall_valence=-1.0, verdicts=[])
+    log.append(ThoughtState(thought_id="c", query="q", goal="g", path=["f2"], paths=[],
+                            status="ok"))
+
+    stats = log.stats()
+    assert stats["total"] == 3
+    assert stats["with_paths"] == 2
+    assert stats["path_rate"] == 0.6667
+    assert stats["retrieval_success"] == 0.6667
+    assert stats["rated"] == 2 and stats["unrated"] == 1
+    assert stats["accepted"] == 1 and stats["rejected"] == 1
+    assert stats["acceptance_rate"] == 0.5
+    assert stats["by_status"] == {"accepted": 1, "rejected": 1, "unrated": 1}
+    assert stats["open_questions"] == 0 and stats["conflicts"] == 0

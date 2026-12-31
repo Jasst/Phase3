@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MAX_FILE_BYTES = 200_000
 MAX_READ_LINES = 300
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = "2.3.0"
 TREE_MAX_ITEMS = 2000
 GIT_MAX_CHARS = 40_000
 
@@ -503,6 +503,10 @@ class CodeAccess:
                 item["from"], item["to"] = a, b
                 item["text"] = _numbered(lines, a, b) if lines else ""
             items.append(item)
+        extensions: Dict[str, int] = {}
+        for f in files:
+            ext = os.path.splitext(f["path"])[1].lower() or "(none)"
+            extensions[ext] = extensions.get(ext, 0) + 1
         return {
             "status": "ok",
             "tool": "code_glob",
@@ -515,6 +519,8 @@ class CodeAccess:
                 "matched_total": matched_total,
                 "returned": len(items),
                 "truncated": truncated,
+                "bytes_total": sum(int(f.get("bytes") or 0) for f in files),
+                "extensions": dict(sorted(extensions.items())),
                 "hash": "sha256",
                 "max_file_bytes": MAX_FILE_BYTES,
             },
@@ -526,7 +532,7 @@ class CodeAccess:
               files_limit: int = 200, hashes: bool = True,
               case_sensitive: bool = False, whole_word: bool = False,
               fixed_string: bool = False, max_hits_per_file: int = 0,
-              count_only: bool = False) -> Dict[str, Any]:
+              count_only: bool = False, sort: str = "path") -> Dict[str, Any]:
         if err := self._check(uid):
             return {"status": "error", "message": err}
         if not self.roots:
@@ -559,18 +565,13 @@ class CodeAccess:
             return (pattern in text) if case_sensitive else (needle in text.lower())
 
         files, files_truncated, _ = self._iter_files(targets, files_limit)
-        hits: List[dict] = []
         counts: List[dict] = []
         total_count = 0
         extra_hits = False
-
-        def _add(hit: dict) -> None:
-            """Собираем не больше limit хитов, но продолжаем поиск, чтобы знать о хвосте."""
-            nonlocal extra_hits
-            if len(hits) < limit:
-                hits.append(hit)
-            else:
-                extra_hits = True
+        per_file: List[Tuple[dict, List[dict]]] = []
+        mode = (sort or "path").strip().lower()
+        if mode not in ("path", "relevance"):
+            mode = "path"
 
         for f in files:
             text = self._read_text(f["abs_path"])
@@ -615,7 +616,29 @@ class CodeAccess:
             for h in found:
                 if digest is not None:
                     h["sha256"] = digest
-                _add(h)
+            per_file.append((f, found))
+
+        # relevance: сначала файлы с большим числом совпадений, затем более близкие к корню.
+        # Это не оценка важности, а порядок чтения: агенту чаще нужен плотный файл, а не
+        # первый по алфавиту. Исходный порядок path сохраняется по умолчанию.
+        def _rank(item: Tuple[dict, List[dict]]) -> tuple:
+            f, found = item
+            return (-len(found), f["path"].count("/"), f["path"].lower())
+
+        if count_only and mode == "relevance":
+            counts.sort(key=lambda row: (-int(row.get("count") or 0),
+                                         row["path"].count("/"), row["path"].lower()))
+        if mode == "relevance":
+            per_file.sort(key=_rank)
+        hits: List[dict] = []
+        matches_total = 0
+        for _f, found in per_file:
+            matches_total += len(found)
+            for h in found:
+                if len(hits) < limit:
+                    hits.append(h)
+                else:
+                    extra_hits = True
         audit = {
             "generated_at": _now(),
             "roots": {k: v for k, v in sorted(self.roots.items())},
@@ -629,8 +652,10 @@ class CodeAccess:
             "files_scanned": len(files),
             "files_truncated": files_truncated,
             "hits": total_count if count_only else len(hits),
+            "matches_total": total_count if count_only else matches_total,
             "truncated": False if count_only else extra_hits,
             "max_hits_per_file": max_hits_per_file,
+            "sort": mode,
             "hash": "sha256" if hashes else None,
             "context": context,
         }
@@ -651,13 +676,40 @@ class CodeAccess:
                    limit: int = 50, files_limit: int = 200) -> Dict[str, Any]:
         if not (symbol or "").strip():
             return {"status": "error", "message": "нужно имя символа для code_references"}
-        res = self.audit(uid, symbol.strip(), glob=glob, regex=False, context=context,
+        name = symbol.strip()
+        res = self.audit(uid, name, glob=glob, regex=False, context=context,
                          symbols_only=False, limit=limit, files_limit=files_limit,
                          hashes=True, case_sensitive=True, whole_word=True)
         if res.get("status") == "ok":
             res["tool"] = "code_references"
-            res["symbol"] = symbol.strip()
-            res["audit"]["symbol"] = symbol.strip()
+            res["symbol"] = name
+            res["audit"]["symbol"] = name
+            # Отделяем определение от использований: агенту не нужно вручную сверять
+            # строки с outline. Это подсказка по разметке, а не вывод о связях.
+            outlines: Dict[str, Dict[int, dict]] = {}
+            definitions: List[dict] = []
+            usage_count = 0
+            for h in res.get("hits") or []:
+                path = str(h.get("abs_path") or "")
+                rel = str(h.get("path") or "")
+                if path not in outlines:
+                    by_line: Dict[int, dict] = {}
+                    for o in self._outline(path, rel):
+                        if o.get("kind") in ("function", "class", "method", "const"):
+                            by_line.setdefault(int(o.get("line") or 0), o)
+                    outlines[path] = by_line
+                o = outlines[path].get(int(h.get("line") or 0))
+                if o is not None:
+                    h["is_definition"] = True
+                    h["definition_kind"] = o.get("kind")
+                    h["symbol"] = o.get("qualname") or o.get("name") or name
+                    definitions.append(h)
+                else:
+                    h["is_definition"] = False
+                    usage_count += 1
+            res["definitions"] = definitions
+            res["definition_count"] = len(definitions)
+            res["usage_count"] = usage_count
         return res
 
     # ---------- дерево ----------
@@ -851,8 +903,8 @@ class CodeAccess:
         if not self.roots:
             return {"status": "error", "message": "CODE_ROOTS не настроен: добавьте NAME=/путь в .env и перезапустите"}
         act = (action or "log").strip().lower()
-        if act not in ("log", "diff", "blame"):
-            return {"status": "error", "message": "action: log | diff | blame"}
+        if act not in ("log", "diff", "blame", "status"):
+            return {"status": "error", "message": "action: log | diff | blame | status"}
         try:
             limit = max(1, min(200, int(limit or 20)))
         except (TypeError, ValueError):
@@ -868,6 +920,21 @@ class CodeAccess:
         result: Dict[str, Any] = {"status": "ok", "tool": "code_git", "action": act,
                                   "repo": repo, "path": rel_repo,
                                   "roots": {k: v for k, v in sorted(self.roots.items())}}
+        if act == "status":
+            args = ["status", "--short", "--branch"]
+            if rel_repo:
+                args += ["--", rel_repo]
+            rc, out, errout = self._git_run(args, repo)
+            if rc != 0:
+                return {"status": "error", "message": errout.strip() or "git status не удался"}
+            raw_lines = [ln.rstrip() for ln in out.splitlines() if ln.strip()]
+            changed = [ln for ln in raw_lines if not ln.startswith("##")]
+            result["branch"] = raw_lines[0][3:].strip() if raw_lines and raw_lines[0].startswith("##") else ""
+            result["entries"] = [ln[:500] for ln in changed[:limit]]
+            result["count"] = len(changed)
+            result["clean"] = not changed
+            result["truncated"] = len(changed) > limit
+            return result
         if act == "log":
             args = ["log", f"-n{limit}", "--date=iso-strict",
                     "--pretty=format:%h%x1f%ad%x1f%an%x1f%s"]

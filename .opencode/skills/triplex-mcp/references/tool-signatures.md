@@ -6,9 +6,9 @@
 
 | Инструмент | Аргументы |
 |---|---|
-| `triplex_ingest` | `text` (обязательно); `session_id=""`, `role="user"`, `model=""`, `recorded_at=""` |
-| `triplex_remember` | `text` (обязательно); `facts=[{s, r, o, quote?\|span?, confidence?, functional?}]` — ingest + запись фактов; без quote/span факт не пишется; `session_id`, `role`, `model`, `recorded_at`, `confidence=0.8` |
-| `triplex_search` | `query` (обязательно); `k=8` (1–50), `as_of=null`, `include_archived=false`, `goal=""`, `activate=true`, `remember_thought=true`, `open_questions_limit=5` (0–10), `min_confidence=0.7` (0–1) |
+| `triplex_ingest` | `text` (обязательно); `session_id=""`, `role="user"`, `model=""`, `recorded_at=""`, `extract=true` (false — только документ и чанки, без LLM) |
+| `triplex_remember` | `text` (обязательно); `facts=[{s, r, o, quote?\|span?, confidence?, functional?}]` — ingest + запись фактов; без quote/span факт не пишется; `session_id`, `role`, `model`, `recorded_at`, `confidence=0.8`, `extract=null` (авто: при переданных `facts` LLM-экстрактор не запускается; true/false — принудительно) |
+| `triplex_search` | `query` (обязательно); `k=8` (1–50), `as_of=null`, `include_archived=false`, `goal=""`, `activate=true`, `remember_thought=false`, `open_questions_limit=5` (0–10), `min_confidence=null` (0–1; по умолчанию порог вопросов 0.7; явный поднимает и порог фактов), `min_fact_confidence=0.35`; в ответе `thresholds` |
 | `triplex_brief` | `task` (обязательно), `goal=""`, `k=8`, `budget_chars=4000` (800–16000), `memory=personal\|global`; секции по приоритету целыми строками, `budget.sections`/`omitted` |
 | `triplex_evidence` | `fact_id` (обязательно), `memory=personal\|global`, `context_chars=240` (0–2000); цитата, `span_valid`, документ, `trust` |
 | `triplex_read_document` | `doc_id` (обязательно), `start=0`, `max_chars=4000` (100–40000), `memory=personal\|global`; текст, `next_offset`, `trust` |
@@ -16,7 +16,7 @@
 | `triplex_feedback` | старый вызов: `fact_ids` (fact_id из `thought.path`), `valence` (-1…1), `thought_id`; Phase4+: `verdicts=[{fact_id, valence, reason}]`, `overall_valence`, `outcome`. `reason`: good / irrelevant / outdated / wrong_relation / missing_link / contradiction |
 | `triplex_task_begin` | `query`; `goal`, `k=8`, `as_of`, `include_archived=false`, `remember_thought=true`, `compact=true`; возвращает `task_id`, `thought_id`, `context`, `facts`, `chunks`, `open_questions`, `conflicts`, `alternatives`, `skills_hint`, `similar_episodes`; `recall_summary` при `compact=true` или полный `recall` (с `context_sections`) при `compact=false` |
 | `triplex_associations` | `fact_ids` (обязательно), `limit=8` (1–50); соседние факты сущностей фокуса (`fact_id`, `text`, `weight`) |
-| `triplex_task_end` | `task_id`, `thought_id`, `outcome=success\|partial\|failed`, `signal=user\|test\|eval\|tool_result\|document\|model`, `verified=false`, `facts`, `doc_id` (по умолчанию для элементов), `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; `facts`/`supersede`: `span=[start,end]` или дословная `quote`; только `verified=true` + внешний `signal`; сигналы навыкам — только при внешнем `signal` и `verified=true` (`partial` — вес 0.5, повтор по `episode_id` не дублируется); I1 `doc_id+span`; запускает `triplex_check` |
+| `triplex_task_end` | `outcome=success\|partial\|failed` (обязательно); `task_id=""` (пусто — закрыть единственную открытую задачу; при нескольких вернёт `ambiguous_open_task` и `candidates`), `thought_id`, `signal=user\|test\|eval\|tool_result\|document\|model`, `verified=false`, `facts`, `doc_id` (по умолчанию для элементов), `verdicts`, `overall_valence`, `supersede`, `retract`, `skills_used`, `note`; `facts`/`supersede`: `span=[start,end]` или дословная `quote`; только `verified=true` + внешний `signal`; сигналы навыкам — только при внешнем `signal` и `verified=true` (`partial` — вес 0.5, повтор по `episode_id` не дублируется); I1 `doc_id+span`; запускает `triplex_check` |
 | `triplex_thoughts` | `limit=20` (1–200), `goal=""` — история мыслей текущего пользователя (переживает перезапуск) |
 | `triplex_reflect` | `thought_id` — разбор мыслей: все пути, альтернативы, открытые вопросы, события обратной связи |
 | `triplex_query` | `s`, `r`, `o`, `as_of`, `memory=personal\|global` — необязательны; `s`/`o` принимают имя/алиас/`entity_id`; `limit=200` (1–2000); в ответе `count`, `returned`, `truncated`, `text`, читаемые `s`/`o`, `s_id`/`o_id` |
@@ -105,7 +105,9 @@
 | Инструмент | Аргументы |
 |---|---|
 | `activity_recent` | `limit=30` (1–200) |
-| `pulsenet_guide` | `topic=""` — полный справочник или раздел `tools\|web\|code\|memory\|task\|workflow\|state\|profile` |
+| `pulsenet_metrics` | `window_hours=0` (0–8760), `limit=5000` (1–20000); скорость инструментов и `speed.generation`, качество памяти/мыслей/эпизодов/навыков, `intelligence` 0–100 и `missing` |
+| `pulsenet_record_generation` | `model=""`, `elapsed_ms` (обязательно, >0), `tokens_out=0`, `reasoning_tokens=0`, `ttft_ms=0`, `chars=0`, `estimated=false`, `source="client"`, `ok=true`; только числа, без промпта/ответа; профили `agent`/`maintainer`/`all` |
+| `pulsenet_guide` | `topic=""` — полный справочник или раздел `tools\|web\|code\|memory\|task\|workflow\|state\|profile\|metrics` |
 | `whoami` | без аргументов; возвращает `tool_profile`, `tools_count`, `code_root_paths` |
 
 `MCP_TOOL_PROFILE=all|core|agent|maintainer|admin` и `MCP_USER_TOOL_PROFILES=user=profile,...` сужают `tools/list` и запрещают вызовы вне профиля. `ctx` в аргументах нет: OpenCode передаёт ID сессии в `_meta["ai.opencode/sessionID"]`.

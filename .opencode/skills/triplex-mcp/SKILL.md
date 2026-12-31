@@ -11,11 +11,11 @@ description: Работа с памятью ТРИПЛЕКСИЯ (triplex_search
 
 ## Рабочий порядок
 
-1. **Перед нетривиальной задачей** — `triplex_brief({ task, goal?, budget_chars? })` одним вызовом: ядро, идентичность, факты с источниками, конфликты, пробелы, навыки и похожие эпизоды. Для точечного поиска — `triplex_search({ query, k?, goal?, as_of? })`. Если вернулись факты или `context`, скажите, что опираетесь на память. Факты с низкой уверенностью (`min_confidence`, по умолчанию 0.7) не выдавайте за установленные.
+1. **Перед нетривиальной задачей** — `triplex_brief({ task, goal?, budget_chars? })` одним вызовом: ядро, идентичность, факты с источниками, конфликты, пробелы, навыки и похожие эпизоды. Для точечного поиска — `triplex_search({ query, k?, goal?, as_of? })`. Если вернулись факты или `context`, скажите, что опираетесь на память. Факты ниже `min_fact_confidence` (по умолчанию 0.35) в выдачу не попадают; явный `min_confidence` поднимает порог и для фактов, и для открытых вопросов (по умолчанию для вопросов 0.7). Факты ниже порога не выдавайте за установленные.
 2. **Проверка факта по первоисточнику** — `triplex_evidence({ fact_id, context_chars? })`: точная цитата по `span`, выдержка, документ и `trust` (роль источника). При необходимости дочитайте документ: `triplex_read_document({ doc_id, start?, max_chars? })`. I1 подтверждает наличие цитаты в документе, а не истинность; внешние и модельные источники проверяйте отдельно (`web_search`/`web_fetch`, `code_audit`/`code_glob`).
 3. **Проверка пути рассуждения** — `triplex_think({ query, goal?, k?, steps?, as_of?, parent_thought_id? })`. Вернёт `path`, `paths`, `alternatives`, `open_questions`, `thought_id`. После проверки: `triplex_feedback({ fact_ids: [из thought.path], valence, thought_id })`; для оценок по звеньям — `verdicts: [{fact_id, valence, reason}]` и `outcome`. Причины: `good`, `irrelevant`, `outdated`, `wrong_relation`, `missing_link`, `contradiction`. `thought_id` берите из результата `triplex_think`: чужие не принимаются.
 4. **Импульсы** — `triplex_impulses({ limit?, min_count? })`. Читайте их как подсказки, а не как факты. См. раздел «Импульсы» ниже.
-5. **После подтверждённого решения** — `triplex_remember({ text, facts: [{s, r, o, quote?|span?}] })` (ingest + факты одним вызовом) либо `triplex_ingest({ text, session_id?, role?, model?, recorded_at? })` → `doc_id`, затем `triplex_assert({ s, r, o, doc_id, span|quote })`. Результат считайте записанным только при `status=ok`.
+5. **После подтверждённого решения** — `triplex_remember({ text, facts: [{s, r, o, quote?|span?}] })` (ingest + факты одним вызовом; при переданных `facts` LLM-экстрактор не запускается) либо `triplex_ingest({ text, session_id?, role?, model?, recorded_at?, extract? })` → `doc_id`, затем `triplex_assert({ s, r, o, doc_id, span|quote })`. Результат считайте записанным только при `status=ok`.
 6. **Устаревший факт** — `triplex_supersede({ old_fact_id, s, r, o, valid_from, doc_id, span })` или `triplex_retract({ fact_id })`.
 7. `triplex_confirm({ fact_id, yes })` меняет уверенность уже записанного факта. Это не способ пометить догадку как факт.
 
@@ -86,6 +86,7 @@ description: Работа с памятью ТРИПЛЕКСИЯ (triplex_search
 | `code_audit` | `pattern`, `glob`, `regex`, `context`, `symbols_only`, `limit`, `files_limit`, `hashes`, `case_sensitive`, `whole_word`, `fixed_string`, `max_hits_per_file`, `count_only` |
 | `code_tree` / `code_references` / `code_git` | дерево каталогов; whole-word ссылки на символ; read-only `git log\|diff\|blame` внутри `CODE_ROOTS` |
 | `activity_recent` | `limit=30`; `pulsenet_guide(topic)` — раздел или полный справочник; `whoami` — профиль инструментов, права, `code_root_paths` |
+| `pulsenet_metrics` / `pulsenet_record_generation` | `window_hours`, `limit` — скорость/качество; замер генерации от клиента: `model`, `elapsed_ms`, `tokens_out`, `reasoning_tokens`, `ttft_ms`, `chars`, `estimated`, `source`, `ok` — только числа, без промпта/ответа |
 
 Полная таблица — в `references/tool-signatures.md`.
 

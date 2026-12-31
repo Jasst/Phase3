@@ -261,11 +261,17 @@ def build_extractor(env, model: str = "") -> Optional[Callable[[str], dict]]:
     except (TypeError, ValueError):
         max_tokens = 2048
     max_tokens = max(512, min(8192, max_tokens))
+    try:
+        extract_timeout = float((env.get("TRIPLEX_EXTRACT_TIMEOUT") or "60").strip() or "60")
+    except (TypeError, ValueError):
+        extract_timeout = 60.0
+    extract_timeout = max(5.0, min(600.0, extract_timeout))
 
     from .triplex.extract import extract_facts
 
     def llm(prompt: str) -> str:
-        return openai_chat_caller(url, chosen, extra_body=extra_body, max_tokens=max_tokens,
+        return openai_chat_caller(url, chosen, timeout=extract_timeout,
+                                  extra_body=extra_body, max_tokens=max_tokens,
                                   response_format=response_format)(prompt)
 
     def extract(text: str) -> Dict[str, List[dict]]:

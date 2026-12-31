@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -88,6 +89,9 @@ class Episode:
     failures: int = 0
     gaps: List[dict] = field(default_factory=list)
     confidence: float = 0.0          # предсказанная вероятность успеха (для Brier)
+    elapsed_ms: int = 0              # время ответа хода, мс (для time_to_answer)
+    tokens_out: int = 0              # оценка/usage токенов ответа
+    tokens_per_sec: float = 0.0      # скорость генерации, токенов/с
     signals: List[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -255,6 +259,24 @@ class EpisodeStore:
         limit = max(1, int(limit))
         return self.all()[-limit:]
 
+    def open_tasks(self, limit: int = 20) -> List[dict]:
+        """Незавершённые эпизоды (outcome ещё unknown): новые первыми.
+
+        Нужны, чтобы агент мог закрыть задачу без хранения task_id в контексте:
+        triplex_task_end без task_id берёт единственную открытую, а brief/state показывают список.
+        """
+        limit = max(1, int(limit))
+        items = [e for e in self.all() if e.outcome in ("unknown", "")]
+        items = items[-limit:][::-1]
+        return [{
+            "task_id": e.episode_id,
+            "episode_id": e.episode_id,
+            "task": (e.task or "")[:200],
+            "ts": e.ts,
+            "thought_id": e.thought_id,
+            "confidence": e.confidence,
+        } for e in items]
+
     def search(self, query: str, limit: int = 5, min_score: float = 0.15) -> List[dict]:
         """Похожие прошлые эпизоды по лексическому пересечению задачи/цели.
 
@@ -304,8 +326,15 @@ class EpisodeStore:
         self_count = external_count = 0
         credits: List[float] = []
         brier_rows: List[float] = []
+        effective: Counter = Counter()
+        latencies: List[float] = []
+        token_speeds: List[float] = []
+        total_tokens = 0
+        tool_calls = tool_failures = 0
+        with_skills = 0
         for ep in items:
-            credits.append(credit(ep))
+            cr = credit(ep)
+            credits.append(cr)
             for sig in ep.signals or []:
                 source = str(sig.get("source") or "")
                 by_source[source] += 1
@@ -315,16 +344,45 @@ class EpisodeStore:
                     self_count += 1
             target = _OUTCOME_TARGET.get(ep.outcome)
             # Исход мог не знать сам ход, но его знает внешний сигнал: не терять
-            # калибровку только из-за того, что outcome записан как unknown.
+            # калибровку и успех только из-за того, что outcome записан как unknown.
             if target is None and ep.signals:
-                target = _OUTCOME_TARGET.get(outcome_from_credit(credit(ep)))
+                target = _OUTCOME_TARGET.get(outcome_from_credit(cr))
+            effective_name = ep.outcome
+            if effective_name not in ("accepted", "partial", "rejected", "error") and ep.signals:
+                effective_name = outcome_from_credit(cr, failures=int(ep.failures or 0))
+            effective[effective_name] += 1
             if target is not None and 0.0 < float(ep.confidence) <= 1.0:
                 brier_rows.append((float(ep.confidence) - target) ** 2)
+            if int(ep.elapsed_ms or 0) > 0:
+                latencies.append(float(ep.elapsed_ms))
+            if int(ep.tokens_out or 0) > 0:
+                total_tokens += int(ep.tokens_out)
+            speed = float(ep.tokens_per_sec or 0.0)
+            if speed <= 0 and int(ep.elapsed_ms or 0) > 0 and int(ep.tokens_out or 0) > 0:
+                speed = int(ep.tokens_out) * 1000.0 / int(ep.elapsed_ms)
+            if speed > 0:
+                token_speeds.append(speed)
+            if ep.tools:
+                tool_calls += len(ep.tools)
+                tool_failures += min(len(ep.tools), max(0, int(ep.failures or 0)))
+            if ep.skills_used:
+                with_skills += 1
         total_signals = self_count + external_count
+        rated = sum(effective.get(k, 0) for k in ("accepted", "partial", "rejected", "error"))
+        success_points = (effective.get("accepted", 0) + 0.5 * effective.get("partial", 0))
+        lat_sorted = sorted(latencies)
+
+        def pct(q: float) -> Optional[float]:
+            if not lat_sorted:
+                return None
+            idx = max(0, min(len(lat_sorted) - 1, int(math.ceil(q * len(lat_sorted))) - 1))
+            return round(lat_sorted[idx], 2)
+
         return {
             "uid": self.uid,
             "episodes": len(items),
             "outcomes": dict(Counter(e.outcome for e in items)),
+            "effective_outcomes": dict(effective),
             "signal_sources": dict(by_source),
             "external_signals": external_count,
             "self_signals": self_count,
@@ -334,6 +392,18 @@ class EpisodeStore:
             # Brier: калибровка прогноза. Меньше — лучше; 0.25 = «всегда 0.5».
             "brier": round(sum(brier_rows) / len(brier_rows), 4) if brier_rows else None,
             "calibration_n": len(brier_rows),
+            "rated": rated,
+            "task_success": round(success_points / rated, 4) if rated else None,
+            "skill_reuse_rate": round(with_skills / len(items), 4) if items else None,
+            "tool_error_rate": (round(tool_failures / tool_calls, 4) if tool_calls else None),
+            "time_to_answer_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
+            "latency_ms": {
+                "avg_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
+                "p50_ms": pct(0.5), "p95_ms": pct(0.95), "max_ms": pct(1.0),
+                "n": len(latencies),
+            },
+            "tokens_out": total_tokens,
+            "tokens_per_sec": round(sum(token_speeds) / len(token_speeds), 1) if token_speeds else None,
         }
 
 

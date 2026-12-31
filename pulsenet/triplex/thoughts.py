@@ -418,6 +418,71 @@ class ThoughtLog:
         out.sort(key=lambda g: (-g["score"], -g["count"], g["title"]))
         return out[:max(1, min(int(limit), 20))]
 
+    def stats(self, scope: str = "") -> dict:
+        """Сводка мыслей: сколько оценено, принято и осталось без ответа.
+
+        ``acceptance_rate`` — внешний/явный исход из triplex_feedback:
+        accepted=1, partial=0.5, rejected/wrong/contradiction=0. Мысли без
+        оценки не считаются успехом и не раздувают знаменатель.
+        """
+        with self._lock:
+            rows = [self._rows[tid] for tid in self._order if tid in self._rows]
+        if scope:
+            rows = [r for r in rows if not r.get("scope") or r["scope"] == scope]
+        by_status: Dict[str, int] = {}
+        open_questions = conflicts = with_paths = 0
+        scores: List[float] = []
+        accepted = partial = rejected = 0
+        for row in rows:
+            outcome = row.get("outcome") or {}
+            status = str(outcome.get("status") or outcome.get("outcome") or "unrated")
+            if status in ("success", "ok"):
+                # Старый вызов feedback(fact_ids, valence) без outcome сохраняет
+                # статус "ok"; восстанавливаем оценку по последней валентности.
+                events = [e for e in (row.get("events") or [])
+                          if isinstance(e, dict) and e.get("kind") == "feedback"]
+                val = events[-1].get("overall_valence") if events else None
+                if val is not None:
+                    val = float(val)
+                    status = "accepted" if val >= 0.5 else ("rejected" if val <= -0.5 else "partial")
+                elif status == "success":
+                    status = "accepted"
+                else:
+                    status = "unrated"
+            by_status[status] = by_status.get(status, 0) + 1
+            if status == "accepted":
+                accepted += 1
+                scores.append(1.0)
+            elif status in ("partial", "needs_source"):
+                partial += 1
+                scores.append(0.5)
+            elif status in ("rejected", "wrong", "contradiction", "failed", "error"):
+                rejected += 1
+                scores.append(0.0)
+            open_questions += len(row.get("open_questions") or [])
+            conflicts += len(row.get("conflicts") or [])
+            if row.get("path_ids") or row.get("paths"):
+                with_paths += 1
+        total = len(rows)
+        rated = len(scores)
+        return {
+            "total": total,
+            "with_paths": with_paths,
+            "path_rate": round(with_paths / total, 4) if total else None,
+            # Доля мыслей, где поиск реально нашёл путь/факты: пустой recall — не успех.
+            "retrieval_success": round(with_paths / total, 4) if total else None,
+            "rated": rated,
+            "accepted": accepted,
+            "partial": partial,
+            "rejected": rejected,
+            "unrated": total - rated,
+            "by_status": by_status,
+            "acceptance_rate": round(sum(scores) / rated, 4) if rated else None,
+            "acceptance_counted": rated,
+            "open_questions": open_questions,
+            "conflicts": conflicts,
+        }
+
     def _compact(self) -> None:
         """Ограничить рост файла: события старых мыслей сворачиваются в последнюю запись."""
         if len(self._order) <= self.MAX_ROWS:
